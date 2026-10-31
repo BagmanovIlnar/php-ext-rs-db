@@ -108,14 +108,24 @@ IDE stubs: [`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub
 
 ## Tests
 
+Self-contained (only Docker required; runs PostgreSQL 16 + Oracle 23ai Free + the full suite):
+
+```bash
+cd docker/test
+./run.sh          # unit + smoke (pg, oci8) + PHPT against both databases
+```
+
+Without Docker (needs local PHP + Rust):
+
 ```bash
 cargo test --lib --features postgres,oracle
 # PHPT (requires built extension + DSN env):
-# RSDB_DSN='pg://…' RSDB_EXT=/path/to/librs_database_connect.so php run-tests.php tests/phpt
+# RSDB_DSN='pg://…' php run-tests.php -n -d extension=/path/to/librs_database_connect.so tests/phpt
 ```
 
 ## Docker / CI
 
+- `docker/test/` — one-command test environment: PostgreSQL + Oracle containers and a test image
 - `docker/php/` — multi-stage build helpers
 - `.github/workflows/ci.yml` — Rust unit tests + PHP matrix build smoke
 

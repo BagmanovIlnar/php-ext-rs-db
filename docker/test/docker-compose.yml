@@ -1,0 +1,61 @@
+name: rsdb-test
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rsdb
+      POSTGRES_PASSWORD: rsdb
+      POSTGRES_DB: rsdb_test
+    ports:
+      - "55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rsdb -d rsdb_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Oracle 23ai Free (DRCP-capable edition). First boot seeds the database
+  # (~2-4 min with the slim image); the named volume keeps it afterwards.
+  # APP_USER/APP_USER_PASSWORD create the `rsdb` test user in FREEPDB1.
+  oracle:
+    image: gvenzl/oracle-free:23-slim
+    environment:
+      ORACLE_PASSWORD: oracle
+      APP_USER: rsdb
+      APP_USER_PASSWORD: rsdb
+    ports:
+      - "11521:1521"
+    volumes:
+      - oradata:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 120s
+
+  test:
+    build:
+      context: ../..
+      dockerfile: docker/test/Dockerfile
+    profiles: ["test"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      oracle:
+        condition: service_healthy
+    environment:
+      RSDB_DSN: pg://rsdb:rsdb@postgres:5432/rsdb_test
+      RSDB_ORA_DSN: oci8://rsdb:rsdb@oracle:1521/FREEPDB1:dedicated
+    volumes:
+      - ../..:/src:rw
+      - cargo-registry:/usr/local/cargo/registry
+    command: ["bash", "docker/test/run-tests-in-docker.sh"]
+
+volumes:
+  pgdata:
+  oradata:
+  cargo-registry:
