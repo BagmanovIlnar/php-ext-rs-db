@@ -80,6 +80,9 @@ pub struct ConnState {
     pub in_registry: bool,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    /// Id of the `RsDataBaseLob` object whose LOB is open on the connection (0 =
+    /// none); a destroyed stale object must not close a newer one.
+    pub open_lob: u64,
 }
 
 impl ConnState {
@@ -109,6 +112,7 @@ impl ConnState {
             in_registry: false,
             error_code: None,
             error_message: None,
+            open_lob: 0,
         }
     }
 

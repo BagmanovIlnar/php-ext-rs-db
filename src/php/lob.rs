@@ -33,6 +33,8 @@ pub struct RsDataBaseLob {
     state: StateRef,
     /// Lease epoch the LOB belongs to; a reconnect invalidates it.
     epoch: u64,
+    /// Identity of this LOB on the connection (`ConnState::open_lob`).
+    id: u64,
     binary: bool,
     writable: bool,
     closed: bool,
@@ -40,10 +42,14 @@ pub struct RsDataBaseLob {
 
 impl RsDataBaseLob {
     pub fn new(state: StateRef, info: LobInfo) -> Self {
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let epoch = state.borrow().epoch;
+        state.borrow_mut().open_lob = id;
         Self {
             state,
             epoch,
+            id,
             binary: info.binary,
             writable: info.writable,
             closed: false,
@@ -72,14 +78,24 @@ impl RsDataBaseLob {
     }
 }
 
+impl RsDataBaseLob {
+    /// Release the server-side LOB if this object is still the open one: an
+    /// older object destroyed after a newer `fetchLobStream()` must not close it.
+    fn release(state: &StateRef, id: u64) {
+        if state.borrow_mut().open_lob == id {
+            state.borrow_mut().open_lob = 0;
+            let _ = run_on_connection(state, |c| {
+                c.close_lob();
+                Ok(())
+            });
+        }
+    }
+}
+
 impl Drop for RsDataBaseLob {
     fn drop(&mut self) {
         self.closed = true;
-        let state = self.state.clone();
-        let _ = run_on_connection(&state, |c| {
-            c.close_lob();
-            Ok(())
-        });
+        Self::release(&self.state.clone(), self.id);
     }
 }
 
@@ -185,10 +201,7 @@ impl RsDataBaseLob {
         guard(|| {
             if !self.closed {
                 self.closed = true;
-                let _ = run_on_connection(&self.state, |c| {
-                    c.close_lob();
-                    Ok(())
-                });
+                Self::release(&self.state, self.id);
             }
             Ok(())
         })

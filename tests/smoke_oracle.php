@@ -107,6 +107,20 @@ $db->commit();
 $q = $db->prepare('SELECT length(doc) AS n, DBMS_LOB.getlength(data) AS m FROM rsdb_smoke_lob WHERE id = :id');
 $q->bindValue('id', 7);
 must_true($q->execute() && (int) $q->fetchRow()['N'] === 70001, 'clob persisted');
+// regression: a regular execute of the LOB SELECT (CLOB fetched as a string, cached
+// by SQL text) used to make the next fetchLobStream() of the same text fail with ORA-03106
+$lobSql = 'SELECT doc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE';
+$db->beginTransaction();
+for ($i = 0; $i < 2; $i++) {
+    $q = $db->prepare($lobSql);
+    $q->bindValue('id', 7);
+    must_true($q->execute(), $q->getErrorMessage() ?? 'regular execute of the LOB select');
+    $q->fetchRow();
+    $lob = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
+    must_true($lob instanceof RsDataBaseLob && $lob->getSize() >= 70001, 'LOB after a regular execute of the same SELECT: ' . (string) $db->getErrorMessage());
+    $lob->close();
+}
+$db->rollBack();
 
 // ---- native COLLECTION bind (bug.md §5.2): TABLE(:ids) over a nested table ----
 $q = $db->prepare('SELECT count(*) AS n, sum(column_value) AS s FROM TABLE(:ids)');

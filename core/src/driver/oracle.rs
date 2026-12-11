@@ -339,6 +339,11 @@ impl OracleConnection {
         let mut builder = self.conn.statement(sql);
         if lob_locator {
             builder.lob_locator();
+            // The statement cache is keyed by SQL text. A regular execute of the
+            // same SELECT (CLOB defined as string) cached under that text used to be
+            // handed out here with the locator define and fail with ORA-03106; a
+            // per-SQL tag keeps both variants apart (see tests/smoke_oracle.php).
+            builder.tag(format!("rsdb:lob:{sql}"));
         }
         let mut stmt = builder.build().map_err(map_err)?;
         for b in binds {
