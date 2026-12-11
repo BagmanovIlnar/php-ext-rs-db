@@ -1,7 +1,8 @@
 # Multi-stage build of rs_database_connect for a chosen PHP version.
 # Build: docker build --build-arg PHP_VERSION=8.3 -t rsdb-php:8.3 -f docker/php/Dockerfile .
 ARG PHP_VERSION=8.3
-ARG RUST_VERSION=1.85
+# Latest stable, like CI (the lockfile needs rustc >= 1.88).
+ARG RUST_VERSION=1
 
 FROM rust:${RUST_VERSION}-bookworm AS builder
 ARG PHP_VERSION
@@ -13,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY .cargo ./.cargo
 COPY src ./src
 ENV PHP_CONFIG=/usr/bin/php-config

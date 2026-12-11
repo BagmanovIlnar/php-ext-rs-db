@@ -8,12 +8,22 @@
 #
 #   docker build -t rsdb-test -f docker/test/Dockerfile .
 
-ARG RUST_VERSION=1.85
+# Latest stable, like CI (the lockfile needs rustc >= 1.88).
+ARG RUST_VERSION=1
 ARG PHP_VERSION=8.3
-# Public Oracle image (no login); override for arm64 hosts or newer versions.
-ARG IC_IMAGE=container-registry.oracle.com/database/instantclient:23.5
-
-FROM ${IC_IMAGE} AS instantclient
+# Oracle Instant Client 23.7 from the public zip (container-registry.oracle.com
+# needs a login since 2024). x64 and arm64.
+FROM debian:bookworm-slim AS instantclient
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && case "$TARGETARCH" in \
+      amd64) a=x64 ;; arm64) a=arm64 ;; *) echo "unsupported arch: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /tmp/ic.zip \
+      "https://download.oracle.com/otn_software/linux/instantclient/2370000/instantclient-basic-linux.${a}-23.7.0.25.01.zip" \
+ && unzip -q /tmp/ic.zip -d /opt/oracle \
+ && rm -rf /tmp/ic.zip /var/lib/apt/lists/*
 
 FROM rust:${RUST_VERSION}-bookworm
 ARG PHP_VERSION
