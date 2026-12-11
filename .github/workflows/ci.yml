@@ -9,12 +9,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-unit:
-    name: Rust unit (postgres)
+  quality:
+    name: Rust quality (fmt, clippy, tests, feature combinations)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
@@ -25,12 +27,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config clang libclang-dev
           eval "$(scripts/pin-clang.sh)"
-      - name: Unit tests
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Unit and robustness tests
         run: |
           export PHP_CONFIG="$(command -v php-config)"
-          echo "PHP_CONFIG=$PHP_CONFIG"
-          "$PHP_CONFIG" --version
-          cargo test --lib --features postgres,oracle
+          cargo test --workspace --all-features
+      - name: Feature combinations compile (postgres / oracle / both / none)
+        run: |
+          cargo check --no-default-features --features postgres
+          cargo check --no-default-features --features oracle
+          cargo check --no-default-features
+          cargo check --all-features
 
   php-matrix:
     name: ${{ matrix.os }} PHP ${{ matrix.php }} ${{ matrix.ts }}
@@ -40,20 +50,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-14, windows-latest]
         # Edges only: the PHP version changes nothing but ext-php-rs's generated
-        # bindings. The full 8.2-8.5 matrix is built (and smoke-loaded) by release.yml.
+        # bindings. The full 8.2-8.5 matrix is built by release.yml.
         php: ["8.2", "8.5"]
         ts: [nts, zts]
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os != 'Windows'
-
       - uses: dtolnay/rust-toolchain@nightly
         if: runner.os == 'Windows'
         with:
           targets: x86_64-pc-windows-msvc
-
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -61,20 +68,17 @@ jobs:
           coverage: none
         env:
           phpts: ${{ matrix.ts }}
-
       - name: Install build deps (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config clang libclang-dev
           eval "$(scripts/pin-clang.sh)"
-
       - name: Install build deps (macOS)
         if: runner.os == 'macOS'
         run: |
           brew install openssl@3 pkg-config
           echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
-
       - name: Install OpenSSL (Windows / vcpkg)
         if: runner.os == 'Windows'
         shell: bash
@@ -90,41 +94,14 @@ jobs:
           echo "OPENSSL_DIR=$OPENSSL_ROOT" >> "$GITHUB_ENV"
           echo "OPENSSL_LIB_DIR=$OPENSSL_ROOT/lib" >> "$GITHUB_ENV"
           echo "OPENSSL_INCLUDE_DIR=$OPENSSL_ROOT/include" >> "$GITHUB_ENV"
-
-      - name: Build and load extension
+      - name: Build, load-test and package (scripts/build.sh)
         shell: bash
-        run: |
-          set -euo pipefail
-          php -v
-          php -i | grep -i 'Thread Safety' || true
-
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            # Do NOT set PHP from `command -v` (Git Bash path without .exe).
-            # ext-php-rs then fails: "php executable not found at C:/tools/php/php".
-            # Leave PHP unset so find_php() uses `where php` → php.exe.
-            unset PHP PHP_CONFIG || true
-            export RUSTUP_TOOLCHAIN=nightly
-            export RUSTFLAGS="-C linker=rust-lld"
-            where php
-            cargo +nightly build --release --features postgres,oracle
-            EXT="target/release/rs_database_connect.dll"
-            # php.exe needs a Windows path, not /d/a/...
-            DIR="$(pwd -W)"
-          else
-            export PHP_CONFIG="$(command -v php-config)"
-            echo "PHP_CONFIG=$PHP_CONFIG"
-            "$PHP_CONFIG" --version
-            cargo build --release --features postgres,oracle
-            case "$(uname -s)" in
-              Linux)  EXT="target/release/librs_database_connect.so" ;;
-              Darwin) EXT="target/release/librs_database_connect.dylib" ;;
-            esac
-            DIR="$PWD"
-          fi
-
-          test -f "$EXT"
-          php -d "extension=${DIR}/${EXT}" -r \
-            'exit(extension_loaded("rs_database_connect") && class_exists("RsDataBaseConnect") && ini_get("rs_database_connect.lob_max_bytes") !== false ? 0 : 1);'
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+          PHP_TS: ${{ matrix.ts }}
+          TARGET_OS: ${{ runner.os == 'Linux' && 'linux' || runner.os == 'macOS' && 'macos' || 'windows' }}
+          RSDB_SKIP_PACKAGE: "0"
+        run: scripts/build.sh
 
   integration-pg:
     name: PostgreSQL integration
@@ -142,7 +119,7 @@ jobs:
           --health-cmd "pg_isready -U rsdb -d rsdb_test"
           --health-interval 5s
           --health-timeout 5s
-          --health-retries 10
+          --health-retries: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -162,3 +139,19 @@ jobs:
           echo "PHP_CONFIG=$PHP_CONFIG"
           cargo build --features postgres,oracle
           php -d extension="$PWD/target/debug/librs_database_connect.so" tests/smoke_pg.php
+
+  integration-oracle:
+    # The full docker stack (bug.md §10): unit tests, PostgreSQL + Oracle smoke,
+    # PHPT suite — the same `docker/test/run.sh` developers run locally.
+    name: Oracle + PostgreSQL integration (docker stack)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL + Oracle Free and run the suite
+        working-directory: docker/test
+        run: docker compose run --rm -T test
+      - name: Stop databases
+        if: always()
+        working-directory: docker/test
+        run: docker compose down -v

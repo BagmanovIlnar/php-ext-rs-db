@@ -45,62 +45,12 @@ jobs:
           brew install openssl@3 pkg-config
           echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
 
-      - name: Build and pack
+      - name: Build, load-test, package (scripts/build.sh)
         shell: bash
-        run: |
-          set -euo pipefail
-          export PHP_CONFIG="$(command -v php-config)"
-          "$PHP_CONFIG" --version
-          php -i | grep -i 'Thread Safety' || true
-          cargo build --release --features postgres,oracle
-
-          case "${{ matrix.os }}" in
-            ubuntu-*) OS_ID=linux ;;
-            macos-*)  OS_ID=macos ;;
-          esac
-          ARCH="$(uname -m)"
-          PHP_VER="${{ matrix.php }}"
-          TS="${{ matrix.ts }}"
-          VER="${GITHUB_REF_NAME#v}"
-
-          case "$(uname -s)" in
-            Linux)  SRC="target/release/librs_database_connect.so";  EXT="so" ;;
-            Darwin) SRC="target/release/librs_database_connect.dylib"; EXT="dylib" ;;
-          esac
-          test -f "$SRC"
-          php -d "extension=$PWD/$SRC" -r \
-            'exit(extension_loaded("rs_database_connect") && class_exists("RsDataBaseConnect") ? 0 : 1);'
-
-          STAGE="dist/rs_database_connect"
-          rm -rf dist && mkdir -p "$STAGE"
-          cp "$SRC" "$STAGE/rs_database_connect.${EXT}"
-          cp stubs/rs_database_connect.stub.php "$STAGE/"
-          printf '%s\n' \
-            'extension=rs_database_connect' \
-            'zend.exception_ignore_args=On' \
-            'rs_database_connect.max_connections_per_process=2' \
-            'rs_database_connect.pool_wait_timeout_ms=30000' \
-            'rs_database_connect.idle_validate_ms=60000' \
-            'rs_database_connect.session_reset=1' \
-            'rs_database_connect.lob_max_bytes=16777216' \
-            'rs_database_connect.stmt_cache_size=20' \
-            > "$STAGE/rs_database_connect.ini"
-          cat > "$STAGE/INSTALL.txt" <<EOF
-          rs_database_connect ${VER}
-          Platform: ${OS_ID} ${ARCH}
-          PHP: ${PHP_VER} ${TS}
-          Drivers: PostgreSQL + Oracle (Instant Client required at runtime for OCI)
-
-          1. Copy rs_database_connect.${EXT} into \$(php-config --extension-dir)
-          2. Enable: extension=rs_database_connect
-          3. For Oracle: install Instant Client and put it on LD_LIBRARY_PATH / PATH
-          4. Restart SAPI; php -m | grep rs_database_connect
-          EOF
-          python3 -c "from pathlib import Path; p=Path('dist/rs_database_connect/INSTALL.txt'); p.write_text('\n'.join(l.lstrip() for l in p.read_text().splitlines())+'\n')"
-
-          ARCHIVE="rs_database_connect-${VER}-${OS_ID}-${ARCH}-php${PHP_VER}-${TS}.tar.gz"
-          tar -C dist -czf "$ARCHIVE" rs_database_connect
-          shasum -a 256 "$ARCHIVE" | tee "${ARCHIVE}.sha256"
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+          PHP_TS: ${{ matrix.ts }}
+        run: scripts/build.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -149,69 +99,14 @@ jobs:
           echo "OPENSSL_INCLUDE_DIR=$OPENSSL_ROOT/include" >> "$GITHUB_ENV"
           echo "VCPKG_ROOT=$VCPKG_ROOT" >> "$GITHUB_ENV"
 
-      - name: Build and pack
+      - name: Build, load-test, package (scripts/build.sh)
         shell: bash
-        run: |
-          set -euo pipefail
-          # setup-php has no php-config on Windows. Do not set PHP from
-          # `command -v php` (Git Bash path without .exe) — ext-php-rs then
-          # errors with "php executable not found at C:/tools/php/php".
-          # Unset PHP so find_php() uses `where php` → real php.exe path.
-          unset PHP PHP_CONFIG || true
-          export RUSTUP_TOOLCHAIN=nightly
-          export RUSTFLAGS="-C linker=rust-lld"
-          where php
-          php -v
-          php -i | grep -i 'Thread Safety' || true
-          cargo +nightly build --release --features postgres,oracle
-
-          SRC="target/release/rs_database_connect.dll"
-          test -f "$SRC"
-          DIR="$(pwd -W)"
-          php -d "extension=${DIR}/${SRC}" -r \
-            'exit(extension_loaded("rs_database_connect") && class_exists("RsDataBaseConnect") ? 0 : 1);'
-
-          VER="${GITHUB_REF_NAME#v}"
-          PHP_VER="${{ matrix.php }}"
-          TS="${{ matrix.ts }}"
-          ARCH="x86_64"
-          STAGE="dist/rs_database_connect"
-          rm -rf dist && mkdir -p "$STAGE"
-          cp "$SRC" "$STAGE/php_rs_database_connect.dll"
-          cp "$SRC" "$STAGE/rs_database_connect.dll"
-          cp stubs/rs_database_connect.stub.php "$STAGE/"
-          printf '%s\n' \
-            'extension=rs_database_connect' \
-            'zend.exception_ignore_args=On' \
-            'rs_database_connect.max_connections_per_process=2' \
-            'rs_database_connect.pool_wait_timeout_ms=30000' \
-            'rs_database_connect.idle_validate_ms=60000' \
-            'rs_database_connect.session_reset=1' \
-            'rs_database_connect.lob_max_bytes=16777216' \
-            'rs_database_connect.stmt_cache_size=20' \
-            > "$STAGE/php.ini.snippet"
-          cat > "$STAGE/INSTALL.txt" <<EOF
-          rs_database_connect ${VER}
-          Platform: windows ${ARCH}
-          PHP: ${PHP_VER} ${TS}
-          Drivers: PostgreSQL + Oracle (Instant Client required at runtime for OCI)
-
-          1. Copy rs_database_connect.dll into the PHP extension_dir
-             (see php --ini / extension_dir)
-          2. In php.ini add: extension=rs_database_connect
-          3. For Oracle: install Instant Client and add it to PATH
-          4. Restart PHP / IIS / php-cgi
-          5. php -m | findstr rs_database_connect
-          EOF
-          python -c "from pathlib import Path; p=Path(r'dist/rs_database_connect/INSTALL.txt'); p.write_text('\n'.join(l.lstrip() for l in p.read_text().splitlines())+'\n')"
-
-          ARCHIVE="rs_database_connect-${VER}-windows-${ARCH}-php${PHP_VER}-${TS}.zip"
-          (
-            cd dist
-            7z a -tzip "../${ARCHIVE}" rs_database_connect
-          )
-          sha256sum "$ARCHIVE" | tee "${ARCHIVE}.sha256"
-          ls -la "$ARCHIVE" "${ARCHIVE}.sha256"
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+          PHP_TS: ${{ matrix.ts }}
+          TARGET_OS: windows
+          TARGET_ARCH: x86_64
+        run: scripts/build.sh
 
       - uses: actions/upload-artifact@v4
         with:

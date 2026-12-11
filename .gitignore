@@ -16,3 +16,6 @@ Cargo.lock.bak
 .env
 .env.*
 !/.env.example
+/dist/
+rs_database_connect-*.tar.gz
+rs_database_connect-*.zip

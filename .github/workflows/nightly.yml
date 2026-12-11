@@ -1,0 +1,65 @@
+name: Nightly
+
+# Slow, exhaustive checks (bug.md §10.4): the full docker stack (unit tests,
+# PostgreSQL + Oracle smoke, PHPT) and the ZTS stress suite (30 threads, pool
+# exhaustion, FIFO, timeouts, thread death, reconnect) on a from-source ZTS PHP.
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  full-stack:
+    name: Full docker stack (unit, PostgreSQL + Oracle smoke, PHPT)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the stack
+        working-directory: docker/test
+        run: docker compose run --rm -T test
+      - name: Stop databases
+        if: always()
+        working-directory: docker/test
+        run: docker compose down -v
+
+  leak-check:
+    name: Memory-leak check (valgrind, PostgreSQL smoke + PHPT)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL
+        working-directory: docker/test
+        run: docker compose up -d postgres
+      - name: Valgrind leak check
+        working-directory: docker/test
+        run: docker compose run --rm --no-deps -T test bash docker/test/leak-check.sh
+      - name: Stop PostgreSQL
+        if: always()
+        working-directory: docker/test
+        run: docker compose down -v
+
+  zts-stress:
+    name: ZTS stress (PHP --enable-zts from source + parallel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL
+        working-directory: docker/test
+        run: docker compose up -d postgres
+      - name: Build the ZTS image and run the stress suite
+        working-directory: docker/test
+        run: |
+          docker compose build test-zts
+          docker compose run --rm --no-deps -T test-zts bash docker/zts/stress.sh
+          docker compose run --rm --no-deps -T test-zts \
+            bash -c 'cd /src && php -d extension=$CARGO_TARGET_DIR/debug/librs_database_connect.so \
+              -d rs_database_connect.max_connections_per_process=4 -d rs_database_connect.pool_wait_timeout_ms=300 \
+              -d zend.assertions=1 tests/stress_zts.php timeout'
+      - name: Stop PostgreSQL
+        if: always()
+        working-directory: docker/test
+        run: docker compose down -v
