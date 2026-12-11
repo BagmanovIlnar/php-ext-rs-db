@@ -198,6 +198,23 @@ final class RsDataBaseConnect
     }
 
     /**
+     * Process-wide pool and query counters (bug.md §4/§11): connects, connect_errors,
+     * reconnects, validation_failures, rollbacks_failed, resets_failed, removed_broken,
+     * removed_expired, panics, pool_exhausted, pool_timeouts, waits, wait_ms_total,
+     * queries, query_errors, rows_returned, query_ms_total, query_ms_max, last_broken_reason (string|null), open, busy, free.
+     *
+     * @return array<string, int|string|null>
+     */
+    public static function getPoolStats(): array
+    {
+    }
+
+    /** Reset the counters of `getPoolStats()`. */
+    public static function resetPoolStats(): void
+    {
+    }
+
+    /**
      * Clear the process-global SQL parse cache.
      *
      * @return void
@@ -312,6 +329,43 @@ final class RsDataBaseConnect
      * @return int
      */
     public function getTransactionLevel(): int
+    {
+    }
+
+    /**
+     * Transaction guard: beginTransaction(), run $fn, commit() on return; rollBack()
+     * when $fn throws (re-thrown) or returns false (returned as false). Nestable (savepoints).
+     *
+     * @param callable $fn
+     * @return mixed
+     */
+    public function transaction(callable $fn): mixed
+    {
+    }
+
+    /** User-named savepoint inside the current transaction (nesting level unchanged). */
+    public function savepoint(string $name): RsDataBaseConnect
+    {
+    }
+
+    /** Roll back to a named savepoint (savepoints created after it are gone). */
+    public function rollBackTo(string $name): RsDataBaseConnect
+    {
+    }
+
+    /** Release a named savepoint (PostgreSQL `RELEASE SAVEPOINT`; Oracle: bookkeeping only). */
+    public function releaseSavepoint(string $name): RsDataBaseConnect
+    {
+    }
+
+    /**
+     * Last error, classified — `kind` (`connection`, `authentication`, `timeout`, `transaction`,
+     * `constraint`, `syntax`, `bind`, `type_conversion`, `sql`, `internal`), `code`, `message`,
+     * `retryable`, `connection_lost`, `transaction_aborted` — or null.
+     *
+     * @return array{kind: string, code?: string, message: string, retryable: bool, connection_lost: bool, transaction_aborted: bool}|null
+     */
+    public function getErrorInfo(): ?array
     {
     }
 
@@ -576,6 +630,32 @@ final class RsDataBasePrepare
     {
     }
 
+    /**
+     * Last error of this statement, classified (see RsDataBaseConnect::getErrorInfo()).
+     *
+     * @return array{kind: string, code?: string, message: string, retryable: bool, connection_lost: bool, transaction_aborted: bool}|null
+     */
+    public function getErrorInfo(): ?array
+    {
+    }
+
+    /**
+     * Execute in streaming mode: rows are pulled from the server in `$batchSize` batches as
+     * `fetchRow()` / `fetchRows()` consume them. Single SELECT with named binds only.
+     */
+    public function executeStreaming(int $batchSize = 500): bool
+    {
+    }
+
+    /**
+     * Run this one-row SELECT and return its LOB as a chunked stream. PostgreSQL: large-object
+     * `oid` column; Oracle: CLOB / NCLOB / BLOB. `SELECT ... FOR UPDATE` in a transaction makes
+     * it writable.
+     */
+    public function fetchLobStream(?string $column = null): RsDataBaseLob
+    {
+    }
+
     /** Enable per-statement execution log. @return void */
     public function enableLog(): void
     {
@@ -708,6 +788,59 @@ final class RsDataBaseCursor
 
     /** @return void */
     public function free(): void
+    {
+    }
+}
+
+/**
+ * Chunked LOB reader/writer, created by RsDataBasePrepare::fetchLobStream().
+ *
+ * @example
+ * ```php
+ * while (($chunk = $lob->read(65536)) !== null) { echo $chunk; }
+ * $lob->close();
+ * ```
+ */
+final class RsDataBaseLob
+{
+    /** Read up to $length bytes at the current position (CLOB: UTF-8 bytes); null at end. */
+    public function read(int $length = 65536): ?string
+    {
+    }
+
+    /** Read the whole remainder (bounded by rs_database_connect.lob_max_bytes). */
+    public function readAll(): ?string
+    {
+    }
+
+    /** Write at the current position (Oracle: row must be locked with SELECT ... FOR UPDATE). @return int */
+    public function write(string $data): int
+    {
+    }
+
+    /** Move to $offset (bytes; characters for CLOB / NCLOB). */
+    public function seek(int $offset): void
+    {
+    }
+
+    public function eof(): bool
+    {
+    }
+
+    /** Current size in bytes (characters for CLOB); `null` when the connection is gone. */
+    public function getSize(): ?int
+    {
+    }
+
+    public function isBinary(): bool
+    {
+    }
+
+    public function isWritable(): bool
+    {
+    }
+
+    public function close(): void
     {
     }
 }
