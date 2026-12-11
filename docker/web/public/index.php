@@ -5,8 +5,10 @@ declare(strict_types=1);
  * Test page served by every php-fpm container of `docker compose --profile web`
  * (routes: docker/web/nginx.conf): /php8_2/ ... /php8_5_zts/. It shows the
  * environment, the extension's INI / pool / parse-cache state and runs the same
- * PostgreSQL and Oracle checks on every PHP version and thread-safety mode.
- * Nothing is left behind on the servers: the LOB checks run inside a
+ * PostgreSQL and Oracle checks on every PHP version and thread-safety mode,
+ * and the catalogue of query examples (examples.php): every card is a runnable
+ * query with binds, executed by `POST ?run=1` (JSON in, JSON out).
+ * Nothing is left behind on the servers: every example runs inside a
  * transaction that is rolled back at the end.
  */
 
@@ -108,9 +110,153 @@ function col(array $row, string $name): mixed
     return null;
 }
 
+/** Demo tables for the examples (committed: autocommit is off by design). */
+function demo_pg(RsDataBaseConnect $db): void
+{
+    $db->prepare('CREATE TABLE IF NOT EXISTS rsdb_web_demo (id int PRIMARY KEY, name text NOT NULL, price numeric(10,2), active boolean NOT NULL DEFAULT true, tags text[], created timestamptz DEFAULT now())')->execute();
+    $db->prepare("INSERT INTO rsdb_web_demo (id, name, price, active, tags) SELECT i, 'name ' || i, i * 1.5, i % 2 = 1, ARRAY['t' || i, 'common'] FROM generate_series(1, 5) AS i ON CONFLICT (id) DO NOTHING")->execute();
+    $db->commit();
+}
+
+function demo_oracle(RsDataBaseConnect $db): void
+{
+    q($db, "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE rsdb_web_demo (id NUMBER PRIMARY KEY, name VARCHAR2(100) NOT NULL, price NUMBER(10,2), active NUMBER(1) DEFAULT 1, created DATE DEFAULT SYSDATE)'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;");
+    q($db, "INSERT INTO rsdb_web_demo (id, name, price, active) SELECT i, 'name ' || i, i * 1.5, MOD(i, 2) FROM (SELECT LEVEL AS i FROM dual CONNECT BY LEVEL <= 5) WHERE NOT EXISTS (SELECT 1 FROM rsdb_web_demo d WHERE d.id = i)");
+    q($db, "BEGIN EXECUTE IMMEDIATE 'CREATE OR REPLACE TYPE RSDB_NUM_TAB_T AS TABLE OF NUMBER'; END;");
+    $db->commit();
+}
+
+// ---- examples runner: POST ?run=1 -----------------------------------------------------
+const BIND_TYPES = ['auto', 'integer', 'float', 'string', 'boolean', 'null', 'clob', 'blob', 'array', 'collection', 'cursor'];
+
+/**
+ * Text from the card → PHP value. `auto`: a JSON scalar (1, 1.5, true, null, "text") becomes
+ * that value, everything else (including JSON arrays/objects) stays the string as typed;
+ * `array` / `collection` take a JSON array or a comma list.
+ */
+function bind_value(array $b): mixed
+{
+    $raw = (string) ($b['v'] ?? '');
+    $json = json_decode($raw, true);
+    $isJson = json_last_error() === JSON_ERROR_NONE;
+    return match ($b['type'] ?? 'auto') {
+        'integer' => (int) $raw,
+        'float' => (float) $raw,
+        'boolean' => is_bool($json) ? $json : in_array(strtolower($raw), ['true', '1', 'yes', 'on'], true),
+        'null', 'cursor' => null,
+        'array', 'collection' => is_array($json) ? $json : array_map('trim', explode(',', $raw)),
+        'auto' => $isJson && !is_array($json) ? $json : $raw,
+        default => $raw, // string, clob, blob (the text as bytes)
+    };
+}
+
+/** Run one example: a fixed `fn`, or the SQL + binds from the card. Never throws. */
+function run_example(array $ex, array $in, string $pgDsn, string $oraDsn): array
+{
+    $dsn = ($in['driver'] ?? 'pg') === 'pg' ? $pgDsn : $oraDsn;
+    if (trim((string) ($in['opts'] ?? '')) !== '') {
+        $dsn .= (str_contains($dsn, '?') ? '&' : '?') . trim($in['opts']);
+    }
+    $before = RsDataBaseConnect::getPoolStats();
+    $db = RsDataBaseConnect::getInstance($dsn, true);
+    $t0 = hrtime(true);
+    $r = ['ok' => false, 'ms' => 0, 'affected' => null, 'rows' => null, 'batches' => null, 'binds' => null, 'cursor' => null, 'error' => null, 'reconnected' => false];
+    try {
+        if (isset($ex['fn'])) {
+            $r['ok'] = true;
+            $r['rows'] = $ex['fn']($db, $dsn);
+        } else {
+            $inTx = (bool) ($in['tx'] ?? true);
+            if ($inTx) {
+                $db->beginTransaction();
+            }
+            $sql = (string) ($in['sql'] ?? '');
+            $st = $db->prepare($sql);
+            // By reference only where OUT values are possible (blocks, RETURNING … INTO,
+            // cursors): a by-reference bind counts as OUT and streaming rejects it.
+            $out = $st->isPLSQL() || (bool) preg_match('/\sINTO\s*:/i', $sql);
+            $vars = [];
+            foreach ((array) ($in['binds'] ?? []) as $name => $b) {
+                $b = (array) $b;
+                $type = ($b['type'] ?? 'auto') === 'auto' ? null : (string) $b['type'];
+                $vars[(string) $name] = bind_value($b);
+                if ($out || $type === 'cursor') {
+                    $st->bind((string) $name, $vars[(string) $name], -1, $type, $b['tdo'] ?? null);
+                } else {
+                    $st->bindValue((string) $name, $vars[(string) $name], -1, $type, $b['tdo'] ?? null);
+                }
+            }
+            $batch = max(0, (int) ($in['stream'] ?? 0));
+            $ok = $batch > 0 ? $st->executeStreaming($batch) : $st->execute();
+            if ($ok) {
+                $r['ok'] = true;
+                $r['affected'] = $st->getAffectedRows();
+                $rows = [];
+                if ($batch > 0) {
+                    $r['batches'] = [];
+                    while (($chunk = $st->fetchRows($batch)) !== []) {
+                        $r['batches'][] = count($chunk);
+                        array_push($rows, ...array_slice($chunk, 0, 200 - count($rows)));
+                    }
+                } elseif ($st->getColumnCount() > 0) {
+                    $rows = $st->fetchRows(200);
+                }
+                $r['rows'] = $rows;
+                foreach ($vars as $n => $v) {
+                    if ($v instanceof RsDataBaseCursor) {
+                        $r['cursor'][$n] = $v->fetchAllRows();
+                        $vars[$n] = sprintf('RsDataBaseCursor: %d строк', count($r['cursor'][$n]));
+                    }
+                }
+                $r['binds'] = $vars ?: null;
+            } else {
+                $r['error'] = ['class' => 'execute() === false', 'message' => $st->getErrorMessage(), 'info' => $st->getErrorInfo()];
+            }
+        }
+    } catch (Throwable $e) {
+        $info = $db->getErrorInfo();
+        $r['error'] = ['class' => get_class($e), 'message' => $e->getMessage(), 'info' => $info];
+        if (($info['connection_lost'] ?? false) || $e instanceof RsDataBaseConnectionException) {
+            // The documented recovery after a lost connection: rollBack() discards the dead lease.
+            try {
+                $db->rollBack();
+                $r['reconnected'] = true;
+            } catch (Throwable) {
+            }
+        }
+    }
+    // Whatever happened, leave no transaction open (the next card starts clean).
+    if ($db->inTransaction()) {
+        try {
+            $db->rollBack();
+        } catch (Throwable) {
+        }
+    }
+    $r['ms'] = round((hrtime(true) - $t0) / 1e6, 2);
+    $after = RsDataBaseConnect::getPoolStats();
+    foreach (['queries', 'reconnects', 'removed_broken'] as $k) {
+        if ($after[$k] !== $before[$k]) {
+            $r['stats'][$k] = $after[$k] - $before[$k];
+        }
+    }
+    return $r;
+}
+
 // ---- page ------------------------------------------------------------------------
 header('Content-Type: text/html; charset=utf-8');
 $loaded = extension_loaded('rs_database_connect');
+$examples = $loaded ? (require __DIR__ . '/examples.php') : [];
+if (($_GET['run'] ?? '') === '1') {
+    header('Content-Type: application/json; charset=utf-8');
+    $in = json_decode((string) file_get_contents('php://input'), true) ?: [];
+    $ex = isset($in['fixed']) ? ($examples[$in['fixed']] ?? []) : [];
+    ob_start(); // warnings must not end up in the JSON
+    $out = $loaded ? run_example($ex, $in, $pgDsn, $oraDsn)
+        : ['error' => ['class' => 'Error', 'message' => 'extension rs_database_connect is not loaded']];
+    ob_end_clean();
+    echo json_encode($out, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    exit;
+}
 ?>
 <!doctype html>
 <html lang="ru">
@@ -128,7 +274,100 @@ table{border-collapse:collapse;margin:6px 0}
 td,th{border:1px solid #2e3440;padding:3px 10px;text-align:left;vertical-align:top;font-family:ui-monospace,Menlo,monospace;font-size:13px}
 th{color:#88c0d0;font-weight:600}
 code{color:#a3be8c}.err{color:#bf616a}.ok{color:#a3be8c}
+h3{font-size:14px;margin:18px 0 8px;color:#eceff4}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(560px,1fr));gap:12px}
+details.ex{background:#161c24;border:1px solid #2e3440;border-radius:6px;padding:0}
+details.ex>summary{cursor:pointer;padding:9px 14px;font-weight:600}
+details.ex .body{padding:0 14px 12px}
+.note{color:#9aa3b2;margin:6px 0;font-size:13px}
+.chip{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;border:1px solid #4c566a;border-radius:3px;padding:0 6px;margin-right:8px;vertical-align:1px;color:#88c0d0}
+.ex label{display:block;color:#9aa3b2;font-size:12px;margin:8px 0 2px}
+.ex textarea,.ex input,.ex select{width:100%;box-sizing:border-box;background:#0f1419;color:#d8dee9;border:1px solid #3b4252;border-radius:4px;padding:5px 7px;font:13px ui-monospace,Menlo,monospace}
+.ex textarea{resize:vertical}
+.bind{display:grid;grid-template-columns:1.1fr 2.4fr .9fr 1fr 28px;gap:6px;margin-top:6px;align-items:center}
+.bind.head{margin-top:10px;color:#7b88a1;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+.bind[hidden]{display:none}
+.bind input[name=btdo][hidden]{visibility:hidden}
+.ex button{background:#2e3440;color:#eceff4;border:1px solid #4c566a;border-radius:4px;padding:5px 12px;font:600 13px system-ui,sans-serif;cursor:pointer}
+.ex button.run{background:#2a5f3f;border-color:#3f8f5f;margin-top:10px}
+.ex button:disabled{opacity:.5;cursor:wait}
+.ex button.add,.ex button.del{background:transparent;font-weight:400;padding:2px 8px}
+.opts{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+.opts label{display:flex;align-items:center;gap:4px;margin:0}
+.opts input[type=number]{width:64px}.opts input[name=opts]{width:170px}
+.out{margin-top:10px}
+.out .hd{color:#a3be8c;margin-bottom:6px}
+.out .hd.warn{color:#ebcb8b}
+.ex pre.code{background:#0f1419;border:1px solid #2e3440;border-radius:4px;padding:8px 10px;margin:8px 0;overflow:auto;font:12.5px ui-monospace,Menlo,monospace;color:#d8dee9;line-height:1.4}
+.out table{margin:4px 0 8px}
 </style>
+<script>
+// Examples runner: POST ?run=1 with the card's SQL and binds, render the JSON answer.
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const cell = v => v === null || v === undefined ? '<i style="color:#7b88a1">NULL</i>'
+    : typeof v === 'object' ? esc(Array.isArray(v) ? JSON.stringify(v) : JSON.stringify(v)) + (Array.isArray(v) && v.length ? ` (${v.length})` : '')
+    : typeof v === 'boolean' ? (v ? 'true' : 'false') : esc(typeof v === 'string' && v.length > 120 ? v.slice(0, 120) + '…' : v);
+const cellPlain = v => v === null || v === undefined ? 'NULL' : typeof v === 'object' ? JSON.stringify(v) : typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v);
+function table(rows, head) {
+    if (!rows.length) return '<p style="color:#7b88a1;margin:4px 0">(нет строк)</p>';
+    const cols = head || [...new Set(rows.flatMap(r => Object.keys(r)))];
+    return '<table><tr>' + cols.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr>' + rows.map(r => '<tr>' + cols.map(c => '<td>' + cell(r[c]) + '</td>').join('') + '</tr>').join('') + '</table>';
+}
+function render(r) {
+    let h = '';
+    if (r.error) {
+        h += `<p class="err"><b>${esc(r.error.class)}</b>: ${esc(r.error.message)}</p>`;
+        if (r.error.info) {
+            h += '<table><tr><th>kind</th><th>code</th><th>retryable</th><th>connection_lost</th><th>transaction_aborted</th></tr><tr>'
+                + ['kind', 'code', 'retryable', 'connection_lost', 'transaction_aborted'].map(k => '<td>' + cellPlain(r.error.info[k]) + '</td>').join('') + '</tr></table>';
+        }
+    }
+    const parts = [r.ms + ' мс'];
+    if (r.affected !== null) parts.push('affected ' + r.affected);
+    if (r.rows) parts.push(Array.isArray(r.rows) && r.rows.some(x => typeof x === 'object') ? r.rows.length + ' строк' : '');
+    if (r.batches) parts.push('пачки ' + r.batches.join(' + '));
+    if (r.reconnected) parts.push('соединение потеряно → rollBack() взял новый lease');
+    for (const [k, v] of Object.entries(r.stats || {})) parts.push(k + ' +' + v);
+    h += `<p class="hd${r.error ? ' warn' : ''}">${r.error ? '✗ ' : '✓ '}${esc(parts.filter(Boolean).join(' · '))}</p>`;
+    if (r.rows) h += table(Array.isArray(r.rows) ? r.rows : Object.entries(r.rows).map(([k, v]) => ({[' ']: k, value: v})));
+    for (const [name, rows] of Object.entries(r.cursor || {})) h += `<p class="note">cursor :${esc(name)}</p>` + table(rows);
+    if (r.binds) h += '<p class="note">Бинды после execute (OUT):</p>' + table(Object.entries(r.binds).map(([k, v]) => ({bind: k, value: v})));
+    return h;
+}
+function card2body(card) {
+    const v = n => card.querySelector(`[name=${n}]`).value;
+    const body = {driver: card.dataset.driver, sql: v('sql'), opts: v('opts'), stream: +v('stream'), tx: card.querySelector('[name=tx]').checked, binds: {}};
+    card.querySelectorAll('.bind:not(.head):not(.tpl)').forEach(r => {
+        const [n, val, type, tdo] = r.querySelectorAll('input,select');
+        if (n.value.trim()) body.binds[n.value.trim()] = {v: val.value, type: type.value, tdo: tdo.value};
+    });
+    return body;
+}
+document.addEventListener('click', e => {
+    const btn = e.target.closest('.ex button');
+    if (!btn) return;
+    const card = btn.closest('.ex');
+    if (btn.classList.contains('del')) { btn.closest('.bind').remove(); return; }
+    if (btn.classList.contains('add')) {
+        const row = card.querySelector('.bind.tpl').cloneNode(true);
+        row.hidden = false;
+        card.querySelector('button.add').before(row);
+        row.querySelector('input').focus();
+        return;
+    }
+    if (!btn.classList.contains('run')) return;
+    const body = btn.dataset.fixed ? {driver: card.dataset.driver, fixed: btn.dataset.fixed} : card2body(card);
+    const out = card.querySelector('.out');
+    out.hidden = false; out.textContent = '…'; btn.disabled = true;
+    fetch(location.pathname + '?run=1', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+        .then(r => r.json()).then(r => { out.innerHTML = render(r); })
+        .catch(e => { out.innerHTML = `<p class="err">${esc(String(e))}</p>`; })
+        .finally(() => { btn.disabled = false; });
+});
+document.addEventListener('change', e => {
+    if (e.target.matches('.ex select[name=btype]')) e.target.closest('.bind').querySelector('[name=btdo]').hidden = e.target.value !== 'collection';
+});
+</script>
 </head>
 <body>
 <header>
@@ -172,8 +411,60 @@ code{color:#a3be8c}.err{color:#bf616a}.ok{color:#a3be8c}
     }
 }); ?>
 
+<?php $custom = ['sql' => '', 'binds' => [], 'title' => 'Свой запрос с биндами'];
+$catalogue = array_merge($examples, ['pg-custom' => ['driver' => 'pg'] + $custom, 'ora-custom' => ['driver' => 'oci8'] + $custom]); ?>
+<section id="examples">
+<h2>Примеры запросов</h2>
+<p class="note">Каждая карточка — запрос с биндами: SQL и значения можно править, кнопка «Выполнить» отправляет его в контейнер этой версии PHP (<code>POST ?run=1</code>) и показывает результат, классифицированную ошибку (<code>getErrorInfo()</code>) и OUT-значения биндов. Значение — JSON-скаляр (<code>1</code>, <code>1.5</code>, <code>true</code>, <code>null</code>, <code>"текст"</code>); всё остальное, включая JSON-текст, — строка как есть; тип <code>array</code> / <code>collection</code> принимает <code>[1,2,3]</code> или список через запятую. Запросы с записью выполняются в транзакции и откатываются. Демо-таблица <code>rsdb_web_demo</code> (5 строк) создаётся при загрузке страницы.</p>
+<?php foreach (['pg' => 'PostgreSQL', 'oci8' => 'Oracle'] as $drv => $label): ?>
+<h3><?= h($label) ?></h3>
+<div class="cards">
+<?php foreach ($catalogue as $id => $ex): if ($ex['driver'] !== $drv) {
+    continue;
+} ?>
+<details class="ex" id="ex-<?= h($id) ?>" data-driver="<?= h($drv) ?>">
+<summary><span class="chip"><?= h($label) ?></span><?= h($ex['title']) ?></summary>
+<div class="body">
+<?php if (!empty($ex['note'])): ?><p class="note"><?= h($ex['note']) ?></p><?php endif; ?>
+<?php if (isset($ex['fn'])): ?>
+<pre class="code"><?= h(trim($ex['code'])) ?></pre>
+<button class="run" data-fixed="<?= h($id) ?>">▶ Выполнить</button>
+<?php else: ?>
+<label>SQL<textarea name="sql" rows="<?= max(3, substr_count($ex['sql'], "\n") + 2) ?>" spellcheck="false"><?= h($ex['sql']) ?></textarea></label>
+<div class="bind head"><span>бинд</span><span>значение (JSON)</span><span>тип</span><span>tdo</span><span></span></div>
+<div class="bind tpl" hidden>
+<input name="bname" placeholder=":name" spellcheck="false"><input name="bval" spellcheck="false">
+<select name="btype"><?php foreach (BIND_TYPES as $t): ?><option value="<?= h($t) ?>"><?= h($t) ?></option><?php endforeach; ?></select>
+<input name="btdo" placeholder="tdo" spellcheck="false" hidden><button class="del" title="убрать бинд">×</button>
+</div>
+<?php foreach ($ex['binds'] ?? [] as $name => $b): $b = is_array($b) ? $b : ['v' => (string) $b]; ?>
+<div class="bind">
+<input name="bname" value="<?= h($name) ?>" placeholder=":name" spellcheck="false">
+<input name="bval" value="<?= h($b['v'] ?? '') ?>" spellcheck="false">
+<select name="btype"><?php foreach (BIND_TYPES as $t): ?><option value="<?= h($t) ?>"<?= ($b['type'] ?? 'auto') === $t ? ' selected' : '' ?>><?= h($t) ?></option><?php endforeach; ?></select>
+<input name="btdo" value="<?= h($b['tdo'] ?? '') ?>" placeholder="tdo" spellcheck="false"<?= ($b['type'] ?? '') === 'collection' ? '' : ' hidden' ?>>
+<button class="del" title="убрать бинд">×</button>
+</div>
+<?php endforeach; ?>
+<button class="add">+ бинд</button>
+<div class="opts">
+<label><input name="tx" type="checkbox"<?= ($ex['tx'] ?? true) ? ' checked' : '' ?>> в транзакции с откатом</label>
+<label>executeStreaming(<input name="stream" type="number" min="0" value="<?= (int) ($ex['stream'] ?? 0) ?>">) — 0 = execute()</label>
+<label>DSN-опции <input name="opts" value="<?= h($ex['opts'] ?? '') ?>" placeholder="access_mode=ro" spellcheck="false"></label>
+<button class="run">▶ Выполнить</button>
+</div>
+<?php endif; ?>
+<div class="out" hidden></div>
+</div>
+</details>
+<?php endforeach; ?>
+</div>
+<?php endforeach; ?>
+</section>
+
 <?php check('PostgreSQL · ' . $masked($pgDsn), function () use ($pgDsn, $first) {
     $db = RsDataBaseConnect::getInstance($pgDsn, true);
+    demo_pg($db);
     table([
         'ping' => $db->ping(),
         'драйвер' => $db->getDriver(),
@@ -249,6 +540,7 @@ code{color:#a3be8c}.err{color:#bf616a}.ok{color:#a3be8c}
 
 <?php check('Oracle · ' . $masked($oraDsn), function () use ($oraDsn, $first) {
     $db = RsDataBaseConnect::getInstance($oraDsn, true);
+    demo_oracle($db);
     table([
         'ping' => $db->ping(),
         'драйвер' => $db->getDriver(),
@@ -294,8 +586,6 @@ code{color:#a3be8c}.err{color:#bf616a}.ok{color:#a3be8c}
     ], 'Ошибка', 'getErrorInfo()');
 
     // LOB: CLOB locator with FOR UPDATE inside a transaction that is rolled back
-    q($db, "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE rsdb_web_lob (id NUMBER PRIMARY KEY, doc CLOB)'; "
-        . 'EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;');
     $db->beginTransaction();
     $id = random_int(1, 999999);
     q($db, 'INSERT INTO rsdb_web_lob (id, doc) VALUES (:id, EMPTY_CLOB())', ['id' => $id]);

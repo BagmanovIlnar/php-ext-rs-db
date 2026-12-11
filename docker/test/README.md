@@ -35,7 +35,12 @@ database containers of this stack. NTS uses the official `php:X-fpm` images; for
 PHP is built from source with `--enable-zts --enable-fpm` (`docker/web/Dockerfile-zts`),
 because Docker ships ZTS only as cli images. All serve the same page, `docker/web/public/index.php`:
 environment, INI, pool / parse-cache state, PostgreSQL and Oracle checks (binds, streaming,
-transaction guard, savepoints, classified errors, LOB streaming).
+transaction guard, savepoints, classified errors, LOB streaming), and the catalogue of
+runnable query examples (`docker/web/public/examples.php`): every card is a query with binds
+(scalars, arrays, collections, OUT binds, ref cursors, blocks, streaming, DML … RETURNING,
+classified errors, `access_mode=ro`, LOBs, savepoints) — edit the SQL and the values, press
+«Выполнить», the result / `getErrorInfo()` / OUT values appear under the card. Writes run in a
+transaction that is rolled back.
 
 ```bash
 docker/web/up.sh                 # build (~1–2 min per variant after the first) + start
