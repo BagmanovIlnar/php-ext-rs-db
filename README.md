@@ -48,6 +48,8 @@ export PHP_CONFIG="$(which php-config)"   # must match target PHP
 cargo build --release
 # or explicit:
 cargo build --release --features postgres,oracle
+# several LLVMs installed? keep libclang and `clang` on the same version:
+#   eval "$(scripts/pin-clang.sh)"
 ```
 
 Artifact (macOS): `target/release/librs_database_connect.dylib`  
@@ -73,6 +75,8 @@ rs_database_connect.stmt_cache_size=20
 ```
 
 **SAPI:** NTS (PHP-FPM) and ZTS (e.g. Apache worker). Use the matching archive; NTS/ZTS binaries are not interchangeable. On ZTS, exhausted pools wait up to `pool_wait_timeout_ms` (FIFO).
+
+**Why one binary per PHP minor:** the Zend module API changes with every minor (`ZEND_MODULE_API_NO`: 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924, 8.5 → 20250925); PHP refuses an extension built for another API number, and `ext-php-rs` generates bindings from the installed PHP headers. One source, one matrix (`release.yml`); dropping ZTS halves it.
 
 **Runtime:** OpenSSL for PostgreSQL TLS; Oracle Instant Client on `PATH` / `LD_LIBRARY_PATH` for OCI.
 
@@ -127,7 +131,14 @@ cargo test --lib --features postgres,oracle
 
 - `docker/test/` — one-command test environment: PostgreSQL + Oracle containers and a test image
 - `docker/php/` — multi-stage build helpers
-- `.github/workflows/ci.yml` — Rust unit tests + PHP matrix build smoke
+- `.github/workflows/ci.yml` — Rust unit tests + PHP matrix build smoke (edge PHP versions per push; the full 8.2–8.5 matrix is built by `release.yml`)
+
+## Limitations
+
+- Oracle: `COLLECTION` binds are sent as a VARCHAR2 comma-joined list, not a native nested table / VARRAY.
+- `sslmode=verify-ca` / `verify-full` need a CA (`sslrootcert` or the system store); `prefer` does not retry without TLS when a TLS handshake fails.
+- `fork()` after connecting is supported on NTS only (ZTS + fork is unsafe in PHP itself).
+- `parse_cache_max_bytes` is a soft limit (entry size is estimated from the SQL text).
 
 ## License
 
