@@ -5,7 +5,9 @@ use crate::sql::tokenizer::{ParsedSql, PARSER_VERSION};
 use std::collections::{HashMap, VecDeque};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
+// parking_lot never poisons: a panic in the parser must not brick `prepare()`
+// for the rest of the process (php-fpm workers live long).
+use parking_lot::Mutex;
 
 /// Cache statistics exposed to PHP diagnostics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -169,7 +171,7 @@ fn with_cache<F, R>(f: F) -> R
 where
     F: FnOnce(&mut ParseCacheInner) -> R,
 {
-    let mut guard = PARSE_CACHE.lock().expect("parse cache mutex poisoned");
+    let mut guard = PARSE_CACHE.lock();
     if guard.is_none() {
         *guard = Some(ParseCacheInner::new(512, 4 * 1024 * 1024, 65536));
     }
@@ -178,7 +180,7 @@ where
 
 /// Configure cache limits (typically from INI at MINIT).
 pub fn configure(max_entries: usize, max_bytes: usize, max_sql_bytes: usize) {
-    let mut guard = PARSE_CACHE.lock().expect("parse cache mutex poisoned");
+    let mut guard = PARSE_CACHE.lock();
     *guard = Some(ParseCacheInner::new(max_entries, max_bytes, max_sql_bytes));
 }
 

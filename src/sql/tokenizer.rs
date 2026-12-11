@@ -101,16 +101,18 @@ impl ParsedSql {
 
     /// Replace bare `RETURN;` with `EXIT rsdb_main;` for PostgreSQL block wrapping.
     pub fn replace_bare_return_for_pg_wrap(sql: &str) -> String {
-        let mut out = String::with_capacity(sql.len() + 16);
+        // Byte buffer: identifiers may be non-ASCII (PostgreSQL allows it),
+        // so never push single bytes as chars.
+        let mut out = Vec::with_capacity(sql.len() + 16);
         let bytes = sql.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             if let Some(adv) = try_skip_non_code(sql, i) {
                 if adv == 0 {
-                    out.push(bytes[i] as char);
+                    out.push(bytes[i]);
                     i += 1;
                 } else {
-                    out.push_str(&sql[i..i + adv]);
+                    out.extend_from_slice(&bytes[i..i + adv]);
                     i += adv;
                 }
                 continue;
@@ -118,15 +120,15 @@ impl ParsedSql {
             if is_word_at(sql, i, "RETURN") {
                 let after_kw = i + 6;
                 if is_bare_return_statement(sql, after_kw) {
-                    out.push_str("EXIT rsdb_main");
+                    out.extend_from_slice(b"EXIT rsdb_main");
                     i = skip_after_bare_return(sql, after_kw);
                     continue;
                 }
             }
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
         }
-        out
+        String::from_utf8(out).expect("input is valid UTF-8")
     }
 }
 
@@ -587,7 +589,8 @@ fn word_after_begin(sql: &str) -> Option<String> {
 }
 
 fn is_word_at(sql: &str, i: usize, word: &str) -> bool {
-    if !sql[i..].starts_with(word) {
+    // Byte comparison: `i` may sit inside a multi-byte char.
+    if !sql.as_bytes()[i..].starts_with(word.as_bytes()) {
         return false;
     }
     let end = i + word.len();
@@ -676,7 +679,9 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
     }
     // PostgreSQL E'...'
     if (bytes[i] == b'e' || bytes[i] == b'E') && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-        return skip_string_literal(sql, i + 1);
+        // Length is relative to the quote; add the `E` byte or the closing
+        // quote would be re-read as an opening one.
+        return skip_string_literal(sql, i + 1).map(|adv| adv + 1);
     }
     None
 }
@@ -846,6 +851,30 @@ mod tests {
         let out = ParsedSql::replace_bare_return_for_pg_wrap(sql);
         assert!(out.contains("EXIT rsdb_main"));
         assert!(!out.contains("RETURN;"));
+    }
+
+    #[test]
+    fn e_string_literal_ignored() {
+        let sql = "SELECT E'\\t' AS sep, :a FROM t WHERE s = 'x:1'";
+        let p = ParsedSql::parse(DriverKind::Pg, sql);
+        assert_eq!(p.placeholders.len(), 1);
+        assert_eq!(p.placeholders[0].name, "a");
+        assert_eq!(p.converted_sql, "SELECT E'\\t' AS sep, $1 FROM t WHERE s = 'x:1'");
+    }
+
+    #[test]
+    fn non_ascii_identifiers_do_not_panic() {
+        // PostgreSQL allows non-ASCII unquoted identifiers.
+        let p = ParsedSql::parse(
+            DriverKind::Pg,
+            "INSERT INTO t(имя) VALUES (:a) RETURNING id INTO :new",
+        );
+        assert_eq!(p.kind, QueryKind::ReturningInto);
+        assert_eq!(p.returning_into_names, vec!["new"]);
+        assert!(!p.converted_sql.contains("$2"), "{}", p.converted_sql);
+        let w = ParsedSql::replace_bare_return_for_pg_wrap("BEGIN RETURN; имя := 1; END;");
+        assert!(w.contains("имя := 1"), "{}", w);
+        assert!(w.contains("EXIT rsdb_main"));
     }
 
     #[test]

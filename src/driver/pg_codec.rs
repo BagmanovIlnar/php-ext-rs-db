@@ -370,7 +370,10 @@ fn decode_array(col: &str, ty: &Type, elem: &Type, raw: &[u8]) -> Result<DbValue
         return Err(bad(col, ty, "bad array header"));
     }
     let len = be_i32(col, ty, &raw[12..16])?.max(0) as usize;
-    let mut pos = 20usize;
+    // hasnull != 0: a ceil(len/8)-byte null bitmap follows the header, before
+    // the elements (each element still carries its own length, -1 = NULL).
+    let has_nulls = be_i32(col, ty, &raw[4..8])? != 0;
+    let mut pos = 20 + if has_nulls { (len + 7) / 8 } else { 0 };
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
         let l = be_i32(col, ty, raw.get(pos..pos + 4).ok_or_else(|| bad(col, ty, "truncated array"))?)?;
@@ -433,6 +436,25 @@ mod tests {
             raw.extend_from_slice(&v.to_be_bytes());
         }
         assert_eq!(decode_numeric("n", &Type::NUMERIC, &raw).unwrap(), "0.05");
+    }
+
+    #[test]
+    fn array_with_null_elements() {
+        // int4[] '{1,NULL,3}': ndim=1, hasnull=1, oid=23, dim=3, lbound=1,
+        // bitmap 0b101, then the elements.
+        let mut raw = Vec::new();
+        for v in [1i32, 1, 23, 3, 1] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        raw.push(0b101);
+        for v in [4i32, 1, -1, 4, 3] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        let v = decode_array("c", &Type::INT4_ARRAY, &Type::INT4, &raw).unwrap();
+        assert_eq!(
+            v,
+            DbValue::Array(vec![DbValue::Integer(1), DbValue::Null, DbValue::Integer(3)])
+        );
     }
 
     #[test]

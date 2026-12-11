@@ -167,11 +167,16 @@ pub fn is_connection_lost(e: &Error) -> bool {
                 return false; // has a SQLSTATE: the server answered
             }
             let l = m.to_ascii_lowercase();
+            // Oracle: ORA-03113 / ORA-03135 (session died), DPI-1080 (ODPI-C
+            // reports the closed socket before OCI does).
             l.contains("connection closed")
+                || l.contains("connection was closed")
                 || l.contains("connection reset")
                 || l.contains("broken pipe")
                 || l.contains("error communicating with the server")
                 || l.contains("unexpected eof")
+                || l.contains("ora-03113")
+                || l.contains("ora-03135")
         }
         _ => false,
     }
@@ -781,4 +786,24 @@ impl RsDataBaseConnect {
 /// Convenience used by statements: error for a closed/stale lease.
 pub fn stale_lease_error() -> ext_php_rs::exception::PhpException {
     connection_error("connection was closed or replaced; statement is no longer valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_lost_detection() {
+        assert!(is_connection_lost(&Error::Connection("closed".into())));
+        assert!(is_connection_lost(&Error::Driver(
+            "ORA-03113: end-of-file on communication channel".into()
+        )));
+        assert!(is_connection_lost(&Error::Driver(
+            "DPI-1080: connection was closed by ORA-3113".into()
+        )));
+        assert!(!is_connection_lost(&Error::Driver(
+            "ORA-00942: table or view does not exist".into()
+        )));
+        assert!(!is_connection_lost(&Error::Driver("[42P01] no table".into())));
+    }
 }

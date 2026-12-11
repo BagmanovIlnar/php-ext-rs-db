@@ -38,6 +38,8 @@ pub struct Config {
     pub call_timeout_ms: u64,
     pub session_reset: SessionResetMode,
     pub parse_cache_entries: usize,
+    /// Soft limit: entries are sized by their SQL strings only (+64 B),
+    /// placeholder/segment vectors are not counted — expect some overshoot.
     pub parse_cache_max_bytes: usize,
     pub parse_cache_max_sql_bytes: usize,
     /// Max bytes when reading/writing CLOB/BLOB as a whole (plan open question 3).

@@ -53,7 +53,6 @@ pub struct ConnectionSnapshot {
 
 struct DsnPool {
     slots: Vec<ConnectionSlot>,
-    next_slot_id: u64,
     /// FIFO of waiter ids (ZTS). Empty on NTS in practice.
     waiters: VecDeque<u64>,
     next_waiter_id: u64,
@@ -63,7 +62,6 @@ impl DsnPool {
     fn new() -> Self {
         Self {
             slots: Vec::new(),
-            next_slot_id: 1,
             waiters: VecDeque::new(),
             next_waiter_id: 1,
         }
@@ -418,6 +416,10 @@ fn reserve_persistent_slot(
 ) -> Result<u64, Error> {
     with_registry(|reg| {
         let cfg = GlobalConfig::get();
+        // Slot ids are process-global: slots are looked up by id across pools
+        // (`slot_mut`), so per-pool counters would hand one DSN another DSN's
+        // connection.
+        let slot_id = reg.alloc_id();
         let pool = reg
             .pools
             .entry(canonical_key.to_string())
@@ -432,8 +434,6 @@ fn reserve_persistent_slot(
             return Err(Error::PoolExhausted);
         }
 
-        let slot_id = pool.next_slot_id;
-        pool.next_slot_id += 1;
         let mut slot = ConnectionSlot::new_reserved(
             slot_id,
             true,
@@ -490,7 +490,11 @@ fn finish_new_persistent(
 
     match out {
         Out::Leased(handle) => Ok(handle),
-        Out::Failed(e) => Err(e),
+        Out::Failed(e) => {
+            // Capacity freed: wake waiters of this DSN (ZTS).
+            notify_waiters();
+            Err(e)
+        }
         Out::Gone(Ok(conn)) => {
             conn.close();
             Err(Error::Internal(
@@ -921,6 +925,71 @@ mod tests {
         let snaps = connection_snapshots();
         assert!(snaps.is_empty());
         GlobalConfig::set(crate::config::Config::default()).unwrap();
+    }
+
+    #[test]
+    fn slot_ids_are_unique_across_pools() {
+        let _g = TEST_LOCK.lock().unwrap();
+        shutdown_all();
+        let a = Dsn::parse("pg://u:p@h:5432/a").unwrap();
+        let b = Dsn::parse("pg://u:p@h:5432/b").unwrap();
+        let id_a = reserve_persistent_slot(&a.canonical_key(), "m", &a, None).unwrap();
+        let id_b = reserve_persistent_slot(&b.canonical_key(), "m", &b, None).unwrap();
+        assert_ne!(id_a, id_b);
+        let key = b.canonical_key();
+        let found = with_registry(|reg| {
+            reg.slot_mut(id_b)
+                .map(|s| s.canonical_key.as_str() == key.as_str())
+                .unwrap_or(false)
+        });
+        assert!(found, "slot lookup by id returned another pool's slot");
+        shutdown_all();
+    }
+
+    #[test]
+    fn threaded_reserve_release_leaves_no_slots() {
+        // Registry bookkeeping only (no network): threads contend for the lock,
+        // half of them hit capacity, releases remove slots.
+        let _g = TEST_LOCK.lock().unwrap();
+        shutdown_all();
+        let dsn = Dsn::parse("pg://u:p@h:5432/stress").unwrap();
+        let key = dsn.canonical_key();
+        let max = GlobalConfig::get().max_connections_per_process;
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..300 {
+                        match reserve_persistent_slot(&key, "m", &dsn, None) {
+                            Ok(id) => {
+                                let lease = with_registry(|reg| {
+                                    let active: usize = reg
+                                        .pools
+                                        .values()
+                                        .map(|p| p.active_count())
+                                        .sum();
+                                    assert!(active <= max, "capacity exceeded: {active} > {max}");
+                                    reg.slot_mut(id).map(|s| LeaseHandle {
+                                        slot_id: id,
+                                        generation: s.lease_generation,
+                                        persistent: true,
+                                        canonical_key: key.clone(),
+                                        masked_address: "m".into(),
+                                        driver: DriverKind::Pg,
+                                    })
+                                })
+                                .expect("reserved slot vanished");
+                                release(lease, true).unwrap();
+                            }
+                            Err(Error::PoolExhausted) => {}
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                });
+            }
+        });
+        let left: usize = with_registry(|reg| reg.pools.values().map(|p| p.slots.len()).sum());
+        assert_eq!(left, 0, "slots leaked");
+        shutdown_all();
     }
 
     #[test]

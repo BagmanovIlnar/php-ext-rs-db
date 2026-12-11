@@ -56,7 +56,15 @@ impl OracleConnection {
             .call_timeout_ms
             .unwrap_or_else(|| GlobalConfig::get().call_timeout_ms);
         if call_ms > 0 {
-            let _ = conn.set_call_timeout(Some(std::time::Duration::from_millis(call_ms)));
+            // Fail loudly: a silently ignored timeout (Oracle client < 18c)
+            // would leave the user believing a statement_timeout is in place.
+            conn.set_call_timeout(Some(std::time::Duration::from_millis(call_ms)))
+                .map_err(|e| {
+                    Error::Connection(Error::sanitize_message(
+                        &format!("call_timeout_ms={call_ms}: {e}"),
+                        Some(&dsn.password),
+                    ))
+                })?;
         }
 
         Ok(OracleConnection { conn })

@@ -138,6 +138,14 @@ pub fn error_parts(e: &Error) -> (Option<String>, String) {
                 }
             }
         }
+        // Oracle driver format: "ORA-00942: table or view does not exist".
+        if let Some((code, tail)) = m.split_once(": ") {
+            if let Some(digits) = code.strip_prefix("ORA-") {
+                if digits.len() == 5 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return (Some(code.to_string()), tail.to_string());
+                }
+            }
+        }
     }
     (None, msg)
 }
@@ -181,4 +189,22 @@ pub fn usage_error(msg: impl Into<String>) -> PhpException {
 /// ```
 pub fn connection_error(msg: impl Into<String>) -> PhpException {
     exception_of(CONNECTION, msg.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_code_sqlstate_and_ora() {
+        let (code, msg) = error_parts(&Error::Driver("[42P01] no table".into()));
+        assert_eq!(code.as_deref(), Some("42P01"));
+        assert_eq!(msg, "no table");
+        let (code, msg) = error_parts(&Error::Driver(
+            "ORA-00942: table or view does not exist".into(),
+        ));
+        assert_eq!(code.as_deref(), Some("ORA-00942"));
+        assert_eq!(msg, "table or view does not exist");
+        assert_eq!(error_parts(&Error::Driver("ORA-00942:x".into())).0, None);
+    }
 }

@@ -1,9 +1,7 @@
 //! DSN parsing for Oracle (`oci8`) and PostgreSQL (`pg`).
 
 use crate::error::Error;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 
 /// Database driver kind derived from the DSN scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -161,13 +159,13 @@ impl Dsn {
         self.format_dsn(true)
     }
 
-    /// Stable pool key: normalized masked DSN plus password hash (plaintext password never appears).
+    /// Stable pool key: normalized masked DSN plus a SHA-256 fingerprint of the
+    /// password (the plaintext password never appears in the key; a 64-bit hash
+    /// would let two credentials collide in theory, sha2 is linked anyway).
     pub fn canonical_key(&self) -> String {
-        format!(
-            "{}#pwd={:016x}",
-            self.format_dsn(true),
-            hash_password(&self.password)
-        )
+        use sha2::{Digest, Sha256};
+        let fp = Sha256::digest(self.password.as_bytes());
+        format!("{}#pwd={}", self.format_dsn(true), hex::encode(fp))
     }
 
     fn format_dsn(&self, mask_password: bool) -> String {
@@ -274,11 +272,6 @@ impl Dsn {
     }
 }
 
-fn hash_password(password: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    password.hash(&mut h);
-    h.finish()
-}
 
 fn split_query(rest: &str) -> (&str, Option<&str>) {
     if let Some(q) = rest.find('?') {

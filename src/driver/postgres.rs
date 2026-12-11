@@ -144,6 +144,14 @@ impl PgConnection {
                     }
                     PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
                         builder.set_verify(SslVerifyMode::PEER);
+                        // libpq semantics: verify-ca checks the chain only,
+                        // verify-full also the host name (openssl checks it by default).
+                        if matches!(sslmode, PgSslMode::VerifyCa) {
+                            // openssl 0.10.81 has no const for X509_V_ERR_HOSTNAME_MISMATCH (62).
+                            builder.set_verify_callback(SslVerifyMode::PEER, |ok, ctx| {
+                                ok || ctx.error().as_raw() == 62
+                            });
+                        }
                         if let Some(ref path) = dsn.sslrootcert {
                             builder
                                 .set_ca_file(path)

@@ -124,14 +124,26 @@ pub extern "C" fn rinit(_ty: i32, _module_number: i32) -> i32 {
 
 /// `RSHUTDOWN`: release all leases (registry and orphans), invalidate binds, drop object refs.
 pub extern "C" fn rshutdown(_ty: i32, _module_number: i32) -> i32 {
-    let _ = catch_unwind(request::shutdown);
+    report_panic(catch_unwind(request::shutdown), "request");
     0
 }
 
 /// `MSHUTDOWN`: close every connection of the process registry.
 pub extern "C" fn mshutdown(_ty: i32, _module_number: i32) -> i32 {
-    let _ = catch_unwind(pool::shutdown_all);
+    report_panic(catch_unwind(pool::shutdown_all), "module");
     0
+}
+
+/// A panic during shutdown can leak leases; surface it on stderr (php-fpm
+/// error log) instead of swallowing it.
+fn report_panic(r: Result<(), Box<dyn std::any::Any + Send>>, phase: &str) {
+    let Err(p) = r else { return };
+    let msg = p
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string());
+    eprintln!("rs_database_connect: {phase} shutdown panicked ({msg}); connections may have leaked");
 }
 
 /// `phpinfo()` / `php -i` section.
