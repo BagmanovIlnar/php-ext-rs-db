@@ -11,6 +11,7 @@
 //! | `prepare`     | `RsDataBasePrepare` (SQL, binds, execute, fetch)                      |
 //! | `bind`        | `RsDataBaseBind` (bind parameter object)                              |
 //! | `cursor`      | `RsDataBaseCursor` (OUT cursor result) and the shared row cursor      |
+//! | `lob`         | `RsDataBaseLob` (chunked LOB reader/writer)                            |
 //! | `lifecycle`   | `MINIT` / `RINIT` / `RSHUTDOWN` / `MSHUTDOWN`, INI registration      |
 //!
 //! Everything in this module tree runs on the PHP thread only.
@@ -21,5 +22,6 @@ pub mod convert;
 pub mod cursor;
 pub mod exception;
 pub mod lifecycle;
+pub mod lob;
 pub mod prepare;
 pub mod request;

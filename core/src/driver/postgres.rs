@@ -5,12 +5,14 @@
 
 use crate::bind_value::{bind_type, map_tdo_to_pg, BindSpec, BindValue, PgCollectionKind};
 use crate::config::{GlobalConfig, SessionResetMode};
-use crate::dsn::{ColumnCase, Dsn, PgSslMode};
 use crate::driver::pg_codec::{array_literal, bind_to_text_param, decode_cell, Raw};
-use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, RowSet};
-use crate::error::Error;
+use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
+use crate::dsn::{ColumnCase, Dsn, PgSslMode};
+use crate::error::{DbError, Error};
+use crate::tx::{TransactionState, TxSnapshot};
+use fallible_iterator::FallibleIterator;
 use postgres::types::Type;
-use postgres::{Client, NoTls, Row, Statement};
+use postgres::{Client, NoTls, Row, RowIter, Statement};
 use postgres_openssl::MakeTlsConnector;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -21,10 +23,36 @@ const SESSION_RESET_TIMEOUT_MS: u64 = 5_000;
 
 /// PostgreSQL physical connection wrapper.
 pub struct PgConnection {
-    client: Client,
-    physical_tx: bool,
+    /// Boxed so its address is fixed: the open stream borrows it.
+    client: Box<Client>,
+    stream: Option<PgStream>,
+    /// Open large object (bug.md §5.3 / §11.5): a server-side descriptor that
+    /// lives inside the current transaction (`lo_open`/`loread`/`lowrite`).
+    lob: Option<PgLob>,
+    /// Single source of truth for transaction bookkeeping (bug.md §12B).
+    tx: TransactionState,
     statement_rollback: bool,
     stmt_cache: StmtCache,
+}
+
+struct PgLob {
+    fd: i32,
+    size: u64,
+    pos: u64,
+}
+
+/// `INV_READ | INV_WRITE`.
+const LO_RW: i32 = 0x2_0000 | 0x4_0000;
+
+/// A lazily fetched SELECT (bug.md §9 P3 / §11.1). `iter` borrows the boxed
+/// `Client`; nothing else may touch the client while the stream is open
+/// (`close_stream` runs first in every other statement path).
+struct PgStream {
+    iter: RowIter<'static>,
+    /// Keeps the column metadata (types, names) for the batches.
+    stmt: Statement,
+    column_case: ColumnCase,
+    done: bool,
 }
 
 struct StmtCache {
@@ -38,9 +66,10 @@ struct StmtCache {
 }
 
 impl StmtCache {
+    /// `max == 0` disables caching entirely (bug.md §6.2).
     fn new(max: usize) -> Self {
         Self {
-            max: max.max(1),
+            max,
             order: VecDeque::new(),
             map: HashMap::new(),
             evicted_since_reset: 0,
@@ -69,10 +98,13 @@ impl StmtCache {
         }
     }
 
-    fn insert(&mut self, client: &mut Client, sql: String, stmt: Statement) {
+    fn insert(&mut self, client: &mut Client, sql: String, stmt: Statement) -> Result<(), Error> {
+        if self.max == 0 {
+            return Ok(()); // disabled: every statement is prepared and dropped
+        }
         if self.map.contains_key(&sql) {
             self.map.insert(sql.clone(), stmt);
-            return;
+            return Ok(());
         }
         while self.map.len() >= self.max {
             if let Some(old) = self.order.pop_front() {
@@ -91,12 +123,18 @@ impl StmtCache {
 
         // Bound server-side statement leakage: once as many statements have
         // been evicted as the cache holds, deallocate everything and start
-        // fresh (the current statement is re-prepared on its next use).
+        // fresh (the current statement is re-prepared on its next use). A
+        // failed DEALLOCATE means the server state is unknown: surface it (the
+        // connection is then dropped by the pool) instead of pretending the
+        // cache is consistent (bug.md §6.2).
         if self.evicted_since_reset >= self.max {
-            let _ = client.batch_execute("DEALLOCATE ALL");
+            client
+                .batch_execute("DEALLOCATE ALL")
+                .map_err(map_driver_err)?;
             self.evicted_since_reset = 0;
             self.clear();
         }
+        Ok(())
     }
 }
 
@@ -126,6 +164,10 @@ impl PgConnection {
         let mut options = Vec::new();
         if call_ms > 0 {
             options.push(format!("-c statement_timeout={}", call_ms));
+        }
+        if dsn.access_mode == crate::dsn::AccessMode::ReadOnly {
+            // Every transaction on this session is read-only (bug.md §11.8).
+            options.push("-c default_transaction_read_only=on".to_string());
         }
         if !options.is_empty() {
             pg.options(&options.join(" "));
@@ -161,19 +203,33 @@ impl PgConnection {
                     PgSslMode::Disable => unreachable!(),
                 }
                 let tls = MakeTlsConnector::new(builder.build());
-                pg.connect(tls).map_err(map_connect_err(dsn))?
+                let attempt = pg.connect(tls);
+                match attempt {
+                    Err(e) if sslmode == PgSslMode::Prefer && !server_answered(&e) => {
+                        // libpq `prefer`: TLS negotiation failed (server without
+                        // TLS, handshake error) — retry without TLS. A server
+                        // that *answered* (SQLSTATE: wrong password, db missing)
+                        // proves TLS works, so that is never downgraded.
+                        let _ = &e;
+                        pg.connect(NoTls).map_err(map_connect_err(dsn))?
+                    }
+                    other => other.map_err(map_connect_err(dsn))?,
+                }
             }
         };
 
         Ok(Self {
-            client,
-            physical_tx: false,
+            client: Box::new(client),
+            stream: None,
+            lob: None,
+            tx: TransactionState::default(),
             statement_rollback: dsn.statement_rollback,
             stmt_cache: StmtCache::new(cfg.stmt_cache_size),
         })
     }
 
     pub fn ping(&mut self) -> Result<bool, Error> {
+        self.close_stream();
         match self.client.simple_query("SELECT 1") {
             Ok(_) => Ok(true),
             Err(e) => {
@@ -184,78 +240,81 @@ impl PgConnection {
     }
 
     fn ensure_physical_tx(&mut self) -> Result<(), Error> {
-        if !self.physical_tx {
-            self.client
-                .batch_execute("BEGIN")
-                .map_err(map_driver_err)?;
-            self.physical_tx = true;
+        if !self.tx.physical_active() {
+            self.client.batch_execute("BEGIN").map_err(map_driver_err)?;
+            self.tx.statement_executed();
         }
         Ok(())
     }
 
+    pub fn tx_state(&self) -> TxSnapshot {
+        self.tx.snapshot()
+    }
+
     pub fn begin(&mut self) -> Result<(), Error> {
-        self.ensure_physical_tx()
+        self.ensure_physical_tx()?;
+        self.tx.began();
+        Ok(())
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
-        if self.physical_tx {
-            self.client.batch_execute("COMMIT").map_err(map_driver_err)?;
-            self.physical_tx = false;
+        self.close_stream();
+        self.lob = None; // the server closes large-object descriptors at COMMIT
+        if self.tx.physical_active() {
+            self.client
+                .batch_execute("COMMIT")
+                .map_err(map_driver_err)?;
         }
+        self.tx.ended();
         Ok(())
     }
 
     pub fn rollback(&mut self) -> Result<(), Error> {
-        if self.physical_tx {
+        self.close_stream();
+        self.lob = None;
+        if self.tx.physical_active() {
             self.client
                 .batch_execute("ROLLBACK")
                 .map_err(map_driver_err)?;
-            self.physical_tx = false;
         }
+        self.tx.ended();
         Ok(())
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<(), Error> {
         self.ensure_physical_tx()?;
         let sql = format!("SAVEPOINT {}", quote_ident(name));
-        self.client.batch_execute(&sql).map_err(map_driver_err)
+        self.client.batch_execute(&sql).map_err(map_driver_err)?;
+        self.tx.nested(name);
+        Ok(())
+    }
+
+    pub fn named_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.ensure_physical_tx()?;
+        let sql = format!("SAVEPOINT {}", quote_ident(name));
+        self.client.batch_execute(&sql).map_err(map_driver_err)?;
+        self.tx.named(name);
+        Ok(())
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
         let sql = format!("RELEASE SAVEPOINT {}", quote_ident(name));
-        self.client.batch_execute(&sql).map_err(map_driver_err)
+        self.client.batch_execute(&sql).map_err(map_driver_err)?;
+        self.tx.released(name);
+        Ok(())
     }
 
+    /// `ROLLBACK TO SAVEPOINT` keeps the savepoint (release it explicitly to
+    /// end a nesting level); savepoints created after it are gone.
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), Error> {
         let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_ident(name));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
-        self.release_savepoint(name)
+        self.tx.rolled_back_to(name);
+        Ok(())
     }
 
     pub fn execute_simple(&mut self, sql: &str) -> Result<ExecuteOutcome, Error> {
         self.prepare_execute_specs(sql, &[], ColumnCase::Upper)
-    }
-
-    pub fn prepare_execute(
-        &mut self,
-        sql: &str,
-        binds: &[BindValue],
-        column_case: ColumnCase,
-    ) -> Result<ExecuteOutcome, Error> {
-        let specs: Vec<BindSpec> = binds
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                BindSpec::new(
-                    format!("p{}", i + 1),
-                    v.clone(),
-                    v.inferred_type_name(),
-                    None,
-                    false,
-                )
-            })
-            .collect();
-        self.prepare_execute_specs(sql, &specs, column_case)
     }
 
     pub fn prepare_execute_specs(
@@ -264,6 +323,8 @@ impl PgConnection {
         binds: &[BindSpec],
         column_case: ColumnCase,
     ) -> Result<ExecuteOutcome, Error> {
+        self.close_stream();
+        self.close_lob();
         self.ensure_physical_tx()?;
         for b in binds {
             b.check_lob_limit()?;
@@ -271,10 +332,256 @@ impl PgConnection {
         }
 
         let run = |c: &mut Self| c.execute_cached(sql, binds, column_case, true);
-        if self.statement_rollback && self.physical_tx {
+        // Without the statement savepoint any server error aborts the whole
+        // transaction (`25P02` on the next statement) until `ROLLBACK`.
+        let r = if self.statement_rollback && self.tx.physical_active() {
             self.with_statement_savepoint(run)
         } else {
-            run(self)
+            let r = run(self);
+            if let Err(e) = &r {
+                self.tx.statement_failed(matches!(e, Error::Db(_)));
+            }
+            r
+        };
+        if r.is_ok() {
+            self.tx.statement_executed();
+        }
+        r
+    }
+
+    /// Prepared statement from the cache (or freshly prepared and cached).
+    fn cached_statement(&mut self, sql: &str) -> Result<Statement, Error> {
+        if let Some(s) = self.stmt_cache.get_cloned(sql) {
+            return Ok(s);
+        }
+        let s = self.client.prepare(sql).map_err(map_driver_err)?;
+        self.stmt_cache
+            .insert(&mut self.client, sql.to_string(), s.clone())?;
+        Ok(s)
+    }
+
+    /// Open a streaming SELECT (bug.md §9 P3, §11.1): the server pushes rows as
+    /// the client reads them, so memory stays bounded by the batch size.
+    pub fn open_stream(
+        &mut self,
+        sql: &str,
+        binds: &[BindSpec],
+        column_case: ColumnCase,
+    ) -> Result<Vec<ColumnInfo>, Error> {
+        self.close_stream();
+        self.ensure_physical_tx()?;
+        for b in binds {
+            b.check_lob_limit()?;
+            validate_pg_bind(b)?;
+        }
+        let stmt = self.cached_statement(sql)?;
+        let params = build_params(binds)?;
+        let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
+            params.iter().map(|p| p.as_ref()).collect();
+        // SAFETY: the iterator borrows `self.client`, which lives in a `Box`
+        // (fixed address) for the lifetime of the connection and is not used
+        // while the stream is open; the stream is dropped by `close_stream`.
+        let iter: RowIter<'static> = unsafe {
+            std::mem::transmute(
+                self.client
+                    .query_raw(&stmt, param_refs)
+                    .map_err(map_driver_err)?,
+            )
+        };
+        let info: Vec<ColumnInfo> = stmt
+            .columns()
+            .iter()
+            .map(|c| ColumnInfo {
+                name: apply_column_case(c.name(), column_case),
+            })
+            .collect();
+        self.tx.statement_executed();
+        self.stream = Some(PgStream {
+            iter,
+            stmt,
+            column_case,
+            done: false,
+        });
+        Ok(info)
+    }
+
+    /// Fetch up to `batch` rows of the open stream; `Ok(None)` when exhausted.
+    pub fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
+        let st = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| Error::Driver("no open stream".into()))?;
+        if st.done {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        for _ in 0..batch.max(1) {
+            match st.iter.next() {
+                Ok(Some(r)) => rows.push(r),
+                Ok(None) => {
+                    st.done = true;
+                    break;
+                }
+                Err(e) => return Err(map_driver_err(e)),
+            }
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        rows_to_set(&rows, st.stmt.columns(), st.column_case).map(Some)
+    }
+
+    /// Drain and drop the open stream (if any) so the connection's protocol
+    /// state is consistent again.
+    pub fn close_stream(&mut self) {
+        if let Some(mut st) = self.stream.take() {
+            while !st.done {
+                match st.iter.next() {
+                    Ok(Some(_)) => {}
+                    _ => st.done = true,
+                }
+            }
+        }
+    }
+
+    /// One-value helper over the plain client (no statement bookkeeping).
+    fn scalar<T: postgres::types::FromSqlOwned>(
+        &mut self,
+        sql: &str,
+        params: &[&'_ (dyn postgres::types::ToSql + Sync + '_)],
+    ) -> Result<Option<T>, Error> {
+        let stmt = self.cached_statement(sql)?;
+        let types: Vec<String> = stmt.params().iter().map(|t| t.name().to_string()).collect();
+        let rows = self
+            .client
+            .query(&stmt, params)
+            .map_err(|e| Error::Driver(format!("{sql} [{}]: {e}", types.join(","))))?;
+        match rows.first() {
+            None => Ok(None),
+            Some(row) => row
+                .try_get::<_, Option<T>>(0)
+                .map_err(|e| Error::Driver(format!("{sql}: {e}"))),
+        }
+    }
+
+    /// Keep the large object of column `column` (an `oid`; first column when
+    /// empty) open for chunked access. The `sql` must return one row.
+    pub fn open_lob(
+        &mut self,
+        sql: &str,
+        binds: &[BindSpec],
+        column: &str,
+    ) -> Result<LobInfo, Error> {
+        self.close_lob();
+        self.close_stream();
+        self.ensure_physical_tx()?;
+        for b in binds {
+            b.check_lob_limit()?;
+            validate_pg_bind(b)?;
+        }
+        let stmt = self.cached_statement(sql)?;
+        let params = build_params(binds)?;
+        let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
+            params.iter().map(|p| p.as_ref()).collect();
+        let rows = self
+            .client
+            .query(&stmt, &param_refs)
+            .map_err(map_driver_err)?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::Driver("fetchLobStream(): the query returned no row".into()))?;
+        let cols = stmt.columns();
+        let idx = if column.is_empty() {
+            0
+        } else {
+            cols.iter()
+                .position(|c| c.name().eq_ignore_ascii_case(column))
+                .ok_or_else(|| Error::Bind(format!("column '{}' not found", column)))?
+        };
+        // `oid` columns deserialize into `postgres::types::Oid` only.
+        let loid: postgres::types::Oid = row
+            .try_get::<_, Option<postgres::types::Oid>>(idx)
+            .map_err(|e| Error::Driver(format!("column '{}': {e}", column)))?
+            .ok_or_else(|| Error::Bind(format!("column '{}' is NULL", column)))?;
+        let fd: i32 = self
+            .scalar("SELECT lo_open($1, $2) AS fd", &[&loid, &LO_RW])?
+            .ok_or_else(|| Error::Driver("lo_open returned nothing".into()))?;
+        // `lo_lseek` returns the new position as int4; seeking to the end (whence 2) gives the size.
+        let size: i32 = self
+            .scalar("SELECT lo_lseek($1, 0, 2) AS size", &[&fd])?
+            .unwrap_or(0);
+        self.scalar::<i32>("SELECT lo_lseek($1, 0, 0) AS pos", &[&fd])?;
+        self.tx.statement_executed();
+        let size = size.max(0) as u64;
+        self.lob = Some(PgLob { fd, size, pos: 0 });
+        Ok(LobInfo {
+            size,
+            binary: true,
+            writable: true,
+        })
+    }
+
+    pub fn read_lob(&mut self, len: usize) -> Result<Vec<u8>, Error> {
+        let fd = self.lob_fd()?;
+        let n = len.clamp(1, 1 << 20) as i32;
+        let chunk: Option<Vec<u8>> = self.scalar("SELECT loread($1, $2) AS chunk", &[&fd, &n])?;
+        let chunk = chunk.unwrap_or_default();
+        self.lob_advance(chunk.len() as u64);
+        Ok(chunk)
+    }
+
+    pub fn write_lob(&mut self, data: &[u8]) -> Result<usize, Error> {
+        let fd = self.lob_fd()?;
+        let n: Option<i32> = self.scalar("SELECT lowrite($1, $2) AS n", &[&fd, &data.to_vec()])?;
+        let n = n.unwrap_or(0).max(0) as usize;
+        self.lob_advance(n as u64);
+        Ok(n)
+    }
+
+    pub fn seek_lob(&mut self, offset: u64) -> Result<(), Error> {
+        let fd = self.lob_fd()?;
+        let off = i32::try_from(offset)
+            .map_err(|_| Error::Bind("LOB offset too large (max 2 GB)".into()))?;
+        self.scalar::<i32>("SELECT lo_lseek($1, $2, 0) AS pos", &[&fd, &off])?;
+        if let Some(l) = self.lob.as_mut() {
+            l.pos = offset.min(l.size);
+        }
+        Ok(())
+    }
+
+    fn lob_fd(&self) -> Result<i32, Error> {
+        self.lob
+            .as_ref()
+            .map(|l| l.fd)
+            .ok_or_else(|| Error::Driver("no open LOB".into()))
+    }
+
+    fn lob_advance(&mut self, n: u64) {
+        if let Some(l) = self.lob.as_mut() {
+            l.pos = l.pos.saturating_add(n);
+            l.size = l.size.max(l.pos);
+        }
+    }
+
+    pub fn lob_size(&self) -> Result<u64, Error> {
+        self.lob
+            .as_ref()
+            .map(|l| l.size)
+            .ok_or_else(|| Error::Driver("no open LOB".into()))
+    }
+
+    pub fn lob_eof(&self) -> Result<bool, Error> {
+        let l = self
+            .lob
+            .as_ref()
+            .ok_or_else(|| Error::Driver("no open LOB".into()))?;
+        Ok(l.pos >= l.size)
+    }
+
+    /// `lo_close` + forget. The server closes descriptors at transaction end anyway.
+    pub fn close_lob(&mut self) {
+        if let Some(l) = self.lob.take() {
+            let _ = self.scalar::<i32>("SELECT lo_close($1) AS r", &[&l.fd]);
         }
     }
 
@@ -289,14 +596,7 @@ impl PgConnection {
         let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
             params.iter().map(|p| p.as_ref()).collect();
 
-        let stmt = if let Some(s) = self.stmt_cache.get_cloned(sql) {
-            s
-        } else {
-            let s = self.client.prepare(sql).map_err(map_driver_err)?;
-            self.stmt_cache
-                .insert(&mut self.client, sql.to_string(), s.clone());
-            s
-        };
+        let stmt = self.cached_statement(sql)?;
 
         let result = self.run_statement(&stmt, &param_refs, binds, column_case);
         match result {
@@ -410,35 +710,41 @@ impl PgConnection {
     where
         F: FnOnce(&mut Self) -> Result<ExecuteOutcome, Error>,
     {
-        self.savepoint(STMT_SAVEPOINT)?;
+        // Raw SQL, not the level-tracking API: the statement savepoint is
+        // invisible to `beginTransaction()` nesting (bug.md §12B).
+        let sql = format!("SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
+        self.client.batch_execute(&sql).map_err(map_driver_err)?;
         match f(self) {
             Ok(v) => {
-                self.release_savepoint(STMT_SAVEPOINT)?;
+                let sql = format!("RELEASE SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
+                self.client.batch_execute(&sql).map_err(map_driver_err)?;
                 Ok(v)
             }
             Err(e) => {
-                let _ = self.rollback_to_savepoint(STMT_SAVEPOINT);
+                let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
+                let _ = self.client.batch_execute(&sql);
                 Err(e)
             }
         }
     }
 
     pub fn discard_session(&mut self, mode: SessionResetMode) -> Result<(), Error> {
+        self.close_stream();
+        self.lob = None;
         // Cap reset to 5s so a hung socket cannot block RSHUTDOWN.
-        let _ = self
-            .client
-            .batch_execute(&format!("SET statement_timeout = {}", SESSION_RESET_TIMEOUT_MS));
+        let _ = self.client.batch_execute(&format!(
+            "SET statement_timeout = {}",
+            SESSION_RESET_TIMEOUT_MS
+        ));
         let result = match mode {
             SessionResetMode::Off => Ok(()),
             SessionResetMode::Full => {
-                self.physical_tx = false;
                 self.stmt_cache.clear();
                 self.client
                     .batch_execute("DISCARD ALL")
                     .map_err(map_driver_err)
             }
-            SessionResetMode::Soft => {
-                self.physical_tx = false;
+            SessionResetMode::Close | SessionResetMode::Soft => {
                 // Soft keeps prepared statements; clear only our client-side LRU names
                 // that DISCARD would otherwise remove — Soft intentionally skips DEALLOCATE ALL.
                 self.client
@@ -450,6 +756,7 @@ impl PgConnection {
             }
         };
         let _ = self.client.batch_execute("RESET statement_timeout");
+        self.tx.ended();
         result
     }
 
@@ -477,9 +784,7 @@ fn validate_pg_bind(b: &BindSpec) -> Result<(), Error> {
     }
 }
 
-fn build_params(
-    binds: &[BindSpec],
-) -> Result<Vec<Box<dyn postgres::types::ToSql + Sync>>, Error> {
+fn build_params(binds: &[BindSpec]) -> Result<Vec<Box<dyn postgres::types::ToSql + Sync>>, Error> {
     let mut out = Vec::with_capacity(binds.len());
     for b in binds {
         // Cursor OUT placeholders are not sent as SQL params when using DO wrappers;
@@ -523,7 +828,9 @@ fn coerce_collection_items(
                     .map_err(|_| Error::Bind(format!("D_CL_ID element not integer: {}", s)))?;
                 out.push(BindValue::Integer(i));
             }
-            (PgCollectionKind::Text, BindValue::String(s)) => out.push(BindValue::String(s.clone())),
+            (PgCollectionKind::Text, BindValue::String(s)) => {
+                out.push(BindValue::String(s.clone()))
+            }
             (PgCollectionKind::Text, BindValue::Integer(i)) => {
                 out.push(BindValue::String(i.to_string()))
             }
@@ -540,18 +847,19 @@ fn coerce_collection_items(
 }
 
 fn is_stale_plan_error(e: &Error) -> bool {
-    let msg = e.to_string();
-    if msg.contains("[26000]") {
-        return true;
-    }
-    if msg.contains("[0A000]")
-        && msg
+    match e.code() {
+        Some("26000") => true, // invalid sql statement name
+        Some("0A000") => e
+            .to_string()
             .to_ascii_lowercase()
-            .contains("cached plan must not change result type")
-    {
-        return true;
+            .contains("cached plan must not change result type"),
+        _ => false,
     }
-    false
+}
+
+/// Did the server already answer with a SQLSTATE? (Then TLS/TCP are fine.)
+fn server_answered(e: &postgres::Error) -> bool {
+    e.code().is_some()
 }
 
 fn map_connect_err(dsn: &Dsn) -> impl Fn(postgres::Error) -> Error {
@@ -563,16 +871,14 @@ fn map_connect_err(dsn: &Dsn) -> impl Fn(postgres::Error) -> Error {
 }
 
 fn map_driver_err(e: postgres::Error) -> Error {
-    let code = e.code().map(|c| c.code().to_string());
     let msg = match e.as_db_error() {
         Some(d) => d.message().to_string(),
         None => e.to_string(),
     };
-    Error::Driver(format!(
-        "{}{}",
-        code.map(|c| format!("[{}] ", c)).unwrap_or_default(),
-        msg
-    ))
+    match e.code() {
+        Some(c) => Error::Db(DbError::pg(c.code(), msg)),
+        None => Error::Driver(msg),
+    }
 }
 
 fn quote_ident(name: &str) -> String {
@@ -629,13 +935,14 @@ mod tests {
 
     #[test]
     fn stale_plan_detection() {
-        let e = Error::Driver(
-            "[0A000] cached plan must not change result type".into(),
-        );
+        let e = Error::Db(DbError::pg(
+            "0A000",
+            "cached plan must not change result type",
+        ));
         assert!(is_stale_plan_error(&e));
-        let e2 = Error::Driver("[0A000] something else".into());
+        let e2 = Error::Db(DbError::pg("0A000", "something else"));
         assert!(!is_stale_plan_error(&e2));
-        let e3 = Error::Driver("[26000] invalid sql statement name".into());
+        let e3 = Error::Db(DbError::pg("26000", "invalid sql statement name"));
         assert!(is_stale_plan_error(&e3));
     }
 }

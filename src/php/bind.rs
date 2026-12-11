@@ -19,6 +19,7 @@
 
 use crate::error::Error;
 use crate::php::convert::{current_arg_reference, guard, is_known_bind_type, PhpResult};
+use crate::php::exception::php_exception;
 use crate::php::exception::usage_error;
 use ext_php_rs::flags::ClassFlags;
 use ext_php_rs::prelude::*;
@@ -134,7 +135,7 @@ impl RsDataBaseBind {
         name: String,
     ) -> PhpResult<&mut ZendClassObject<RsDataBaseBind>> {
         guard(|| {
-            let normalized = normalize_bind_name(&name)?;
+            let normalized = normalize_bind_name(&name).map_err(php_exception)?;
             self_.state.borrow_mut().name = Some(normalized);
             Ok(())
         })?;

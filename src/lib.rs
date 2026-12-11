@@ -1,20 +1,15 @@
 #![cfg_attr(windows, feature(abi_vectorcall))]
-//! `rs_database_connect`: Rust core (dsn, pool, drivers, SQL parser) plus the PHP
-//! extension bindings in [`php`].
+//! `rs_database_connect`: PHP extension bindings in [`php`] on top of the
+//! PHP-agnostic `rs-db-core` (dsn, pool, drivers, SQL parser), re-exported here.
 
-pub mod bind_value;
-pub mod config;
-pub mod driver;
-pub mod dsn;
-pub mod error;
+pub use rs_db_core::{bind_value, config, driver, dsn, error, metrics, pool, sql, tx};
 pub mod php;
-pub mod pool;
-pub mod sql;
 
 use crate::php::bind::RsDataBaseBind;
 use crate::php::connect::RsDataBaseConnect;
 use crate::php::cursor::RsDataBaseCursor;
 use crate::php::lifecycle::{minfo, minit, mshutdown, rinit, rshutdown};
+use crate::php::lob::RsDataBaseLob;
 use crate::php::prepare::RsDataBasePrepare;
 use ext_php_rs::prelude::*;
 
@@ -29,6 +24,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<RsDataBasePrepare>()
         .class::<RsDataBaseBind>()
         .class::<RsDataBaseCursor>()
+        .class::<RsDataBaseLob>()
         .request_startup_function(rinit)
         .request_shutdown_function(rshutdown)
         .shutdown_function(mshutdown)

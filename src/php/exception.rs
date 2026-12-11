@@ -30,11 +30,13 @@
 //! ```
 
 use crate::error::Error;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use crate::php::convert::{assoc_zval, bool_zval, str_zval};
+use ext_php_rs::builders::ClassBuilder;
 use ext_php_rs::exception::PhpException;
 use ext_php_rs::flags::ClassFlags;
-use ext_php_rs::builders::ClassBuilder;
+use ext_php_rs::types::Zval;
 use ext_php_rs::zend::{ce, ClassEntry};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Names of the registered PHP exception classes.
 pub const BASE: &str = "RsDataBaseException";
@@ -113,59 +115,56 @@ pub fn error_message(e: &Error) -> String {
         | Error::Bind(m)
         | Error::Driver(m)
         | Error::Internal(m) => m.clone(),
+        Error::Db(d) => d.message.clone(),
         Error::PoolExhausted | Error::PoolTimeout => e.to_string(),
     }
 }
 
-/// Split a driver error into `(SQLSTATE or ORA code, message)`.
-///
-/// The PostgreSQL driver formats errors as `"[42P01] relation ... does not exist"`.
+/// Split an error into `(server code or None, message)`; the code comes from the
+/// classified `Error::Db` variant, never from message text.
 ///
 /// # Example
 ///
 /// ```ignore
-/// let (code, msg) = error_parts(&Error::Driver("[42P01] no table".into()));
+/// let (code, msg) = error_parts(&Error::Db(DbError::pg("42P01", "no table")));
 /// assert_eq!(code.as_deref(), Some("42P01"));
 /// assert_eq!(msg, "no table");
 /// ```
 pub fn error_parts(e: &Error) -> (Option<String>, String) {
-    let msg = error_message(e);
-    if let Error::Driver(m) = e {
-        if let Some(rest) = m.strip_prefix('[') {
-            if let Some((code, tail)) = rest.split_once("] ") {
-                if !code.is_empty() && code.len() <= 16 && !code.contains(' ') {
-                    return (Some(code.to_string()), tail.to_string());
-                }
-            }
-        }
-        // Oracle driver format: "ORA-00942: table or view does not exist".
-        if let Some((code, tail)) = m.split_once(": ") {
-            if let Some(digits) = code.strip_prefix("ORA-") {
-                if digits.len() == 5 && digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return (Some(code.to_string()), tail.to_string());
-                }
-            }
-        }
-    }
-    (None, msg)
+    (e.code().map(str::to_string), error_message(e))
 }
 
-impl From<Error> for PhpException {
-    /// Map a core error to the matching PHP exception class.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let ex: PhpException = Error::PoolExhausted.into(); // RsDataBasePoolExhaustedException
-    /// ```
-    fn from(e: Error) -> Self {
-        let msg = error_message(&e);
-        match e {
-            Error::Connection(_) => exception_of(CONNECTION, msg),
-            Error::PoolExhausted => exception_of(POOL_EXHAUSTED, msg),
-            Error::PoolTimeout => exception_of(POOL_TIMEOUT, msg),
-            _ => exception_of(BASE, msg),
-        }
+/// `getErrorInfo()` array: classified error for programmatic decisions (bug.md §12C).
+pub fn error_info_zval(e: &Error) -> Zval {
+    let mut entries: Vec<(String, Zval)> = vec![("kind".into(), str_zval(e.kind().as_str()))];
+    if let Some(c) = e.code() {
+        entries.push(("code".into(), str_zval(c)));
+    }
+    entries.push(("message".into(), str_zval(&error_message(e))));
+    entries.push(("retryable".into(), bool_zval(e.is_retryable())));
+    entries.push(("connection_lost".into(), bool_zval(e.is_connection_lost())));
+    entries.push((
+        "transaction_aborted".into(),
+        bool_zval(e.is_transaction_aborted()),
+    ));
+    assoc_zval(entries)
+}
+
+/// Map a core error to the matching PHP exception class (no `From` impl:
+/// orphan rule — `Error` lives in `rs-db-core`, `PhpException` in ext-php-rs).
+///
+/// # Example
+///
+/// ```ignore
+/// let ex = php_exception(Error::PoolExhausted); // RsDataBasePoolExhaustedException
+/// ```
+pub fn php_exception(e: Error) -> PhpException {
+    let msg = error_message(&e);
+    match e {
+        Error::Connection(_) => exception_of(CONNECTION, msg),
+        Error::PoolExhausted => exception_of(POOL_EXHAUSTED, msg),
+        Error::PoolTimeout => exception_of(POOL_TIMEOUT, msg),
+        _ => exception_of(BASE, msg),
     }
 }
 
@@ -197,14 +196,20 @@ mod tests {
 
     #[test]
     fn error_code_sqlstate_and_ora() {
-        let (code, msg) = error_parts(&Error::Driver("[42P01] no table".into()));
+        use crate::error::DbError;
+        let (code, msg) = error_parts(&Error::Db(DbError::pg("42P01", "no table")));
         assert_eq!(code.as_deref(), Some("42P01"));
         assert_eq!(msg, "no table");
-        let (code, msg) = error_parts(&Error::Driver(
-            "ORA-00942: table or view does not exist".into(),
-        ));
+        let (code, msg) = error_parts(&Error::Db(DbError::oracle(
+            942,
+            "table or view does not exist",
+        )));
         assert_eq!(code.as_deref(), Some("ORA-00942"));
         assert_eq!(msg, "table or view does not exist");
-        assert_eq!(error_parts(&Error::Driver("ORA-00942:x".into())).0, None);
+        // Code-less driver errors (socket, ODPI-C) carry no server code.
+        assert_eq!(
+            error_parts(&Error::Driver("connection reset".into())).0,
+            None
+        );
     }
 }

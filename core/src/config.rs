@@ -9,8 +9,14 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionResetMode {
     Off = 0,
+    /// PostgreSQL `DISCARD ALL`; Oracle `DBMS_SESSION.RESET_PACKAGE` — which
+    /// does **not** undo `ALTER SESSION`, NLS settings, `CURRENT_SCHEMA`,
+    /// application context or roles.
     Full = 1,
     Soft = 2,
+    /// Strict isolation (bug.md §5.1): never return a used connection to the
+    /// pool — close it instead of pretending the session is clean.
+    Close = 3,
 }
 
 impl SessionResetMode {
@@ -19,6 +25,7 @@ impl SessionResetMode {
             0 => Ok(SessionResetMode::Off),
             1 => Ok(SessionResetMode::Full),
             2 => Ok(SessionResetMode::Soft),
+            3 => Ok(SessionResetMode::Close),
             other => Err(Error::Internal(format!(
                 "invalid session_reset value {}",
                 other
@@ -44,8 +51,11 @@ pub struct Config {
     pub parse_cache_max_sql_bytes: usize,
     /// Max bytes when reading/writing CLOB/BLOB as a whole (plan open question 3).
     pub lob_max_bytes: usize,
-    /// Max server-side / ODPI statement cache entries per connection.
+    /// Max server-side / ODPI statement cache entries per connection (0 = off).
     pub stmt_cache_size: usize,
+    /// Exhausted pool: wait in FIFO (`pool_wait_timeout_ms`) instead of failing
+    /// fast. Set for ZTS builds by the PHP layer; NTS cannot block usefully.
+    pub wait_when_exhausted: bool,
 }
 
 impl Default for Config {
@@ -63,6 +73,7 @@ impl Default for Config {
             parse_cache_max_sql_bytes: 65_536,
             lob_max_bytes: 16_777_216,
             stmt_cache_size: 20,
+            wait_when_exhausted: false,
         }
     }
 }
@@ -161,8 +172,14 @@ impl GlobalConfig {
     }
 
     /// Replace settings from an INI map (`key` → `value`). Validates before commit.
-    pub fn set_from_ini_map(map: &HashMap<String, String>) -> Result<(), Error> {
-        let mut next = Config::default();
+    pub fn set_from_ini_map(
+        map: &HashMap<String, String>,
+        wait_when_exhausted: bool,
+    ) -> Result<(), Error> {
+        let mut next = Config {
+            wait_when_exhausted,
+            ..Config::default()
+        };
         for (k, v) in map {
             next.apply_ini_key(k, v)?;
         }
@@ -207,7 +224,7 @@ mod tests {
             "rs_database_connect.max_connections_per_process".into(),
             "5".into(),
         );
-        GlobalConfig::set_from_ini_map(&m).unwrap();
+        GlobalConfig::set_from_ini_map(&m, false).unwrap();
         assert_eq!(GlobalConfig::get().max_connections_per_process, 5);
         GlobalConfig::set(Config::default()).unwrap();
     }
@@ -223,6 +240,6 @@ mod tests {
 
     #[test]
     fn session_reset_bounds() {
-        assert!(SessionResetMode::from_u8(3).is_err());
+        assert!(SessionResetMode::from_u8(4).is_err());
     }
 }

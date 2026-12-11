@@ -28,16 +28,17 @@ use crate::driver::{DatabaseConnection, DbValue, ExecuteOutcome, RowSet};
 use crate::dsn::{ColumnCase, DriverKind};
 use crate::error::Error;
 use crate::php::bind::{normalize_bind_name, BindState, RsDataBaseBind};
-use crate::php::connect::{
-    is_connection_lost, note_failure, reconnect_state, run_on_connection, stale_lease_error,
-};
+use crate::php::connect::{note_failure, reconnect_state, run_on_connection, stale_lease_error};
 use crate::php::convert::{
     assoc_zval, bind_value_to_zval, bool_zval, current_arg_reference, decode_out_payload, guard,
     is_known_bind_type, list_zval, long_zval, str_zval, write_reference, zval_to_bind_value,
     PhpResult,
 };
 use crate::php::cursor::{RowCursor, RsDataBaseCursor};
-use crate::php::exception::{connection_error, error_parts, usage_error};
+use crate::php::exception::{
+    connection_error, error_info_zval, error_parts, php_exception, usage_error,
+};
+use crate::php::lob::RsDataBaseLob;
 use crate::php::request::{self, StateRef};
 use crate::sql::pg_block;
 use crate::sql::{self, ParsedSql, Placeholder, QueryKind};
@@ -128,6 +129,8 @@ pub struct RsDataBasePrepare {
     freed: bool,
     error_code: Option<String>,
     error_message: Option<String>,
+    /// Last error, for `getErrorInfo()`.
+    last_error: Option<Error>,
     log_enabled: bool,
     log: Vec<LogEntry>,
 }
@@ -172,6 +175,7 @@ impl RsDataBasePrepare {
             freed: false,
             error_code: None,
             error_message: None,
+            last_error: None,
             log_enabled: false,
             log: Vec::new(),
         })
@@ -242,7 +246,7 @@ impl RsDataBasePrepare {
                     "connection is broken; call rollBack() or close()",
                 ));
             }
-            if reconnect && (s.physical_tx_active || s.tx_level > 0) {
+            if reconnect && (s.tx.physical_active || s.tx.level > 0) {
                 return Err(usage_error(
                     "execute(reconnect): reconnect is not allowed while a transaction is active",
                 ));
@@ -251,7 +255,7 @@ impl RsDataBasePrepare {
         if reconnect {
             let alive = run_on_connection(&self.state, |c| c.ping()).unwrap_or(false);
             if !alive {
-                reconnect_state(&self.state)?;
+                reconnect_state(&self.state).map_err(php_exception)?;
                 self.epoch = self.state.borrow().epoch;
             }
         }
@@ -292,7 +296,8 @@ impl RsDataBasePrepare {
             let st = entry.state.borrow();
             let declared = st.type_name.clone();
             let tdo = st.tdo.clone();
-            if declared.as_deref() == Some(bind_type::COLLECTION) && tdo.as_deref().unwrap_or("").is_empty()
+            if declared.as_deref() == Some(bind_type::COLLECTION)
+                && tdo.as_deref().unwrap_or("").is_empty()
             {
                 return Err(usage_error(
                     "COLLECTION bind requires setTdo() (e.g. D_CL_ID, D_CL_STR)",
@@ -302,7 +307,7 @@ impl RsDataBasePrepare {
                 BindValue::CursorPlaceholder
             } else {
                 match st.value.as_ref() {
-                    Some(z) => zval_to_bind_value(z, declared.as_deref())?,
+                    Some(z) => zval_to_bind_value(z, declared.as_deref()).map_err(php_exception)?,
                     None => BindValue::Null,
                 }
             };
@@ -330,7 +335,7 @@ impl RsDataBasePrepare {
     }
 
     /// Execute according to the query kind. Pure Rust, no PHP values touched.
-    fn run(&self, resolved: &[Resolved]) -> Result<RunOutput, Error> {
+    fn run(&self, resolved: &[Resolved], stream_batch: Option<usize>) -> Result<RunOutput, Error> {
         let (driver, column_case) = {
             let s = self.state.borrow();
             (s.driver, s.column_case)
@@ -343,6 +348,26 @@ impl RsDataBasePrepare {
                     .clone()
                     .unwrap_or_else(|| "SQL statement is rejected".into()),
             )),
+            QueryKind::Select if stream_batch.is_some() => {
+                // Streaming SELECT: the driver keeps the statement open and
+                // `refill()` pulls batches on demand.
+                let specs: Vec<BindSpec> = resolved.iter().map(|r| r.to_spec()).collect();
+                let sql_text = parsed.converted_sql.clone();
+                let columns = run_on_connection(&self.state, |c| {
+                    c.open_stream(&sql_text, &specs, column_case)
+                })?;
+                Ok(RunOutput {
+                    outcome: ExecuteOutcome::with_rowset(
+                        0,
+                        RowSet {
+                            columns,
+                            rows: Vec::new(),
+                        },
+                    ),
+                    out_values: Vec::new(),
+                    expose_rows: true,
+                })
+            }
             QueryKind::Select | QueryKind::Dml => {
                 let specs: Vec<BindSpec> = resolved.iter().map(|r| r.to_spec()).collect();
                 let sql_text = parsed.converted_sql.clone();
@@ -402,16 +427,18 @@ impl RsDataBasePrepare {
         let sql_text = self.parsed.converted_sql.clone();
         let outcome = run_on_connection(&self.state, |c| {
             c.savepoint(BLOCK_SAVEPOINT)?;
-            let res = c.prepare_execute(&sql_text, &params, column_case).and_then(|o| {
-                let n = o.rowset.as_ref().map(|r| r.rows.len()).unwrap_or(0);
-                if n > 1 {
-                    Err(Error::Sql(
-                        "RETURNING ... INTO matched more than one row".into(),
-                    ))
-                } else {
-                    Ok(o)
-                }
-            });
+            let res = c
+                .prepare_execute(&sql_text, &params, column_case)
+                .and_then(|o| {
+                    let n = o.rowset.as_ref().map(|r| r.rows.len()).unwrap_or(0);
+                    if n > 1 {
+                        Err(Error::Sql(
+                            "RETURNING ... INTO matched more than one row".into(),
+                        ))
+                    } else {
+                        Ok(o)
+                    }
+                });
             match res {
                 Ok(o) => {
                     c.release_savepoint(BLOCK_SAVEPOINT)?;
@@ -454,7 +481,8 @@ impl RsDataBasePrepare {
             ));
         }
         let block_sql = substitute_block_placeholders(&parsed.normalized_sql, &parsed.placeholders);
-        let types: Vec<Option<String>> = resolved.iter().map(|r| Some(r.type_name.clone())).collect();
+        let types: Vec<Option<String>> =
+            resolved.iter().map(|r| Some(r.type_name.clone())).collect();
         let out_indices: Vec<usize> = resolved
             .iter()
             .enumerate()
@@ -528,9 +556,9 @@ impl RsDataBasePrepare {
                     BindValue::String(s) if !s.is_empty() => s.clone(),
                     _ => continue,
                 };
-                let rowset = run_on_connection(&self.state, |c| {
-                    c.fetch_refcursor(&portal, column_case)
-                })?;
+                let rowset =
+                    run_on_connection(&self.state, |c| c.fetch_refcursor(&portal, column_case))
+                        .map_err(php_exception)?;
                 if r.by_ref {
                     let cursor = RsDataBaseCursor::new_from_rowset(self.state.clone(), rowset);
                     let z = ZendClassObject::new(cursor)
@@ -545,7 +573,7 @@ impl RsDataBasePrepare {
         Ok(())
     }
 
-    fn execute_impl(&mut self, reconnect: bool) -> PhpResult<bool> {
+    fn execute_impl(&mut self, reconnect: bool, stream_batch: Option<usize>) -> PhpResult<bool> {
         self.prepare_lease(reconnect)?;
         self.cursor.clear();
         self.executed = false;
@@ -554,9 +582,26 @@ impl RsDataBasePrepare {
         self.error_message = None;
 
         let resolved = self.resolve_binds()?;
+        if stream_batch.is_some()
+            && (self.parsed.kind != QueryKind::Select || resolved.iter().any(|r| r.by_ref))
+        {
+            return Err(usage_error(
+                "executeStreaming() requires a single SELECT with named binds (no OUT binds)",
+            ));
+        }
         let started = Instant::now();
-        let result = self.run(&resolved);
-        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let result = self.run(&resolved, stream_batch);
+        let elapsed = started.elapsed();
+        let duration_ms = elapsed.as_secs_f64() * 1000.0;
+        crate::metrics::record_query(
+            elapsed.as_millis() as u64,
+            result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.outcome.rowset.as_ref())
+                .map_or(0, |rs| rs.rows.len() as u64),
+            result.is_ok(),
+        );
         let sql_for_log = self.parsed.converted_sql.clone();
         let bind_count = resolved.len();
 
@@ -566,6 +611,9 @@ impl RsDataBasePrepare {
                 self.affected = run.outcome.rows_affected;
                 if run.expose_rows {
                     self.cursor.set(run.outcome.rowset.clone());
+                }
+                if let (Some(batch), Some(rs)) = (stream_batch, run.outcome.rowset.as_ref()) {
+                    self.cursor.start_stream(rs.columns.clone(), batch);
                 }
                 // OUT scalar values (non-cursor) after complete success.
                 for (idx, val) in &run.out_values {
@@ -580,11 +628,7 @@ impl RsDataBasePrepare {
                     }
                 }
                 self.apply_out_cursors(&resolved, &run)?;
-                {
-                    let mut s = self.state.borrow_mut();
-                    s.physical_tx_active = true;
-                    s.clear_error();
-                }
+                self.state.borrow_mut().clear_error();
                 if self.log_enabled {
                     self.log.push(LogEntry {
                         sql: sql_for_log,
@@ -599,11 +643,12 @@ impl RsDataBasePrepare {
                 Ok(true)
             }
             Err(e) => {
-                let lost = is_connection_lost(&e);
+                let lost = e.is_connection_lost();
                 let e = note_failure(&self.state, e);
                 let (code, msg) = error_parts(&e);
                 self.error_code = code.clone();
                 self.error_message = Some(msg.clone());
+                self.last_error = Some(e.clone());
                 if self.log_enabled {
                     self.log.push(LogEntry {
                         sql: sql_for_log,
@@ -616,18 +661,10 @@ impl RsDataBasePrepare {
                     });
                 }
                 if lost {
-                    return Err(e.into());
+                    return Err(php_exception(e));
                 }
-                let mut s = self.state.borrow_mut();
-                s.physical_tx_active = true;
-                let plain = matches!(self.parsed.kind, QueryKind::Select | QueryKind::Dml);
-                if plain
-                    && s.driver == DriverKind::Pg
-                    && !s.statement_rollback
-                    && matches!(e, Error::Driver(_))
-                {
-                    s.tx_failed = true;
-                }
+                // `tx.failed` (PostgreSQL aborted transaction) is set by the
+                // driver itself; the state was refreshed by `run_on_connection`.
                 Ok(false)
             }
         }
@@ -780,7 +817,7 @@ impl RsDataBasePrepare {
         let _ = &value;
         guard(|| {
             self_.check_not_freed()?;
-            let name = normalize_bind_name(&variable_name)?;
+            let name = normalize_bind_name(&variable_name).map_err(php_exception)?;
             check_type(r#type.as_deref())?;
             // SAFETY: synchronous call from this method body; `value` is argument #1.
             let reference = unsafe { current_arg_reference(1) }.ok_or_else(|| {
@@ -815,7 +852,7 @@ impl RsDataBasePrepare {
     ) -> PhpResult<&'a mut ZendClassObject<RsDataBasePrepare>> {
         guard(|| {
             self_.check_not_freed()?;
-            let name = normalize_bind_name(&variable_name)?;
+            let name = normalize_bind_name(&variable_name).map_err(php_exception)?;
             check_type(r#type.as_deref())?;
             let mut st = BindState::new();
             st.name = Some(name);
@@ -842,7 +879,7 @@ impl RsDataBasePrepare {
             self.check_not_freed()?;
             let bind = bind.dereference();
             let pos = if bind.is_string() {
-                let name = normalize_bind_name(bind.str().unwrap_or(""))?;
+                let name = normalize_bind_name(bind.str().unwrap_or("")).map_err(php_exception)?;
                 self.binds.iter().position(|b| {
                     let s = b.state.borrow();
                     s.attached && s.name.as_deref() == Some(name.as_str())
@@ -917,7 +954,80 @@ impl RsDataBasePrepare {
     /// ```
     #[php(defaults(reconnect = false))]
     pub fn execute(&mut self, reconnect: bool) -> PhpResult<bool> {
-        guard(|| self.execute_impl(reconnect))
+        guard(|| self.execute_impl(reconnect, None))
+    }
+
+    /// Execute in **streaming mode** (bug.md §9 P3, §11.1): `fetchRow()` /
+    /// `fetchRows()` pull `$batchSize` rows at a time from the server, so a
+    /// large result never lives in memory as a whole. Single SELECT with named
+    /// binds only. The connection stays leased until the statement is freed,
+    /// executed again or closed (any other statement on the connection ends
+    /// the stream).
+    ///
+    /// ```php
+    /// $q = $db->prepare('SELECT id, body FROM big');
+    /// $q->executeStreaming(1000);
+    /// while (($row = $q->fetchRow()) !== null) { process($row); }
+    /// ```
+    #[php(defaults(batch_size = 500))]
+    pub fn execute_streaming(&mut self, batch_size: i64) -> PhpResult<bool> {
+        guard(|| {
+            if batch_size < 1 {
+                return Err(usage_error("executeStreaming(): batchSize must be >= 1"));
+            }
+            self.execute_impl(false, Some(batch_size as usize))
+        })
+    }
+
+    /// Pull the next batch from the server when the current one is consumed.
+    fn refill(&mut self) -> PhpResult<()> {
+        if !self.cursor.needs_refill() {
+            return Ok(());
+        }
+        let batch = self.cursor.batch();
+        match run_on_connection(&self.state, |c| c.fetch_stream(batch)) {
+            Ok(Some(rs)) => {
+                crate::metrics::metrics()
+                    .rows_returned
+                    .fetch_add(rs.rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.cursor.set(Some(rs))
+            }
+            Ok(None) => self.cursor.finish_stream(),
+            Err(e) => return Err(php_exception(note_failure(&self.state, e))),
+        }
+        Ok(())
+    }
+
+    /// Run this one-row SELECT and return its LOB as a chunked stream (bug.md §5.3 /
+    /// §11.5). PostgreSQL: the column must be a large-object `oid`; Oracle: CLOB /
+    /// NCLOB / BLOB. `$column` defaults to the first column. With `SELECT ... FOR
+    /// UPDATE` inside a transaction the LOB is writable (`RsDataBaseLob::write()`).
+    ///
+    /// ```php
+    /// $lob = $db->prepare('SELECT document FROM docs WHERE id = :id')->bindValue(':id', 7)->fetchLobStream('document');
+    /// while (($chunk = $lob->read(65536)) !== null) { echo $chunk; }
+    /// ```
+    #[php(defaults(column = None))]
+    pub fn fetch_lob_stream(&mut self, column: Option<String>) -> PhpResult<Zval> {
+        guard(|| {
+            self.check_not_freed()?;
+            self.check_lease()?;
+            if self.parsed.kind != QueryKind::Select {
+                return Err(usage_error("fetchLobStream(): a single SELECT is required"));
+            }
+            let resolved = self.resolve_binds()?;
+            let specs: Vec<BindSpec> = resolved.iter().map(|r| r.to_spec()).collect();
+            let sql_text = self.parsed.converted_sql.clone();
+            let column = column.unwrap_or_default();
+            let info = run_on_connection(&self.state, |c| c.open_lob(&sql_text, &specs, &column))
+                .map_err(|e| php_exception(note_failure(&self.state, e)))?;
+            self.executed = false;
+            self.cursor.clear();
+            self.state.borrow_mut().clear_error();
+            let obj = ZendClassObject::new(RsDataBaseLob::new(self.state.clone(), info));
+            obj.into_zval(false)
+                .map_err(|e| usage_error(format!("cannot create RsDataBaseLob object: {:?}", e)))
+        })
     }
 
     /// Next row as an associative array (keys follow `column_case`), `null` after the last row.
@@ -928,6 +1038,7 @@ impl RsDataBasePrepare {
     pub fn fetch_row(&mut self) -> PhpResult<Option<Zval>> {
         guard(|| {
             self.check_fetch()?;
+            self.refill()?;
             Ok(self.cursor.fetch_row())
         })
     }
@@ -943,8 +1054,19 @@ impl RsDataBasePrepare {
             if count < 0 {
                 return Err(usage_error("fetchRows(): count must be >= 0"));
             }
-            let z = self.cursor.fetch_rows(count as usize);
-            Ok(z)
+            if !self.cursor.streaming() {
+                return Ok(self.cursor.fetch_rows(count as usize));
+            }
+            // Streaming: row by row across batch boundaries.
+            let mut rows = Vec::new();
+            while rows.len() < count as usize {
+                self.refill()?;
+                let Some(row) = self.cursor.fetch_row() else {
+                    break;
+                };
+                rows.push(row);
+            }
+            Ok(list_zval(rows))
         })
     }
 
@@ -956,7 +1078,10 @@ impl RsDataBasePrepare {
     pub fn fetch_all_rows(&mut self) -> PhpResult<Zval> {
         guard(|| {
             self.check_fetch()?;
-            Ok(self.cursor.fetch_all())
+            if !self.cursor.streaming() {
+                return Ok(self.cursor.fetch_all());
+            }
+            self.fetch_rows(i64::MAX)
         })
     }
 
@@ -999,6 +1124,12 @@ impl RsDataBasePrepare {
         guard(|| {
             self.freed = true;
             self.cursor.clear();
+            // End a streaming SELECT so the connection is free for the next statement.
+            let state = self.state.clone();
+            let _ = run_on_connection(&state, |c| {
+                c.close_stream();
+                Ok(())
+            });
             self.executed = false;
             for b in self.binds.drain(..) {
                 b.state.borrow_mut().invalidate();
@@ -1024,6 +1155,17 @@ impl RsDataBasePrepare {
     /// ```
     pub fn get_error_message(&self) -> Option<String> {
         self.error_message.clone()
+    }
+
+    /// Last error of this statement, classified — `kind`, `code`, `message`,
+    /// `retryable`, `connection_lost`, `transaction_aborted` — or `null`.
+    ///
+    /// ```php
+    /// $info = $q->getErrorInfo();
+    /// if ($info && $info['retryable']) { /* retry */ }
+    /// ```
+    pub fn get_error_info(&self) -> PhpResult<Option<Zval>> {
+        guard(|| Ok(self.last_error.as_ref().map(error_info_zval)))
     }
 
     /// Start recording executions (SQL, bind count, duration, result; never bind values).
@@ -1065,7 +1207,10 @@ impl RsDataBasePrepare {
                             ("rows".into(), long_zval(l.rows as i64)),
                             (
                                 "error_code".into(),
-                                l.error_code.as_deref().map(str_zval).unwrap_or_else(Zval::null),
+                                l.error_code
+                                    .as_deref()
+                                    .map(str_zval)
+                                    .unwrap_or_else(Zval::null),
                             ),
                             (
                                 "error_message".into(),

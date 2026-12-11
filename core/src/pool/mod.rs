@@ -1,9 +1,10 @@
 //! Process-local connection pool and lease registry.
 //!
-//! Persistent leases are shared across the PHP process. On **NTS**, an exhausted
-//! pool returns [`Error::PoolExhausted`] immediately. On **ZTS**, waiters join a
-//! per-DSN FIFO queue and block until a slot is freed or
-//! `pool_wait_timeout_ms` elapses ([`Error::PoolTimeout`]).
+//! Persistent leases are shared across the process. With `wait_when_exhausted`
+//! (the PHP layer sets it for ZTS builds), an exhausted pool makes waiters join
+//! a per-DSN FIFO queue and block until a slot is freed or `pool_wait_timeout_ms`
+//! elapses ([`Error::PoolTimeout`]); otherwise [`Error::PoolExhausted`] is
+//! returned immediately.
 //!
 //! # Locking rules
 //!
@@ -16,14 +17,16 @@
 pub mod slot;
 
 use crate::config::{GlobalConfig, SessionResetMode};
-use crate::dsn::{Dsn, DriverKind};
 use crate::driver::DatabaseConnection;
+use crate::dsn::{DriverKind, Dsn};
 use crate::error::Error;
+use crate::metrics::metrics;
 use crate::pool::slot::{ConnectionSlot, SlotStatus};
 use once_cell::sync::Lazy;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// Upper bound for "rescan the pool" retries within one acquire (see
@@ -137,7 +140,10 @@ impl RegistryInner {
     /// Atomically (check generation +) remove a persistent slot and return its
     /// connection so it can be closed outside the registry lock.
     /// `None` when the slot is gone or serves a newer lease (stale handle).
-    fn take_broken_persistent(&mut self, lease: &LeaseHandle) -> Option<DatabaseConnection> {
+    fn take_broken_persistent(
+        &mut self,
+        lease: &LeaseHandle,
+    ) -> Option<Option<DatabaseConnection>> {
         for pool in self.pools.values_mut() {
             let Some(pos) = pool.slots.iter().position(|s| s.id == lease.slot_id) else {
                 continue;
@@ -146,7 +152,7 @@ impl RegistryInner {
                 return None; // stale handle: the slot serves another lease now
             }
             let mut slot = pool.slots.remove(pos);
-            return slot.connection.take();
+            return Some(slot.connection.take());
         }
         None
     }
@@ -165,6 +171,7 @@ impl RegistryInner {
                 if expired {
                     let mut slot = pool.slots.remove(i);
                     if let Some(c) = slot.connection.take() {
+                        metrics().removed_expired.fetch_add(1, Ordering::Relaxed);
                         closed.push(c);
                     }
                 } else {
@@ -246,7 +253,7 @@ pub fn acquire(dsn_str: &str, persistent: bool) -> Result<LeaseHandle, Error> {
     if !persistent {
         let driver = dsn.driver_kind();
         // Connect outside the registry lock.
-        let conn = DatabaseConnection::connect(&dsn)?;
+        let conn = crate::driver::connect(&dsn)?;
         return with_registry(|reg| {
             let id = reg.alloc_id();
             let mut slot =
@@ -267,7 +274,7 @@ pub fn acquire(dsn_str: &str, persistent: bool) -> Result<LeaseHandle, Error> {
         });
     }
 
-    if cfg!(php_zts) {
+    if GlobalConfig::get().wait_when_exhausted {
         acquire_persistent_zts(dsn, canonical_key, masked)
     } else {
         acquire_persistent_nts(dsn, canonical_key, masked)
@@ -275,6 +282,18 @@ pub fn acquire(dsn_str: &str, persistent: bool) -> Result<LeaseHandle, Error> {
 }
 
 fn acquire_persistent_nts(
+    dsn: Dsn,
+    canonical_key: String,
+    masked: String,
+) -> Result<LeaseHandle, Error> {
+    let r = acquire_persistent_nts_inner(dsn, canonical_key, masked);
+    if matches!(r, Err(Error::PoolExhausted)) {
+        metrics().pool_exhausted.fetch_add(1, Ordering::Relaxed);
+    }
+    r
+}
+
+fn acquire_persistent_nts_inner(
     dsn: Dsn,
     canonical_key: String,
     masked: String,
@@ -299,7 +318,8 @@ fn acquire_persistent_zts(
     masked: String,
 ) -> Result<LeaseHandle, Error> {
     let timeout_ms = GlobalConfig::get().pool_wait_timeout_ms;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
     let mut my_waiter: Option<u64> = None;
 
     let mut attempts = 0;
@@ -307,12 +327,14 @@ fn acquire_persistent_zts(
         match try_take_free_persistent(&canonical_key, my_waiter) {
             Ok(TakeFree::Leased(handle)) => {
                 finish_waiter(&canonical_key, my_waiter);
+                record_wait(&started, false);
                 return Ok(handle);
             }
             Ok(TakeFree::Retry) => {
                 attempts += 1;
                 if attempts >= ACQUIRE_ATTEMPTS {
                     finish_waiter(&canonical_key, my_waiter);
+                    metrics().pool_exhausted.fetch_add(1, Ordering::Relaxed);
                     return Err(Error::PoolExhausted);
                 }
                 continue;
@@ -328,6 +350,7 @@ fn acquire_persistent_zts(
             Ok(slot_id) => {
                 let result = finish_new_persistent(&dsn, &canonical_key, slot_id);
                 finish_waiter(&canonical_key, my_waiter);
+                record_wait(&started, false);
                 return result;
             }
             Err(Error::PoolExhausted) => {}
@@ -369,6 +392,7 @@ fn acquire_persistent_zts(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             pool.remove_waiter(wid);
+            record_wait(&started, true);
             return Err(Error::PoolTimeout);
         }
 
@@ -388,8 +412,19 @@ fn acquire_persistent_zts(
             if let Some(pool) = guard.pools.get_mut(&canonical_key) {
                 pool.remove_waiter(wid);
             }
+            record_wait(&started, true);
             return Err(Error::PoolTimeout);
         }
+    }
+}
+
+fn record_wait(started: &Instant, timed_out: bool) {
+    let m = metrics();
+    m.waits.fetch_add(1, Ordering::Relaxed);
+    m.wait_ms_total
+        .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    if timed_out {
+        m.pool_timeouts.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -449,13 +484,13 @@ fn reserve_persistent_slot(
 /// Connect and lease the reserved slot in one final critical section. The
 /// connect itself runs outside the lock; on any kind of registry change in
 /// between (fork / shutdown) the reservation is gone and an error is returned.
-fn finish_new_persistent(
-    dsn: &Dsn,
-    key: &str,
-    slot_id: u64,
-) -> Result<LeaseHandle, Error> {
+fn finish_new_persistent(dsn: &Dsn, key: &str, slot_id: u64) -> Result<LeaseHandle, Error> {
     // Physical connect outside the registry lock.
-    let connect_result = DatabaseConnection::connect(dsn);
+    let connect_result = crate::driver::connect(dsn);
+    match &connect_result {
+        Ok(_) => metrics().connects.fetch_add(1, Ordering::Relaxed),
+        Err(_) => metrics().connect_errors.fetch_add(1, Ordering::Relaxed),
+    };
 
     // Single-use, immediately matched; boxing the connection would add noise.
     #[allow(clippy::large_enum_variant)]
@@ -542,11 +577,7 @@ fn try_take_free_persistent(
         if !may_acquire(pool, my_waiter) {
             return Pick::None;
         }
-        let Some(slot) = pool
-            .slots
-            .iter_mut()
-            .find(|s| s.status == SlotStatus::Free)
-        else {
+        let Some(slot) = pool.slots.iter_mut().find(|s| s.status == SlotStatus::Free) else {
             return Pick::None;
         };
         let cfg = GlobalConfig::get();
@@ -617,6 +648,9 @@ fn try_take_free_persistent(
                     }
                     Err(e) => {
                         pool.slots.remove(pos);
+                        metrics()
+                            .validation_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         Final::Failed(e)
                     }
                 }
@@ -641,13 +675,19 @@ fn try_take_free_persistent(
 /// Return a live connection: ping the existing one first, transparently
 /// reconnect when the ping fails.
 fn ensure_alive(conn: Option<DatabaseConnection>, dsn: &Dsn) -> Result<DatabaseConnection, Error> {
-    if let Some(mut c) = conn {
-        if c.ping().unwrap_or(false) {
-            return Ok(c);
-        }
-        c.close();
+    let Some(mut c) = conn else {
+        return crate::driver::connect(dsn);
+    };
+    if c.ping().unwrap_or(false) {
+        return Ok(c);
     }
-    DatabaseConnection::connect(dsn)
+    // Dead idle connection: replace it transparently (counted as a reconnect).
+    c.close();
+    let r = crate::driver::connect(dsn);
+    if r.is_ok() {
+        metrics().reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+    r
 }
 
 /// Remove a persistent slot by id (fork/shutdown-safe no-op when missing) and
@@ -698,8 +738,9 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
         // Remove the slot entirely (broken slots must not accumulate) and close
         // the connection outside the lock.
         let conn = with_registry(|reg| reg.take_broken_persistent(&lease));
-        if let Some(c) = conn {
+        if let Some(c) = conn.flatten() {
             c.close();
+            metrics().removed_broken.fetch_add(1, Ordering::Relaxed);
         }
         notify_waiters();
         return;
@@ -720,11 +761,30 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
         return;
     };
 
-    // Phase 2 (outside the lock): rollback + session reset.
+    // Phase 2 (outside the lock): rollback + session reset. The reasons are
+    // counted (bug.md §4 P1): a connection that fails either is dropped, so
+    // "why do connections keep getting recreated" is answerable from stats.
     let cfg = GlobalConfig::get();
-    let healthy = conn.rollback().is_ok()
-        && (cfg.session_reset == SessionResetMode::Off
-            || conn.discard_session(cfg.session_reset).is_ok());
+    let m = metrics();
+    let healthy = if cfg.session_reset == SessionResetMode::Close {
+        // Strict isolation: the session state is not restorable, so the
+        // connection is not reused (bug.md §5.1). Rollback still runs so the
+        // server releases its locks at once.
+        let _ = conn.rollback();
+        false
+    } else if conn.rollback().is_ok() {
+        if cfg.session_reset == SessionResetMode::Off
+            || conn.discard_session(cfg.session_reset).is_ok()
+        {
+            true
+        } else {
+            m.resets_failed.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    } else {
+        m.rollbacks_failed.fetch_add(1, Ordering::Relaxed);
+        false
+    };
 
     // Phase 3: put the connection back as Free, or drop the slot when the
     // connection turned out unhealthy.
@@ -803,8 +863,8 @@ fn snapshot_from_slot(slot: &ConnectionSlot) -> ConnectionSnapshot {
 ///
 /// The connection is taken out of the registry for the duration of `f`, so a
 /// long query never holds the registry lock (other threads can use their own
-/// connections in parallel). The connection is always returned to its slot —
-/// even when `f` panics (the panic is re-thrown afterwards).
+/// connections in parallel). When `f` panics the connection is closed and its
+/// slot removed (its state is unknown), then the panic is re-thrown.
 pub fn with_connection<F, R>(lease: &LeaseHandle, f: F) -> Result<R, Error>
 where
     F: FnOnce(&mut DatabaseConnection) -> R,
@@ -851,7 +911,27 @@ where
     };
 
     // Phase 2: run the user closure outside the lock (panic-safe).
-    let result = catch_unwind(AssertUnwindSafe(|| f(&mut conn)));
+    let result = match catch_unwind(AssertUnwindSafe(|| f(&mut conn))) {
+        Ok(r) => r,
+        Err(payload) => {
+            // A driver operation panicked: the physical connection's state is
+            // unknown, so it is closed and its slot removed — never returned to
+            // the pool (bug.md §4 P2). The panic still propagates to `guard()`.
+            metrics().panics.fetch_add(1, Ordering::Relaxed);
+            let removed = with_registry(|reg| {
+                if lease.persistent {
+                    reg.take_broken_persistent(lease).is_some()
+                } else {
+                    reg.detached.remove(&lease.slot_id).is_some()
+                }
+            });
+            drop(conn);
+            if removed {
+                notify_waiters();
+            }
+            std::panic::resume_unwind(payload)
+        }
+    };
 
     // Phase 3: return the connection to its slot; if the slot is gone or serves
     // another lease, `conn` is dropped here and closed.
@@ -874,11 +954,7 @@ where
             false // dropped (closed) at the end of this closure
         }
     });
-
-    match result {
-        Ok(r) => Ok(r),
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
+    Ok(result)
 }
 
 /// Close all pooled and detached connections (`MSHUTDOWN`).
@@ -962,11 +1038,8 @@ mod tests {
                         match reserve_persistent_slot(&key, "m", &dsn, None) {
                             Ok(id) => {
                                 let lease = with_registry(|reg| {
-                                    let active: usize = reg
-                                        .pools
-                                        .values()
-                                        .map(|p| p.active_count())
-                                        .sum();
+                                    let active: usize =
+                                        reg.pools.values().map(|p| p.active_count()).sum();
                                     assert!(active <= max, "capacity exceeded: {active} > {max}");
                                     reg.slot_mut(id).map(|s| LeaseHandle {
                                         slot_id: id,

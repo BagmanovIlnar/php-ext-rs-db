@@ -2,12 +2,13 @@
 
 use crate::dsn::DriverKind;
 use crate::sql::tokenizer::{ParsedSql, PARSER_VERSION};
-use std::collections::{HashMap, VecDeque};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 // parking_lot never poisons: a panic in the parser must not brick `prepare()`
 // for the rest of the process (php-fpm workers live long).
 use parking_lot::Mutex;
+use std::time::Instant;
 
 /// Cache statistics exposed to PHP diagnostics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -17,6 +18,38 @@ pub struct ParseCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+    /// Successful parses (misses); total wall time in nanoseconds over them.
+    pub parse_ns_total: u64,
+}
+
+impl ParseCacheStats {
+    /// Hit ratio `0.0..=1.0` over all lookups.
+    pub fn hit_ratio(&self) -> f64 {
+        let lookups = self.hits + self.misses;
+        if lookups == 0 {
+            0.0
+        } else {
+            self.hits as f64 / lookups as f64
+        }
+    }
+
+    /// Evicted entries per successful parse.
+    pub fn eviction_rate(&self) -> f64 {
+        if self.misses == 0 {
+            0.0
+        } else {
+            self.evictions as f64 / self.misses as f64
+        }
+    }
+
+    /// Average parse time per miss, microseconds.
+    pub fn avg_parse_us(&self) -> f64 {
+        if self.misses == 0 {
+            0.0
+        } else {
+            self.parse_ns_total as f64 / self.misses as f64 / 1000.0
+        }
+    }
 }
 
 struct CacheEntry {
@@ -37,6 +70,7 @@ struct ParseCacheInner {
     hits: u64,
     misses: u64,
     evictions: u64,
+    parse_ns_total: u64,
 }
 
 impl ParseCacheInner {
@@ -51,11 +85,19 @@ impl ParseCacheInner {
             hits: 0,
             misses: 0,
             evictions: 0,
+            parse_ns_total: 0,
         }
     }
 
+    /// Estimated heap size of one entry: the three SQL strings plus a flat
+    /// per-item estimate for the placeholder / segment vectors (bug.md §8).
     fn entry_bytes(sql: &str, parsed: &ParsedSql) -> usize {
-        sql.len() + parsed.normalized_sql.len() + parsed.converted_sql.len() + 64
+        sql.len()
+            + parsed.normalized_sql.len()
+            + parsed.converted_sql.len()
+            + 64
+            + parsed.placeholders.len() * 64
+            + parsed.segments.len() * 48
     }
 
     fn get_or_parse(&mut self, driver: DriverKind, sql: &str) -> ParsedSql {
@@ -66,9 +108,7 @@ impl ParseCacheInner {
 
         let key = cache_key(driver, sql);
         if let Some(entry) = self.map.get(&key) {
-            if entry.parser_version == PARSER_VERSION
-                && entry.driver == driver
-                && entry.sql == sql
+            if entry.parser_version == PARSER_VERSION && entry.driver == driver && entry.sql == sql
             {
                 self.hits += 1;
                 let parsed = entry.parsed.clone();
@@ -78,7 +118,9 @@ impl ParseCacheInner {
         }
 
         self.misses += 1;
+        let started = Instant::now();
         let parsed = ParsedSql::parse(driver, sql);
+        self.parse_ns_total += started.elapsed().as_nanos() as u64;
 
         if sql.len() > self.max_sql_bytes {
             return parsed;
@@ -146,6 +188,7 @@ impl ParseCacheInner {
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
+            parse_ns_total: self.parse_ns_total,
         }
     }
 }

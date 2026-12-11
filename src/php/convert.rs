@@ -46,10 +46,13 @@ pub fn guard<T>(f: impl FnOnce() -> PhpResult<T>) -> PhpResult<T> {
             } else {
                 "unknown panic".to_string()
             };
-            Err(crate::php::exception::usage_error(format!(
-                "Internal error (panic): {}",
-                msg
-            )))
+            // Panic payloads may contain DSNs, SQL or bind values: the details
+            // go to stderr (php-fpm error log), the user gets a generic message
+            // (bug.md §9 P2).
+            eprintln!("rs_database_connect: internal panic: {msg}");
+            Err(crate::php::exception::usage_error(
+                "Internal error (panic); details were written to the error log",
+            ))
         }
     }
 }
@@ -122,6 +125,12 @@ pub fn long_zval(v: i64) -> Zval {
 }
 
 /// `bool` → zval.
+pub fn float_zval(v: f64) -> Zval {
+    let mut z = Zval::new();
+    z.set_double(v);
+    z
+}
+
 pub fn bool_zval(v: bool) -> Zval {
     let mut z = Zval::new();
     z.set_bool(v);
@@ -447,7 +456,11 @@ pub fn parse_pg_text_array(text: &str) -> Result<Vec<Option<String>>, Error> {
         if !quoted && item.trim().eq_ignore_ascii_case("NULL") {
             out.push(None);
         } else {
-            out.push(Some(if quoted { item } else { item.trim().to_string() }));
+            out.push(Some(if quoted {
+                item
+            } else {
+                item.trim().to_string()
+            }));
         }
         match chars.next() {
             Some(',') => continue,

@@ -26,22 +26,26 @@
 use crate::driver::DatabaseConnection;
 use crate::dsn::{ColumnCase, DriverKind, Dsn};
 use crate::error::Error;
+use crate::metrics::MetricsSnapshot;
 use crate::php::convert::{
-    assoc_zval, bool_zval, guard, list_zval, long_zval, str_zval, PhpResult,
+    assoc_zval, bool_zval, float_zval, guard, list_zval, long_zval, str_zval, PhpResult,
 };
-use crate::php::exception::{connection_error, error_message, error_parts, usage_error};
+use crate::php::exception::{
+    connection_error, error_info_zval, error_message, error_parts, php_exception, usage_error,
+};
 use crate::php::prepare::RsDataBasePrepare;
 use crate::php::request::{self, StateRef};
 use crate::pool::{self, LeaseHandle};
 use crate::sql;
+use crate::tx::TxSnapshot;
 use ext_php_rs::convert::IntoZval;
+use ext_php_rs::exception::PhpException;
 use ext_php_rs::ffi;
 use ext_php_rs::flags::{ClassFlags, ErrorType};
 use ext_php_rs::prelude::*;
-use ext_php_rs::types::{ZendClassObject, Zval};
+use ext_php_rs::types::{ZendCallable, ZendClassObject, Zval};
 use std::cell::RefCell;
 use std::ffi::CString;
-use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
@@ -59,12 +63,14 @@ pub struct ConnState {
     pub column_case: ColumnCase,
     /// DSN `statement_rollback` (PostgreSQL): when off, an error aborts the transaction.
     pub statement_rollback: bool,
-    /// Explicit transaction nesting level (`beginTransaction()` calls).
-    pub tx_level: u32,
-    /// A physical DB transaction is open (explicit or implicit after a statement).
-    pub physical_tx_active: bool,
-    /// PostgreSQL transaction is in the aborted state (`25P02`) until `rollBack()`.
-    pub tx_failed: bool,
+    /// Mirror of the driver-owned transaction state (`core::tx`), refreshed by
+    /// [`run_on_connection`] after every statement — never set by hand.
+    pub tx: TxSnapshot,
+    /// Last error, for `getErrorInfo()` (classified: kind, retryable, lost, aborted).
+    pub last_error: Option<Error>,
+    /// Process that owns the lease: after `fork()` the child cannot use the
+    /// inherited handle (the parent owns the socket); it reconnects instead.
+    pub pid: u32,
     pub closed: bool,
     /// Connection lost: every operation throws until `rollBack()` / `close()`.
     pub broken: bool,
@@ -94,9 +100,9 @@ impl ConnState {
             persistent,
             column_case: dsn.column_case,
             statement_rollback: dsn.statement_rollback,
-            tx_level: 0,
-            physical_tx_active: false,
-            tx_failed: false,
+            tx: TxSnapshot::default(),
+            last_error: None,
+            pid: std::process::id(),
             closed: false,
             broken: false,
             epoch: 1,
@@ -130,12 +136,14 @@ impl ConnState {
         let (code, msg) = error_parts(e);
         self.error_code = code;
         self.error_message = Some(msg);
+        self.last_error = Some(e.clone());
     }
 
     /// Reset the last error.
     pub fn clear_error(&mut self) {
         self.error_code = None;
         self.error_message = None;
+        self.last_error = None;
     }
 
     /// Savepoint name for a nesting level: `RSDB_{slot}_{level}`.
@@ -151,37 +159,6 @@ impl ConnState {
     }
 }
 
-/// Heuristic: did the error come from a lost connection (socket closed, reset, ...)?
-///
-/// # Example
-///
-/// ```ignore
-/// assert!(is_connection_lost(&Error::Connection("closed".into())));
-/// assert!(!is_connection_lost(&Error::Driver("[42P01] no table".into())));
-/// ```
-pub fn is_connection_lost(e: &Error) -> bool {
-    match e {
-        Error::Connection(_) => true,
-        Error::Driver(m) => {
-            if m.starts_with('[') {
-                return false; // has a SQLSTATE: the server answered
-            }
-            let l = m.to_ascii_lowercase();
-            // Oracle: ORA-03113 / ORA-03135 (session died), DPI-1080 (ODPI-C
-            // reports the closed socket before OCI does).
-            l.contains("connection closed")
-                || l.contains("connection was closed")
-                || l.contains("connection reset")
-                || l.contains("broken pipe")
-                || l.contains("error communicating with the server")
-                || l.contains("unexpected eof")
-                || l.contains("ora-03113")
-                || l.contains("ora-03135")
-        }
-        _ => false,
-    }
-}
-
 /// Record a failure on the state: stores the error, marks the connection broken when
 /// it was lost and returns the error (as `Error::Connection` when lost).
 ///
@@ -191,15 +168,16 @@ pub fn is_connection_lost(e: &Error) -> bool {
 /// run_on_connection(&state, |c| c.begin()).map_err(|e| note_failure(&state, e))?;
 /// ```
 pub fn note_failure(state: &StateRef, e: Error) -> Error {
-    let lost = is_connection_lost(&e);
+    let lost = e.is_connection_lost();
     let mut s = state.borrow_mut();
     s.set_error(&e);
     if lost {
         s.broken = true;
+        crate::metrics::set_last_broken(error_message(&e));
         // The socket is gone: any server-side transaction was rolled back by
         // the server itself, so the implicit-transaction flag must not block
         // recovery (transparent replacement / execute(reconnect)).
-        s.physical_tx_active = false;
+        s.tx.physical_active = false;
         return match e {
             Error::Connection(_) => e,
             other => Error::Connection(error_message(&other)),
@@ -221,12 +199,30 @@ pub fn run_on_connection<R>(
     state: &StateRef,
     f: impl FnOnce(&mut DatabaseConnection) -> Result<R, Error>,
 ) -> Result<R, Error> {
+    // fork() child: the inherited lease lives in the parent's registry. Replace
+    // it like a lost connection (impossible inside an explicit transaction).
+    if state.borrow().pid != std::process::id() {
+        if state.borrow().tx.level > 0 {
+            return Err(Error::Connection(
+                "after fork(): a transaction opened before the fork cannot continue; call rollBack()".into(),
+            ));
+        }
+        reconnect_state(state)?;
+    }
     let lease = {
         let s = state.borrow();
         s.ensure_usable()?;
-        s.lease.clone().ok_or_else(|| Error::Connection("connection is closed".into()))?
+        s.lease
+            .clone()
+            .ok_or_else(|| Error::Connection("connection is closed".into()))?
     };
-    pool::with_connection(&lease, f)?
+    let (r, tx) = pool::with_connection(&lease, |c| {
+        let r = f(c);
+        // The driver is the single source of truth for the transaction state.
+        (r, c.tx_state())
+    })?;
+    state.borrow_mut().tx = tx;
+    r
 }
 
 /// Release the lease of `state` (idempotent). Rolls back, then returns the slot to the pool
@@ -246,9 +242,7 @@ pub fn close_state(state: &StateRef) {
         }
         s.closed = true;
         s.epoch += 1;
-        s.tx_level = 0;
-        s.physical_tx_active = false;
-        s.tx_failed = false;
+        s.tx = TxSnapshot::default();
         (
             s.lease.take(),
             s.broken,
@@ -288,10 +282,9 @@ pub fn reconnect_state(state: &StateRef) -> Result<(), Error> {
             let mut s = state.borrow_mut();
             s.lease = Some(lease);
             s.epoch += 1;
-            s.tx_level = 0;
-            s.physical_tx_active = false;
-            s.tx_failed = false;
+            s.tx = TxSnapshot::default();
             s.broken = false;
+            s.pid = std::process::id();
             s.clear_error();
             Ok(())
         }
@@ -308,12 +301,12 @@ pub fn begin_tx(state: &StateRef) -> Result<(), Error> {
     let (new_level, name, driver) = {
         let s = state.borrow();
         s.ensure_usable()?;
-        if s.tx_failed {
+        if s.tx.failed {
             return Err(Error::Sql(
                 "transaction is in a failed state; call rollBack()".into(),
             ));
         }
-        let level = s.tx_level + 1;
+        let level = s.tx.level + 1;
         (level, s.savepoint_name(level), s.driver)
     };
     let _ = driver;
@@ -325,10 +318,7 @@ pub fn begin_tx(state: &StateRef) -> Result<(), Error> {
         }
     })
     .map_err(|e| note_failure(state, e))?;
-    let mut s = state.borrow_mut();
-    s.tx_level = new_level;
-    s.physical_tx_active = true;
-    s.clear_error();
+    state.borrow_mut().clear_error();
     Ok(())
 }
 
@@ -338,28 +328,26 @@ pub fn commit_tx(state: &StateRef) -> Result<(), Error> {
     let (level, name, driver) = {
         let s = state.borrow();
         s.ensure_usable()?;
-        if s.tx_failed {
+        if s.tx.failed {
             return Err(Error::Sql(
                 "cannot commit: transaction is in a failed state (25P02); call rollBack()".into(),
             ));
         }
-        (s.tx_level, s.savepoint_name(s.tx_level), s.driver)
+        (s.tx.level, s.savepoint_name(s.tx.level), s.driver)
     };
     if level >= 2 {
         if driver == DriverKind::Pg {
             run_on_connection(state, |c| c.release_savepoint(&name))
                 .map_err(|e| note_failure(state, e))?;
+        } else {
+            // Oracle has no RELEASE SAVEPOINT: only the driver bookkeeping changes.
+            run_on_connection(state, |c| c.release_savepoint(&name))
+                .map_err(|e| note_failure(state, e))?;
         }
-        let mut s = state.borrow_mut();
-        s.tx_level = level - 1;
-        s.clear_error();
     } else {
         run_on_connection(state, |c| c.commit()).map_err(|e| note_failure(state, e))?;
-        let mut s = state.borrow_mut();
-        s.tx_level = 0;
-        s.physical_tx_active = false;
-        s.clear_error();
     }
+    state.borrow_mut().clear_error();
     Ok(())
 }
 
@@ -373,29 +361,36 @@ pub fn rollback_tx(state: &StateRef) -> Result<(), Error> {
             return Err(Error::Connection("connection is closed".into()));
         }
         if s.broken {
-            s.tx_level = 0;
-            s.physical_tx_active = false;
-            s.tx_failed = false;
+            s.tx = TxSnapshot::default();
             return Ok(());
         }
-        (s.tx_level, s.savepoint_name(s.tx_level))
+        (s.tx.level, s.savepoint_name(s.tx.level))
     };
     if level >= 2 {
-        run_on_connection(state, |c| c.rollback_to_savepoint(&name))
-            .map_err(|e| note_failure(state, e))?;
-        let mut s = state.borrow_mut();
-        s.tx_level = level - 1;
-        s.tx_failed = false;
-        s.clear_error();
+        // Roll back to the level's savepoint and release it (Oracle: bookkeeping only).
+        run_on_connection(state, |c| {
+            c.rollback_to_savepoint(&name)?;
+            c.release_savepoint(&name)
+        })
+        .map_err(|e| note_failure(state, e))?;
     } else {
         run_on_connection(state, |c| c.rollback()).map_err(|e| note_failure(state, e))?;
-        let mut s = state.borrow_mut();
-        s.tx_level = 0;
-        s.physical_tx_active = false;
-        s.tx_failed = false;
-        s.clear_error();
     }
+    state.borrow_mut().clear_error();
     Ok(())
+}
+
+fn check_savepoint_name(name: &str) -> Result<(), Error> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Bind(
+            "savepoint name must be 1..128 of [A-Za-z0-9_]".into(),
+        ))
+    }
 }
 
 /// Emit a PHP `E_WARNING`.
@@ -406,7 +401,7 @@ fn php_warning(msg: &str) {
             ffi::php_error_docref(
                 std::ptr::null(),
                 ErrorType::Warning.bits() as i32,
-                b"%s\0".as_ptr() as *const c_char,
+                c"%s".as_ptr(),
                 c.as_ptr(),
             );
         }
@@ -417,7 +412,9 @@ fn php_warning(msg: &str) {
 fn lease_new_state(address: &str, persistent: bool) -> Result<StateRef, Error> {
     let dsn = Dsn::parse(address)?;
     let lease = pool::acquire(address, persistent)?;
-    let state = Rc::new(RefCell::new(ConnState::new(lease, &dsn, address, persistent)));
+    let state = Rc::new(RefCell::new(ConnState::new(
+        lease, &dsn, address, persistent,
+    )));
     request::track_state(&state);
     Ok(state)
 }
@@ -472,7 +469,7 @@ impl RsDataBaseConnect {
     #[php(defaults(persistent = false))]
     pub fn get_instance(address: String, persistent: bool) -> PhpResult<Zval> {
         guard(|| {
-            let dsn = Dsn::parse(&address)?;
+            let dsn = Dsn::parse(&address).map_err(php_exception)?;
             let key = dsn.canonical_key();
 
             if let Some((zval, state)) = request::lookup(&key) {
@@ -483,7 +480,7 @@ impl RsDataBaseConnect {
                     // a broken connection — the server rolled everything back
                     // when the connection died.
                     (
-                        s.closed || (s.broken && s.tx_level == 0),
+                        s.closed || (s.broken && s.tx.level == 0),
                         s.persistent != persistent,
                     )
                 };
@@ -501,7 +498,7 @@ impl RsDataBaseConnect {
                 close_state(&state);
             }
 
-            let state = lease_new_state(&address, persistent)?;
+            let state = lease_new_state(&address, persistent).map_err(php_exception)?;
             state.borrow_mut().in_registry = true;
             let zval = new_connect_object(state.clone())?;
             let old = request::insert(key, zval.shallow_clone(), state);
@@ -518,7 +515,7 @@ impl RsDataBaseConnect {
     #[php(defaults(persistent = false))]
     pub fn get_new_instance(address: String, persistent: bool) -> PhpResult<Zval> {
         guard(|| {
-            let state = lease_new_state(&address, persistent)?;
+            let state = lease_new_state(&address, persistent).map_err(php_exception)?;
             new_connect_object(state)
         })
     }
@@ -541,7 +538,9 @@ impl RsDataBaseConnect {
                         ("driver".into(), str_zval(&c.driver)),
                         (
                             "idle_ms".into(),
-                            c.idle_ms.map(|v| long_zval(v as i64)).unwrap_or_else(Zval::null),
+                            c.idle_ms
+                                .map(|v| long_zval(v as i64))
+                                .unwrap_or_else(Zval::null),
                         ),
                     ])
                 })
@@ -592,6 +591,10 @@ impl RsDataBaseConnect {
                 ("hits".into(), long_zval(s.hits as i64)),
                 ("misses".into(), long_zval(s.misses as i64)),
                 ("evictions".into(), long_zval(s.evictions as i64)),
+                ("hit_ratio".into(), float_zval(s.hit_ratio())),
+                ("eviction_rate".into(), float_zval(s.eviction_rate())),
+                ("avg_parse_us".into(), float_zval(s.avg_parse_us())),
+                ("parse_ns_total".into(), long_zval(s.parse_ns_total as i64)),
             ]))
         })
     }
@@ -661,7 +664,15 @@ impl RsDataBaseConnect {
                 }
             }
             match run_on_connection(&self.state, |c| c.ping()) {
-                Ok(v) => Ok(v),
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    // The server did not answer: mark the connection broken so the
+                    // next getInstance() replaces it transparently (as after an error).
+                    let e =
+                        note_failure(&self.state, Error::Connection("ping: no response".into()));
+                    self.state.borrow_mut().set_error(&e);
+                    Ok(false)
+                }
                 Err(e) => {
                     self.state.borrow_mut().set_error(&e);
                     Ok(false)
@@ -681,7 +692,7 @@ impl RsDataBaseConnect {
     ) -> PhpResult<ext_php_rs::boxed::ZBox<ZendClassObject<RsDataBasePrepare>>> {
         guard(|| {
             let state = self_.state.clone();
-            state.borrow().ensure_usable()?;
+            state.borrow().ensure_usable().map_err(php_exception)?;
             let mut conn_obj = Zval::new();
             conn_obj.set_object(&mut self_.std);
             let prepare = RsDataBasePrepare::create(conn_obj, state, sql)?;
@@ -699,7 +710,7 @@ impl RsDataBaseConnect {
         self_: &mut ZendClassObject<RsDataBaseConnect>,
     ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
         guard(|| {
-            begin_tx(&self_.state)?;
+            begin_tx(&self_.state).map_err(php_exception)?;
             Ok(())
         })?;
         Ok(self_)
@@ -711,9 +722,11 @@ impl RsDataBaseConnect {
     /// ```php
     /// $db->commit();
     /// ```
-    pub fn commit(self_: &mut ZendClassObject<RsDataBaseConnect>) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
+    pub fn commit(
+        self_: &mut ZendClassObject<RsDataBaseConnect>,
+    ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
         guard(|| {
-            commit_tx(&self_.state)?;
+            commit_tx(&self_.state).map_err(php_exception)?;
             Ok(())
         })?;
         Ok(self_)
@@ -724,9 +737,11 @@ impl RsDataBaseConnect {
     /// ```php
     /// $db->rollBack();
     /// ```
-    pub fn roll_back(self_: &mut ZendClassObject<RsDataBaseConnect>) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
+    pub fn roll_back(
+        self_: &mut ZendClassObject<RsDataBaseConnect>,
+    ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
         guard(|| {
-            rollback_tx(&self_.state)?;
+            rollback_tx(&self_.state).map_err(php_exception)?;
             Ok(())
         })?;
         Ok(self_)
@@ -738,7 +753,7 @@ impl RsDataBaseConnect {
     /// var_dump($db->inTransaction());
     /// ```
     pub fn in_transaction(&self) -> bool {
-        self.state.borrow().tx_level > 0
+        self.state.borrow().tx.level > 0
     }
 
     /// Current explicit transaction nesting level.
@@ -747,7 +762,184 @@ impl RsDataBaseConnect {
     /// echo $db->getTransactionLevel(); // 0, 1, 2, ...
     /// ```
     pub fn get_transaction_level(&self) -> i64 {
-        i64::from(self.state.borrow().tx_level)
+        i64::from(self.state.borrow().tx.level)
+    }
+
+    /// Run `$fn` inside a transaction (transaction guard): `beginTransaction()`,
+    /// call, `commit()` when `$fn` returns; `rollBack()` when `$fn` throws (the
+    /// exception is re-thrown) or returns `false` (returned as `false`). Nested
+    /// calls use savepoints, so a guard inside a guard is safe.
+    ///
+    /// ```php
+    /// $db->transaction(function () use ($db) {
+    ///     $db->prepare("UPDATE t SET a = 1")->execute();
+    /// }); // rolled back automatically on exception / false
+    /// ```
+    pub fn transaction(
+        self_: &mut ZendClassObject<RsDataBaseConnect>,
+        callback: &Zval,
+    ) -> PhpResult<Zval> {
+        let state = self_.state.clone();
+        let callable = ZendCallable::new(callback)
+            .map_err(|_| usage_error("transaction() expects a callable"))?;
+        begin_tx(&state).map_err(php_exception)?;
+        match callable.try_call(vec![]) {
+            Ok(rv) => {
+                let is_false = matches!(rv.bool(), Some(false));
+                if is_false {
+                    rollback_tx(&state).map_err(php_exception)?;
+                    return Ok(bool_zval(false));
+                }
+                commit_tx(&state).map_err(php_exception)?;
+                Ok(rv)
+            }
+            Err(e) => {
+                // Roll back what the callback started; the exception the callback
+                // threw is re-thrown as-is (`try_call` took it out of EG(exception)).
+                let _ = rollback_tx(&state);
+                match e {
+                    ext_php_rs::error::Error::Exception(mut obj) => {
+                        let mut z = Zval::new();
+                        z.set_object(&mut obj);
+                        drop(obj);
+                        Err(PhpException::default(String::new()).with_object(z))
+                    }
+                    other => Err(PhpException::from(other)),
+                }
+            }
+        }
+    }
+
+    /// Create a user-named savepoint inside the current transaction. The nesting
+    /// level is unchanged; `rollBackTo($name)` / `releaseSavepoint($name)` act on it.
+    ///
+    /// ```php
+    /// $db->beginTransaction();
+    /// $db->savepoint('before_import');
+    /// // ...
+    /// $db->rollBackTo('before_import');
+    /// ```
+    pub fn savepoint(
+        self_: &mut ZendClassObject<RsDataBaseConnect>,
+        name: String,
+    ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
+        let state = self_.state.clone();
+        guard(|| {
+            check_savepoint_name(&name).map_err(php_exception)?;
+            run_on_connection(&state, |c| c.named_savepoint(&name)).map_err(php_exception)?;
+            Ok(())
+        })?;
+        Ok(self_)
+    }
+
+    /// Roll back to a named savepoint; the savepoint stays usable (PostgreSQL) and
+    /// savepoints created after it are gone. A PostgreSQL aborted transaction is
+    /// usable again afterwards.
+    pub fn roll_back_to(
+        self_: &mut ZendClassObject<RsDataBaseConnect>,
+        name: String,
+    ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
+        let state = self_.state.clone();
+        guard(|| {
+            check_savepoint_name(&name).map_err(php_exception)?;
+            run_on_connection(&state, |c| c.rollback_to_savepoint(&name)).map_err(php_exception)?;
+            Ok(())
+        })?;
+        Ok(self_)
+    }
+
+    /// Release a named savepoint (PostgreSQL `RELEASE SAVEPOINT`; Oracle keeps it).
+    pub fn release_savepoint(
+        self_: &mut ZendClassObject<RsDataBaseConnect>,
+        name: String,
+    ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
+        let state = self_.state.clone();
+        guard(|| {
+            check_savepoint_name(&name).map_err(php_exception)?;
+            run_on_connection(&state, |c| c.release_savepoint(&name)).map_err(php_exception)?;
+            Ok(())
+        })?;
+        Ok(self_)
+    }
+
+    /// Last error, classified — `kind` (`connection`, `authentication`, `timeout`,
+    /// `transaction`, `constraint`, `syntax`, `bind`, `type_conversion`, `sql`,
+    /// `internal`), `code`, `message`, `retryable`, `connection_lost`,
+    /// `transaction_aborted` — or `null`.
+    ///
+    /// ```php
+    /// if ($db->getErrorInfo()['kind'] === 'constraint') { ... }
+    /// ```
+    pub fn get_error_info(&self) -> PhpResult<Option<Zval>> {
+        let s = self.state.borrow();
+        Ok(s.last_error.as_ref().map(error_info_zval))
+    }
+
+    /// Process-wide pool and query counters: `connects`, `connect_errors`,
+    /// `reconnects`, `validation_failures`, `rollbacks_failed`, `resets_failed`,
+    /// `removed_broken`, `removed_expired`, `panics`, `pool_exhausted`,
+    /// `pool_timeouts`, `waits`, `wait_ms_total`, `queries`, `query_errors`,
+    /// `rows_returned`, `query_ms_total`, `query_ms_max`, `last_broken_reason`
+    /// (why the last connection was discarded), plus the live `open` / `busy` /
+    /// `free` counts.
+    ///
+    /// ```php
+    /// print_r(RsDataBaseConnect::getPoolStats());
+    /// ```
+    pub fn get_pool_stats() -> PhpResult<Zval> {
+        guard(|| {
+            let m = MetricsSnapshot::collect();
+            let mut entries: Vec<(String, Zval)> = vec![
+                ("connects".into(), long_zval(m.connects as i64)),
+                ("connect_errors".into(), long_zval(m.connect_errors as i64)),
+                ("reconnects".into(), long_zval(m.reconnects as i64)),
+                (
+                    "validation_failures".into(),
+                    long_zval(m.validation_failures as i64),
+                ),
+                (
+                    "rollbacks_failed".into(),
+                    long_zval(m.rollbacks_failed as i64),
+                ),
+                ("resets_failed".into(), long_zval(m.resets_failed as i64)),
+                ("removed_broken".into(), long_zval(m.removed_broken as i64)),
+                (
+                    "removed_expired".into(),
+                    long_zval(m.removed_expired as i64),
+                ),
+                ("panics".into(), long_zval(m.panics as i64)),
+                ("pool_exhausted".into(), long_zval(m.pool_exhausted as i64)),
+                ("pool_timeouts".into(), long_zval(m.pool_timeouts as i64)),
+                ("waits".into(), long_zval(m.waits as i64)),
+                ("wait_ms_total".into(), long_zval(m.wait_ms_total as i64)),
+                ("queries".into(), long_zval(m.queries as i64)),
+                ("query_errors".into(), long_zval(m.query_errors as i64)),
+                ("rows_returned".into(), long_zval(m.rows_returned as i64)),
+                ("query_ms_total".into(), long_zval(m.query_ms_total as i64)),
+                ("query_ms_max".into(), long_zval(m.query_ms_max as i64)),
+            ];
+            entries.push((
+                "last_broken_reason".into(),
+                crate::metrics::last_broken()
+                    .map(|r| str_zval(&r))
+                    .unwrap_or_else(Zval::null),
+            ));
+            let snaps = pool::connection_snapshots();
+            let busy = snaps.iter().filter(|c| c.status == "busy").count();
+            let free = snaps.iter().filter(|c| c.status == "free").count();
+            entries.push(("open".into(), long_zval(snaps.len() as i64)));
+            entries.push(("busy".into(), long_zval(busy as i64)));
+            entries.push(("free".into(), long_zval(free as i64)));
+            Ok(assoc_zval(entries))
+        })
+    }
+
+    /// Reset the process-wide counters of [`Self::get_pool_stats`].
+    pub fn reset_pool_stats() -> PhpResult<()> {
+        guard(|| {
+            MetricsSnapshot::reset();
+            Ok(())
+        })
     }
 
     /// Roll back, release the lease and remove the object from the `getInstance()` registry.
@@ -794,16 +986,11 @@ mod tests {
 
     #[test]
     fn connection_lost_detection() {
-        assert!(is_connection_lost(&Error::Connection("closed".into())));
-        assert!(is_connection_lost(&Error::Driver(
-            "ORA-03113: end-of-file on communication channel".into()
-        )));
-        assert!(is_connection_lost(&Error::Driver(
-            "DPI-1080: connection was closed by ORA-3113".into()
-        )));
-        assert!(!is_connection_lost(&Error::Driver(
-            "ORA-00942: table or view does not exist".into()
-        )));
-        assert!(!is_connection_lost(&Error::Driver("[42P01] no table".into())));
+        use crate::error::DbError;
+        assert!(Error::Connection("closed".into()).is_connection_lost());
+        assert!(Error::Db(DbError::oracle(3113, "eof")).is_connection_lost());
+        assert!(Error::Db(DbError::oracle(-1080, "closed")).is_connection_lost());
+        assert!(!Error::Db(DbError::oracle(942, "no table")).is_connection_lost());
+        assert!(!Error::Db(DbError::pg("42P01", "no table")).is_connection_lost());
     }
 }

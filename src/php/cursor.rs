@@ -24,11 +24,15 @@ use ext_php_rs::flags::ClassFlags;
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::Zval;
 
-/// A fully fetched result set plus a read position.
+/// A fetched batch of rows plus a read position. In streaming mode (bug.md §9
+/// P3, §11.1) the batch is refilled from the server by the owner
+/// (`RsDataBasePrepare`) whenever it is exhausted.
 #[derive(Default)]
 pub struct RowCursor {
     rowset: Option<RowSet>,
     pos: usize,
+    /// `Some(batch_size)` while rows are still expected from the server.
+    stream: Option<usize>,
 }
 
 impl RowCursor {
@@ -44,9 +48,39 @@ impl RowCursor {
         self.pos = 0;
     }
 
-    /// Drop the held result.
+    /// Drop the held result and end streaming.
     pub fn clear(&mut self) {
+        self.stream = None;
         self.set(None);
+    }
+
+    /// Start streaming: `batch` rows are pulled per refill.
+    pub fn start_stream(&mut self, columns: Vec<crate::driver::ColumnInfo>, batch: usize) {
+        self.set(Some(RowSet {
+            columns,
+            rows: Vec::new(),
+        }));
+        self.stream = Some(batch.max(1));
+    }
+
+    /// Streaming active and more rows may come from the server.
+    pub fn streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Batch size of the active stream.
+    pub fn batch(&self) -> usize {
+        self.stream.unwrap_or(1)
+    }
+
+    /// Streaming active and the current batch is fully consumed.
+    pub fn needs_refill(&self) -> bool {
+        self.streaming() && self.pos >= self.rowset.as_ref().map_or(0, |r| r.rows.len())
+    }
+
+    /// The server reported the end of the stream.
+    pub fn finish_stream(&mut self) {
+        self.stream = None;
     }
 
     /// Number of columns of the held result (0 if none).

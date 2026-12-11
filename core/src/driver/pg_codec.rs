@@ -42,7 +42,11 @@ use std::fmt::Write as _;
 pub struct TextParam(pub Option<String>);
 
 impl ToSql for TextParam {
-    fn to_sql(&self, _ty: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn StdError + Sync + Send>> {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn StdError + Sync + Send>> {
         match &self.0 {
             None => Ok(IsNull::Yes),
             Some(s) => {
@@ -79,9 +83,7 @@ pub fn bind_to_text_param(v: &BindValue) -> TextParam {
         BindValue::Boolean(b) => Some(if *b { "true" } else { "false" }.to_string()),
         BindValue::String(s) => Some(s.clone()),
         BindValue::Bytes(b) => Some(format!("\\x{}", hex::encode(b))),
-        BindValue::Array(items) | BindValue::Collection { items, .. } => {
-            Some(array_literal(items))
-        }
+        BindValue::Array(items) | BindValue::Collection { items, .. } => Some(array_literal(items)),
     })
 }
 
@@ -106,9 +108,9 @@ pub fn array_literal(items: &[BindValue]) -> String {
             BindValue::Boolean(v) => out.push_str(if *v { "true" } else { "false" }),
             BindValue::String(s) => quote_array_elem(&mut out, s),
             BindValue::Bytes(b) => quote_array_elem(&mut out, &format!("\\x{}", hex::encode(b))),
-            BindValue::Array(_)
-            | BindValue::Collection { .. }
-            | BindValue::CursorPlaceholder => out.push_str("NULL"),
+            BindValue::Array(_) | BindValue::Collection { .. } | BindValue::CursorPlaceholder => {
+                out.push_str("NULL")
+            }
         }
     }
     out.push('}');
@@ -164,13 +166,19 @@ pub fn decode_cell(col: &str, ty: &Type, raw: &[u8]) -> Result<DbValue, Error> {
 }
 
 fn be_i16(col: &str, ty: &Type, raw: &[u8]) -> Result<i16, Error> {
-    raw.try_into().map(i16::from_be_bytes).map_err(|_| bad(col, ty, "bad length"))
+    raw.try_into()
+        .map(i16::from_be_bytes)
+        .map_err(|_| bad(col, ty, "bad length"))
 }
 fn be_i32(col: &str, ty: &Type, raw: &[u8]) -> Result<i32, Error> {
-    raw.try_into().map(i32::from_be_bytes).map_err(|_| bad(col, ty, "bad length"))
+    raw.try_into()
+        .map(i32::from_be_bytes)
+        .map_err(|_| bad(col, ty, "bad length"))
 }
 fn be_i64(col: &str, ty: &Type, raw: &[u8]) -> Result<i64, Error> {
-    raw.try_into().map(i64::from_be_bytes).map_err(|_| bad(col, ty, "bad length"))
+    raw.try_into()
+        .map(i64::from_be_bytes)
+        .map_err(|_| bad(col, ty, "bad length"))
 }
 
 fn utf8(col: &str, ty: &Type, raw: &[u8]) -> Result<String, Error> {
@@ -208,7 +216,9 @@ fn decode_scalar(col: &str, ty: &Type, raw: &[u8]) -> Result<DbValue, Error> {
         Ok(DbValue::String(utf8(col, t, raw)?))
     } else if *t == Type::CHAR {
         Ok(DbValue::String(
-            raw.first().map(|b| (*b as char).to_string()).unwrap_or_default(),
+            raw.first()
+                .map(|b| (*b as char).to_string())
+                .unwrap_or_default(),
         ))
     } else if *t == Type::JSONB {
         match raw.split_first() {
@@ -284,7 +294,12 @@ fn format_date(days_since_2000: i64) -> String {
 fn format_time(us: i64) -> String {
     let secs = us / 1_000_000;
     let frac = us % 1_000_000;
-    let mut s = format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
+    let mut s = format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    );
     if frac != 0 {
         let _ = write!(s, ".{:06}", frac);
     }
@@ -373,16 +388,23 @@ fn decode_array(col: &str, ty: &Type, elem: &Type, raw: &[u8]) -> Result<DbValue
     // hasnull != 0: a ceil(len/8)-byte null bitmap follows the header, before
     // the elements (each element still carries its own length, -1 = NULL).
     let has_nulls = be_i32(col, ty, &raw[4..8])? != 0;
-    let mut pos = 20 + if has_nulls { (len + 7) / 8 } else { 0 };
+    let mut pos = 20 + if has_nulls { len.div_ceil(8) } else { 0 };
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
-        let l = be_i32(col, ty, raw.get(pos..pos + 4).ok_or_else(|| bad(col, ty, "truncated array"))?)?;
+        let l = be_i32(
+            col,
+            ty,
+            raw.get(pos..pos + 4)
+                .ok_or_else(|| bad(col, ty, "truncated array"))?,
+        )?;
         pos += 4;
         if l < 0 {
             out.push(DbValue::Null);
         } else {
             let l = l as usize;
-            let cell = raw.get(pos..pos + l).ok_or_else(|| bad(col, ty, "truncated array"))?;
+            let cell = raw
+                .get(pos..pos + l)
+                .ok_or_else(|| bad(col, ty, "truncated array"))?;
             pos += l;
             out.push(decode_scalar(col, elem, cell)?);
         }
@@ -396,10 +418,15 @@ mod tests {
 
     #[test]
     fn text_params() {
-        assert_eq!(bind_to_text_param(&BindValue::Integer(-5)).0.as_deref(), Some("-5"));
+        assert_eq!(
+            bind_to_text_param(&BindValue::Integer(-5)).0.as_deref(),
+            Some("-5")
+        );
         assert_eq!(bind_to_text_param(&BindValue::Null).0, None);
         assert_eq!(
-            bind_to_text_param(&BindValue::Bytes(vec![0xde, 0xad])).0.as_deref(),
+            bind_to_text_param(&BindValue::Bytes(vec![0xde, 0xad]))
+                .0
+                .as_deref(),
             Some("\\xdead")
         );
     }
@@ -429,7 +456,10 @@ mod tests {
         for v in [3i16, 1, 0, 3, 1, 2345, 6780] {
             raw.extend_from_slice(&v.to_be_bytes());
         }
-        assert_eq!(decode_numeric("n", &Type::NUMERIC, &raw).unwrap(), "12345.678");
+        assert_eq!(
+            decode_numeric("n", &Type::NUMERIC, &raw).unwrap(),
+            "12345.678"
+        );
         // 0.05 : ndigits=1 weight=-1 dscale=2 digits [500]
         let mut raw = Vec::new();
         for v in [1i16, -1, 0, 2, 500] {
@@ -453,7 +483,11 @@ mod tests {
         let v = decode_array("c", &Type::INT4_ARRAY, &Type::INT4, &raw).unwrap();
         assert_eq!(
             v,
-            DbValue::Array(vec![DbValue::Integer(1), DbValue::Null, DbValue::Integer(3)])
+            DbValue::Array(vec![
+                DbValue::Integer(1),
+                DbValue::Null,
+                DbValue::Integer(3)
+            ])
         );
     }
 

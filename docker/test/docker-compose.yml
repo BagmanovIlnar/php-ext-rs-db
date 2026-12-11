@@ -53,9 +53,27 @@ services:
     volumes:
       - ../..:/src:rw
       - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/tmp/rsdb-target
     command: ["bash", "docker/test/run-tests-in-docker.sh"]
+
+  test-zts:
+    build:
+      context: ../..
+      dockerfile: docker/zts/Dockerfile
+    profiles: ["test"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RSDB_DSN: pg://rsdb:rsdb@postgres:5432/rsdb_test
+    volumes:
+      - ../..:/src:rw
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target-zts:/tmp/rsdb-target
 
 volumes:
   pgdata:
   oradata:
   cargo-registry:
+  cargo-target:
+  cargo-target-zts:

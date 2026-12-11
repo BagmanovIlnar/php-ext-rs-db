@@ -1254,11 +1254,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
-name = "rs_database_connect"
+name = "rs-db-core"
 version = "0.0.1"
 dependencies = [
- "ext-php-rs",
- "ext-php-rs-build",
+ "fallible-iterator",
  "hex",
  "once_cell",
  "openssl",
@@ -1268,6 +1267,16 @@ dependencies = [
  "postgres-openssl",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "rs_database_connect"
+version = "0.0.1"
+dependencies = [
+ "ext-php-rs",
+ "ext-php-rs-build",
+ "hex",
+ "rs-db-core",
 ]
 
 [[package]]

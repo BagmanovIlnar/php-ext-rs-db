@@ -83,7 +83,7 @@ pub fn load_config() -> Result<(), String> {
             .unwrap_or_else(|| (*default).to_string());
         map.insert(full, value);
     }
-    GlobalConfig::set_from_ini_map(&map).map_err(|e| e.to_string())
+    GlobalConfig::set_from_ini_map(&map, cfg!(php_zts)).map_err(|e| e.to_string())
 }
 
 /// `MINIT`: INI registration, validation, config + parse-cache configuration.
@@ -118,7 +118,7 @@ pub fn minit(_ty: i32, module_number: i32) -> i32 {
 
 /// `RINIT`: start with an empty request registry.
 pub extern "C" fn rinit(_ty: i32, _module_number: i32) -> i32 {
-    let _ = catch_unwind(request::reset);
+    report_panic(catch_unwind(request::reset), "request init");
     0
 }
 
@@ -143,24 +143,29 @@ fn report_panic(r: Result<(), Box<dyn std::any::Any + Send>>, phase: &str) {
         .map(|s| s.to_string())
         .or_else(|| p.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic".to_string());
-    eprintln!("rs_database_connect: {phase} shutdown panicked ({msg}); connections may have leaked");
+    eprintln!("rs_database_connect: {phase} panicked ({msg}); connections may have leaked");
 }
 
 /// `phpinfo()` / `php -i` section.
 pub extern "C" fn minfo(_module: *mut ext_php_rs::zend::ModuleEntry) {
     ext_php_rs::info_table_start!();
     ext_php_rs::info_table_row!("rs_database_connect", "enabled");
-    ext_php_rs::info_table_row!(
-        "Thread safety",
-        if cfg!(php_zts) { "ZTS" } else { "NTS" }
-    );
+    ext_php_rs::info_table_row!("Thread safety", if cfg!(php_zts) { "ZTS" } else { "NTS" });
     ext_php_rs::info_table_row!(
         "PostgreSQL driver",
-        if cfg!(feature = "postgres") { "yes" } else { "no" }
+        if cfg!(feature = "postgres") {
+            "yes"
+        } else {
+            "no"
+        }
     );
     ext_php_rs::info_table_row!(
         "Oracle driver",
-        if cfg!(feature = "oracle") { "yes" } else { "no" }
+        if cfg!(feature = "oracle") {
+            "yes"
+        } else {
+            "no"
+        }
     );
     ext_php_rs::info_table_end!();
 }

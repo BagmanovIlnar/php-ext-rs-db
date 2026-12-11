@@ -81,7 +81,13 @@ impl ParsedSql {
         let converted_sql = if kind == QueryKind::Rejected {
             normalized.clone()
         } else {
-            build_converted_sql(driver, &normalized, &placeholders, kind, &returning_into_names)
+            build_converted_sql(
+                driver,
+                &normalized,
+                &placeholders,
+                kind,
+                &returning_into_names,
+            )
         };
 
         let segments = build_segments(&normalized, &placeholders);
@@ -221,14 +227,11 @@ fn detect_is_plsql(sql: &str, rejection: &mut Option<String>) -> bool {
         "BEGIN" => {
             if is_begin_transaction(sql) {
                 *rejection = Some(
-                    "use RsDataBaseConnect::beginTransaction() instead of BEGIN TRANSACTION"
-                        .into(),
+                    "use RsDataBaseConnect::beginTransaction() instead of BEGIN TRANSACTION".into(),
                 );
                 false
             } else if is_begin_semicolon_only(sql) {
-                *rejection = Some(
-                    "use beginTransaction() instead of standalone BEGIN;".into(),
-                );
+                *rejection = Some("use beginTransaction() instead of standalone BEGIN;".into());
                 false
             } else {
                 true
@@ -244,13 +247,8 @@ fn detect_is_plsql(sql: &str, rejection: &mut Option<String>) -> bool {
             false
         }
         "START" => {
-            if matches!(
-                second_significant_word(sql).as_deref(),
-                Some("TRANSACTION")
-            ) {
-                *rejection = Some(
-                    "use beginTransaction() instead of START TRANSACTION".into(),
-                );
+            if matches!(second_significant_word(sql).as_deref(), Some("TRANSACTION")) {
+                *rejection = Some("use beginTransaction() instead of START TRANSACTION".into());
             }
             false
         }
@@ -632,12 +630,25 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
         }
         return Some(j - i);
     }
-    // Block comment
+    // Block comment. PostgreSQL block comments nest (`/* a /* b */ c */` is one
+    // comment); the depth counter is harmless for Oracle, where such SQL is a
+    // syntax error anyway (bug.md §7).
     if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
         let mut j = i + 2;
+        let mut depth = 1usize;
         while j + 1 < bytes.len() {
+            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+                continue;
+            }
             if bytes[j] == b'*' && bytes[j + 1] == b'/' {
-                return Some(j + 2 - i);
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 2 - i);
+                }
+                j += 2;
+                continue;
             }
             j += 1;
         }
@@ -714,12 +725,20 @@ fn skip_oracle_q_quote(sql: &str, i: usize) -> Option<usize> {
     if bytes[i + 1] != b'\'' {
         return None;
     }
+    // Paired delimiters close with their partner: q'[...]' q'{...}' q'(...)' q'<...>';
+    // any other byte closes with itself (q'x...x').
+    let close = match delim {
+        b'[' => b']',
+        b'{' => b'}',
+        b'(' => b')',
+        b'<' => b'>',
+        other => other,
+    };
     let mut j = i + 3;
     while j < bytes.len() {
-        if bytes[j] == delim
-            && j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-                return Some(j + 2 - i);
-            }
+        if bytes[j] == close && j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+            return Some(j + 2 - i);
+        }
         j += 1;
     }
     None
@@ -826,7 +845,10 @@ mod tests {
             p.converted_sql
         );
         assert!(
-            !p.converted_sql.trim_end().to_ascii_uppercase().ends_with("INTO"),
+            !p.converted_sql
+                .trim_end()
+                .to_ascii_uppercase()
+                .ends_with("INTO"),
             "trailing INTO must be removed: {}",
             p.converted_sql
         );
@@ -859,7 +881,10 @@ mod tests {
         let p = ParsedSql::parse(DriverKind::Pg, sql);
         assert_eq!(p.placeholders.len(), 1);
         assert_eq!(p.placeholders[0].name, "a");
-        assert_eq!(p.converted_sql, "SELECT E'\\t' AS sep, $1 FROM t WHERE s = 'x:1'");
+        assert_eq!(
+            p.converted_sql,
+            "SELECT E'\\t' AS sep, $1 FROM t WHERE s = 'x:1'"
+        );
     }
 
     #[test]
@@ -883,5 +908,56 @@ mod tests {
         let p = ParsedSql::parse(DriverKind::Pg, sql);
         assert_eq!(p.placeholders.len(), 1);
         assert_eq!(p.placeholders[0].name, "yes");
+    }
+
+    #[test]
+    fn nested_pg_block_comments() {
+        // PostgreSQL block comments nest: :hidden is still inside the outer comment.
+        let sql = "SELECT /* outer /* inner */ :hidden */ :real_bind";
+        let p = ParsedSql::parse(DriverKind::Pg, sql);
+        assert_eq!(p.placeholders.len(), 1);
+        assert_eq!(p.placeholders[0].name, "real_bind");
+        assert_eq!(
+            &sql[p.placeholders[0].start..p.placeholders[0].end],
+            ":real_bind"
+        );
+    }
+
+    #[test]
+    fn dollar_quoted_and_escape_strings() {
+        let sql = "SELECT $tag$ :not_a_bind $tag$, E'escaped \\\\ string', :real_bind";
+        let p = ParsedSql::parse(DriverKind::Pg, sql);
+        assert_eq!(p.placeholders.len(), 1);
+        assert_eq!(p.placeholders[0].name, "real_bind");
+    }
+
+    #[test]
+    fn unicode_text_keeps_byte_offsets() {
+        let sql = "SELECT 'ünicode :x' AS \"поле\", :real FROM т WHERE имя = :name";
+        let p = ParsedSql::parse(DriverKind::Pg, sql);
+        let names: Vec<&str> = p.placeholders.iter().map(|ph| ph.name.as_str()).collect();
+        assert_eq!(names, vec!["real", "name"]);
+        for ph in &p.placeholders {
+            assert_eq!(&sql[ph.start..ph.end], format!(":{}", ph.name));
+        }
+    }
+
+    #[test]
+    fn multiple_statements_all_scanned() {
+        let sql = "INSERT INTO t VALUES (:a); INSERT INTO u VALUES (:b); SELECT :a";
+        let p = ParsedSql::parse(DriverKind::Pg, sql);
+        assert_eq!(p.placeholders.len(), 3);
+        assert_eq!(
+            p.converted_sql,
+            "INSERT INTO t VALUES ($1); INSERT INTO u VALUES ($2); SELECT $1"
+        );
+    }
+
+    #[test]
+    fn oracle_q_quoted_string_hides_binds() {
+        let sql = "SELECT q'[it's :not_a_bind]' FROM t WHERE :real_bind = 1";
+        let p = ParsedSql::parse(DriverKind::Oci8, sql);
+        assert_eq!(p.placeholders.len(), 1);
+        assert_eq!(p.placeholders[0].name, "real_bind");
     }
 }

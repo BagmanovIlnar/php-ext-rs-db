@@ -37,15 +37,13 @@ pub enum PgSslMode {
 }
 
 /// Result column name casing policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ColumnCase {
     #[default]
     Upper,
     Lower,
     Native,
 }
-
 
 /// Oracle connection mode (DRCP vs dedicated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,9 +53,29 @@ pub enum OracleMode {
 }
 
 /// Parsed connection string with normalized query parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `access_mode` DSN parameter (bug.md §11.8): `ro` makes every transaction on
+/// the connection read-only (PostgreSQL `default_transaction_read_only=on`,
+/// Oracle `SET TRANSACTION READ ONLY` at the start of each transaction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessMode {
+    ReadOnly,
+    #[default]
+    ReadWrite,
+}
+
+impl AccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessMode::ReadOnly => "ro",
+            AccessMode::ReadWrite => "rw",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Dsn {
     pub driver: DriverKind,
+    pub access_mode: AccessMode,
     pub user: String,
     pub password: String,
     pub host: String,
@@ -147,6 +165,7 @@ impl Dsn {
             application_name: params.application_name,
             statement_rollback: params.statement_rollback,
             column_case: params.column_case,
+            access_mode: params.access_mode.unwrap_or_default(),
         })
     }
 
@@ -255,6 +274,9 @@ impl Dsn {
                 },
             );
         }
+        if self.access_mode != AccessMode::ReadWrite {
+            map.insert("access_mode", self.access_mode.as_str().to_string());
+        }
         if self.column_case != ColumnCase::default() {
             map.insert(
                 "column_case",
@@ -271,7 +293,6 @@ impl Dsn {
             .join("&")
     }
 }
-
 
 fn split_query(rest: &str) -> (&str, Option<&str>) {
     if let Some(q) = rest.find('?') {
@@ -314,9 +335,7 @@ fn parse_userinfo(userinfo: &str) -> Result<(String, String), Error> {
 }
 
 fn parse_host_port_path(host_path: &str) -> Result<(String, u16, &str), Error> {
-    let (host_port, path) = host_path
-        .split_once('/')
-        .unwrap_or((host_path, ""));
+    let (host_port, path) = host_path.split_once('/').unwrap_or((host_path, ""));
 
     let (host, port_str) = if host_port.starts_with('[') {
         let end = host_port
@@ -370,6 +389,7 @@ fn parse_oracle_mode(s: &str) -> Result<OracleMode, Error> {
 
 #[derive(Default)]
 struct QueryParams {
+    access_mode: Option<AccessMode>,
     connect_timeout_ms: Option<u64>,
     call_timeout_ms: Option<u64>,
     keepalive_s: Option<u64>,
@@ -394,11 +414,37 @@ impl QueryParams {
     }
 }
 
+impl std::fmt::Debug for Dsn {
+    /// Never prints the password (bug.md §3): a stray `{:?}` must not leak it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dsn")
+            .field("driver", &self.driver)
+            .field("user", &self.user)
+            .field("password", &"***")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("service_or_database", &self.service_or_database)
+            .field("oracle_mode", &self.oracle_mode)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("call_timeout_ms", &self.call_timeout_ms)
+            .field("keepalive_s", &self.keepalive_s)
+            .field("protocol", &self.protocol)
+            .field("sslmode", &self.sslmode)
+            .field("sslrootcert", &self.sslrootcert)
+            .field("application_name", &self.application_name)
+            .field("access_mode", &self.access_mode)
+            .field("statement_rollback", &self.statement_rollback)
+            .field("column_case", &self.column_case)
+            .finish()
+    }
+}
+
 fn parse_query_params(
     query: &str,
     driver: DriverKind,
     params: &mut QueryParams,
 ) -> Result<(), Error> {
+    let mut seen: Vec<String> = Vec::new();
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -410,6 +456,11 @@ fn parse_query_params(
             return Err(Error::Dsn("empty query parameter name".into()));
         }
         let key_lc = key.to_ascii_lowercase();
+        if seen.contains(&key_lc) {
+            // Ambiguous: which value wins? Reject instead of guessing (bug.md §3).
+            return Err(Error::Dsn(format!("duplicate query parameter '{}'", key)));
+        }
+        seen.push(key_lc.clone());
         match key_lc.as_str() {
             "connect_timeout_ms" => {
                 params.connect_timeout_ms = Some(parse_u64_param(value, key)?);
@@ -451,9 +502,7 @@ fn parse_query_params(
                     "require" => PgSslMode::Require,
                     "verify-ca" => PgSslMode::VerifyCa,
                     "verify-full" => PgSslMode::VerifyFull,
-                    other => {
-                        return Err(Error::Dsn(format!("invalid sslmode '{}'", other)))
-                    }
+                    other => return Err(Error::Dsn(format!("invalid sslmode '{}'", other))),
                 });
             }
             "sslrootcert" => {
@@ -493,18 +542,25 @@ fn parse_query_params(
                     }
                 };
             }
+            "access_mode" => {
+                params.access_mode = Some(match value.to_ascii_lowercase().as_str() {
+                    "ro" | "readonly" | "read-only" => AccessMode::ReadOnly,
+                    "rw" | "readwrite" | "read-write" => AccessMode::ReadWrite,
+                    other => {
+                        return Err(Error::Dsn(format!(
+                            "invalid access_mode '{}', expected ro or rw",
+                            other
+                        )))
+                    }
+                });
+            }
             "column_case" => {
                 params.column_case_set = true;
                 params.column_case = match value.to_ascii_lowercase().as_str() {
                     "upper" => ColumnCase::Upper,
                     "lower" => ColumnCase::Lower,
                     "native" => ColumnCase::Native,
-                    other => {
-                        return Err(Error::Dsn(format!(
-                            "invalid column_case '{}'",
-                            other
-                        )))
-                    }
+                    other => return Err(Error::Dsn(format!("invalid column_case '{}'", other))),
                 };
             }
             other => return Err(Error::Dsn(format!("unknown query parameter '{}'", other))),
@@ -665,5 +721,19 @@ mod tests {
         let k1 = d1.canonical_key();
         let k2 = d2.canonical_key();
         assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn debug_never_shows_password() {
+        let d = Dsn::parse("pg://user:secret123@host:5432/db").unwrap();
+        let dbg = format!("{:?}", d);
+        assert!(dbg.contains(r#"password: "***""#));
+        assert!(!dbg.contains("secret123"));
+    }
+
+    #[test]
+    fn duplicate_query_parameter_rejected() {
+        let e = Dsn::parse("pg://u:p@h:5432/db?sslmode=require&SSLMODE=disable").unwrap_err();
+        assert!(e.to_string().contains("duplicate query parameter"), "{e}");
     }
 }

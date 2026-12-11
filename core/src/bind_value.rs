@@ -110,10 +110,8 @@ impl BindSpec {
 
     /// Enforce `lob_max_bytes` for CLOB/BLOB/string/bytes payloads.
     pub fn check_lob_limit(&self) -> Result<(), Error> {
-        let is_lob = matches!(
-            self.type_name.as_str(),
-            bind_type::CLOB | bind_type::BLOB
-        ) || matches!(self.value, BindValue::Bytes(_));
+        let is_lob = matches!(self.type_name.as_str(), bind_type::CLOB | bind_type::BLOB)
+            || matches!(self.value, BindValue::Bytes(_));
         if !is_lob {
             return Ok(());
         }

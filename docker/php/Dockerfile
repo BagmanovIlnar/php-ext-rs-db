@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY core ./core
 COPY .cargo ./.cargo
 COPY src ./src
 ENV PHP_CONFIG=/usr/bin/php-config

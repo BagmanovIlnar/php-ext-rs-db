@@ -54,4 +54,7 @@ ENV LD_LIBRARY_PATH=/opt/oracle/instantclient
 ENV PHP_CONFIG=/usr/local/bin/php-config \
     CARGO_TARGET_DIR=/tmp/rsdb-target
 
+# Quality tools used by the test runner (fmt, clippy -D warnings).
+RUN rustup component add rustfmt clippy
+
 WORKDIR /src
