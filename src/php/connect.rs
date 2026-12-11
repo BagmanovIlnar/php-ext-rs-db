@@ -356,8 +356,9 @@ pub fn commit_tx(state: &StateRef) -> Result<(), Error> {
 }
 
 /// `rollBack()` logic: level <= 1 rolls back everything; level >= 2 rolls back to the savepoint
-/// (+ release on PostgreSQL). Resets `tx_failed`. On a broken connection only the local
-/// bookkeeping is reset (the lease is discarded by `close()`).
+/// (+ release on PostgreSQL). Resets `tx_failed`. On a broken connection the server has
+/// already rolled everything back: the dead lease is discarded and replaced, so the
+/// connection is usable again (the documented recovery after a lost connection).
 pub fn rollback_tx(state: &StateRef) -> Result<(), Error> {
     let (level, name) = {
         let mut s = state.borrow_mut();
@@ -366,7 +367,8 @@ pub fn rollback_tx(state: &StateRef) -> Result<(), Error> {
         }
         if s.broken {
             s.tx = TxSnapshot::default();
-            return Ok(());
+            drop(s);
+            return reconnect_state(state);
         }
         (s.tx.level, s.savepoint_name(s.tx.level))
     };

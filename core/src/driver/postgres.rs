@@ -98,36 +98,15 @@ impl StmtCache {
         }
     }
 
-    fn insert(&mut self, client: &mut Client, sql: String, stmt: Statement) -> Result<(), Error> {
-        if self.max == 0 {
-            return Ok(()); // disabled: every statement is prepared and dropped
-        }
-        if self.map.contains_key(&sql) {
-            self.map.insert(sql.clone(), stmt);
-            return Ok(());
-        }
-        while self.map.len() >= self.max {
-            if let Some(old) = self.order.pop_front() {
-                // Dropping a `Statement` does NOT deallocate it server-side
-                // (rust-postgres has no dealloc-on-drop and keeps the name
-                // private), so batch-reclaim periodically (see evicted_since_reset).
-                if self.map.remove(&old).is_some() {
-                    self.evicted_since_reset += 1;
-                }
-            } else {
-                break;
-            }
-        }
-        self.order.push_back(sql.clone());
-        self.map.insert(sql, stmt);
-
-        // Bound server-side statement leakage: once as many statements have
-        // been evicted as the cache holds, deallocate everything and start
-        // fresh (the current statement is re-prepared on its next use). A
-        // failed DEALLOCATE means the server state is unknown: surface it (the
-        // connection is then dropped by the pool) instead of pretending the
-        // cache is consistent (bug.md §6.2).
-        if self.evicted_since_reset >= self.max {
+    /// Bound server-side statement leakage: once as many statements have been
+    /// evicted as the cache holds, deallocate everything and start fresh. Must
+    /// run *before* a new statement is prepared: `DEALLOCATE ALL` after the
+    /// preparation destroyed the very statement the caller was about to execute
+    /// ("prepared statement does not exist"). A failed DEALLOCATE means the
+    /// server state is unknown: surface it (the connection is then dropped by
+    /// the pool) instead of pretending the cache is consistent (bug.md §6.2).
+    fn reclaim_if_due(&mut self, client: &mut Client) -> Result<(), Error> {
+        if self.max > 0 && self.evicted_since_reset >= self.max {
             client
                 .batch_execute("DEALLOCATE ALL")
                 .map_err(map_driver_err)?;
@@ -135,6 +114,32 @@ impl StmtCache {
             self.clear();
         }
         Ok(())
+    }
+
+    /// Insert a freshly prepared statement, evicting the least recently used
+    /// entries. No server call: dropping a `Statement` does NOT deallocate it
+    /// (rust-postgres has no dealloc-on-drop and keeps the name private), so the
+    /// leaked statements are reclaimed in batches by [`Self::reclaim_if_due`].
+    fn insert(&mut self, sql: String, stmt: Statement) {
+        if self.max == 0 {
+            return; // disabled: every statement is prepared and dropped
+        }
+        if let Some(slot) = self.map.get_mut(&sql) {
+            *slot = stmt;
+            return;
+        }
+        while self.map.len() >= self.max {
+            match self.order.pop_front() {
+                Some(old) => {
+                    if self.map.remove(&old).is_some() {
+                        self.evicted_since_reset += 1;
+                    }
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(sql.clone());
+        self.map.insert(sql, stmt);
     }
 }
 
@@ -354,9 +359,9 @@ impl PgConnection {
         if let Some(s) = self.stmt_cache.get_cloned(sql) {
             return Ok(s);
         }
+        self.stmt_cache.reclaim_if_due(&mut self.client)?;
         let s = self.client.prepare(sql).map_err(map_driver_err)?;
-        self.stmt_cache
-            .insert(&mut self.client, sql.to_string(), s.clone())?;
+        self.stmt_cache.insert(sql.to_string(), s.clone());
         Ok(s)
     }
 
@@ -452,10 +457,9 @@ impl PgConnection {
     ) -> Result<Option<T>, Error> {
         let stmt = self.cached_statement(sql)?;
         let types: Vec<String> = stmt.params().iter().map(|t| t.name().to_string()).collect();
-        let rows = self
-            .client
-            .query(&stmt, params)
-            .map_err(|e| Error::Driver(format!("{sql} [{}]: {e}", types.join(","))))?;
+        let rows = self.client.query(&stmt, params).map_err(|e| {
+            Error::Driver(format!("{sql} [{}]: {}", types.join(","), pg_message(&e)))
+        })?;
         match rows.first() {
             None => Ok(None),
             Some(row) => row
@@ -870,11 +874,16 @@ fn map_connect_err(dsn: &Dsn) -> impl Fn(postgres::Error) -> Error {
     }
 }
 
-fn map_driver_err(e: postgres::Error) -> Error {
-    let msg = match e.as_db_error() {
+/// Server message of a tokio-postgres error (its `Display` is only "db error").
+fn pg_message(e: &postgres::Error) -> String {
+    match e.as_db_error() {
         Some(d) => d.message().to_string(),
         None => e.to_string(),
-    };
+    }
+}
+
+fn map_driver_err(e: postgres::Error) -> Error {
+    let msg = pg_message(&e);
     match e.code() {
         Some(c) => Error::Db(DbError::pg(c.code(), msg)),
         None => Error::Driver(msg),

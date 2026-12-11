@@ -426,7 +426,8 @@ impl RsDataBasePrepare {
             .collect();
         let sql_text = self.parsed.converted_sql.clone();
         let outcome = run_on_connection(&self.state, |c| {
-            c.savepoint(BLOCK_SAVEPOINT)?;
+            // `named_savepoint`: internal, must not count towards the nesting level
+            c.named_savepoint(BLOCK_SAVEPOINT)?;
             let res = c
                 .prepare_execute(&sql_text, &params, column_case)
                 .and_then(|o| {
@@ -446,6 +447,7 @@ impl RsDataBasePrepare {
                 }
                 Err(e) => {
                     let _ = c.rollback_to_savepoint(BLOCK_SAVEPOINT);
+                    let _ = c.release_savepoint(BLOCK_SAVEPOINT);
                     Err(e)
                 }
             }
@@ -498,7 +500,7 @@ impl RsDataBasePrepare {
         let out_keys: Vec<String> = out_indices.iter().map(|&i| keys[i].clone()).collect();
 
         let payloads: Vec<Option<String>> = run_on_connection(&self.state, |c| {
-            c.savepoint(BLOCK_SAVEPOINT)?;
+            c.named_savepoint(BLOCK_SAVEPOINT)?; // internal: no nesting level
             let res = exec_pg_block_steps(c, &keys, &values, &do_sql, &out_keys, column_case);
             match res {
                 Ok(v) => {
@@ -507,6 +509,7 @@ impl RsDataBasePrepare {
                 }
                 Err(e) => {
                     let _ = c.rollback_to_savepoint(BLOCK_SAVEPOINT);
+                    let _ = c.release_savepoint(BLOCK_SAVEPOINT);
                     Err(e)
                 }
             }

@@ -164,8 +164,11 @@ impl OracleConnection {
         self.tx.snapshot()
     }
 
-    /// Oracle starts a transaction with the first DML; `begin` is bookkeeping only.
+    /// Oracle starts a transaction with the first DML; `begin` is bookkeeping only —
+    /// except for `access_mode=ro`: `SET TRANSACTION READ ONLY` has to be sent
+    /// while no physical transaction is open, and `began()` marks one as open.
     pub fn begin(&mut self) -> Result<(), Error> {
+        self.begin_readonly_if_needed()?;
         self.tx.began();
         Ok(())
     }
@@ -357,10 +360,13 @@ impl OracleConnection {
                     stmt.bind(bind_name, &OracleType::RefCursor)
                         .map_err(map_err)?;
                 }
-                bind_type::CLOB if b.is_out || null => {
+                // NULL (OUT or typed NULL IN): an empty locator. A by-reference bind
+                // with a value is an IN (IN/OUT) bind: the value goes through the
+                // generic arm below — binding a locator there silently dropped it.
+                bind_type::CLOB if null => {
                     stmt.bind(bind_name, &OracleType::CLOB).map_err(map_err)?;
                 }
-                bind_type::BLOB if b.is_out || null => {
+                bind_type::BLOB if null => {
                     stmt.bind(bind_name, &OracleType::BLOB).map_err(map_err)?;
                 }
                 // Typed NULL sized by `setSize()` (default 4000): a plain NULL

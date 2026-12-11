@@ -129,6 +129,26 @@ must_true($q->execute(), $q->getErrorMessage() ?? 'collection bind');
 $row = $q->fetchRow();
 must_true((int) $row['N'] === 4 && (int) $row['S'] === 10, 'collection result ' . var_export($row, true));
 
+// ---- LOB-typed IN binds: by value and by reference (a by-reference bind used to send an empty locator) ----
+$blob = 'hello';
+$q = $db->prepare('SELECT dbms_lob.getlength(:b) AS n, rawtohex(:b) AS hex FROM dual');
+$q->bind('b', $blob, -1, RsDataBasePrepare::BLOB);
+must_true($q->execute(), $q->getErrorMessage() ?? 'BLOB bind by reference');
+$row = $q->fetchRow();
+must_true((int) $row['N'] === 5 && $row['HEX'] === '68656C6C6F', 'BLOB by reference sent the value: ' . var_export($row, true));
+$q = $db->prepare('SELECT length(:c) AS n FROM dual');
+$q->bindValue('c', str_repeat('я', 100), -1, RsDataBasePrepare::CLOB);
+must_true($q->execute() && (int) $q->fetchRow()['N'] === 100, 'CLOB bind by value'); // LENGTH(CLOB) counts characters
+
+// ---- access_mode=ro: every transaction of such a connection is READ ONLY ----
+$ro = RsDataBaseConnect::getNewInstance($dsn . '?access_mode=ro', true);
+$ro->beginTransaction();
+$st = $ro->prepare('UPDATE rsdb_smoke_lob SET id = id WHERE id = :id');
+$st->bindValue('id', 1);
+must_true(!$st->execute() && $st->getErrorInfo()['kind'] === 'transaction' && $st->getErrorInfo()['code'] === 'ORA-01456', 'access_mode=ro: ' . var_export($st->getErrorInfo(), true));
+$ro->rollBack();
+$ro->close();
+
 // ---- classified errors (bug.md §12C) ----
 $bad = $db->prepare('SELECT * FROM rsdb_no_such_table_xyz');
 must_true($bad->execute() === false, 'missing table must fail');

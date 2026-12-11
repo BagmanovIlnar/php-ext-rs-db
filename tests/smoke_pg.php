@@ -20,6 +20,13 @@ function must_true(bool $ok, string $msg): void
         fail($msg);
     }
 }
+function q1(RsDataBaseConnect $db, string $sql): mixed
+{
+    $st = $db->prepare($sql);
+    must_true($st->execute(), $st->getErrorMessage() ?? 'execute');
+    $row = $st->fetchRow();
+    return $row === null ? null : array_values($row)[0];
+}
 
 $dsn = getenv('RSDB_DSN') ?: 'pg://rsdb:rsdb@127.0.0.1:5432/rsdb_test';
 
@@ -54,6 +61,25 @@ must_true(
     sprintf('[%s] %s', (string) $ins->getErrorCode(), (string) $ins->getErrorMessage())
 );
 must_true(is_int($newId) && $newId > 0, 'RETURNING INTO did not set newId');
+
+// regression: a failing INTO statement (and a failing DO block) inside a transaction left
+// the level at 2, so rollBack() targeted a savepoint that never existed
+$bad = $db->prepare('INSERT INTO smoke_org_no_such (name) VALUES (:name) RETURNING id INTO :id');
+$id = null;
+$bad->bind('id', $id, -1, RsDataBasePrepare::INTEGER)->bindValue('name', 'x');
+must_true(!$bad->execute() && $db->getTransactionLevel() === 1, 'level after a failed RETURNING INTO');
+$blk = $db->prepare('BEGIN :resultMessage := upper(:sourceMessage); END;');
+$msg = null;
+$blk->bind('resultMessage', $msg, -1, RsDataBasePrepare::STRING)->bindValue('sourceMessage', 'x');
+must_true($blk->execute() && $db->getTransactionLevel() === 1, 'level after a block');
+
+// regression: the statement cache (20 entries) deallocated everything *after* preparing the
+// statement that crossed the eviction threshold, so executing it failed with "prepared
+// statement does not exist"
+for ($i = 0; $i < 25; $i++) {
+    must_true((int) q1($db, "SELECT $i AS x") === $i, "statement cache churn at $i");
+}
+must_true(q1($db, 'SELECT 42 AS x') === 42, 'statement after DEALLOCATE ALL');
 
 $sel = $db->prepare('SELECT id, name, active FROM smoke_org WHERE id = :id');
 $sel->bindValue('id', $newId, -1, RsDataBasePrepare::INTEGER);

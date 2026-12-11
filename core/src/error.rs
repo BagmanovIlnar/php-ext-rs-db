@@ -132,7 +132,7 @@ impl DbError {
             | 1092 => DbErrorKind::Connection,
             1017 | 28000..=28099 => DbErrorKind::Authentication,
             1013 | 3006 | 54 => DbErrorKind::Timeout, // call timeout, wait timeout, NOWAIT
-            60 | 1555 | 8176 | 8177 => DbErrorKind::Transaction, // deadlock, snapshot, serialize
+            60 | 1456 | 1555 | 8176 | 8177 => DbErrorKind::Transaction, // deadlock, DML in a READ ONLY transaction, snapshot, serialize
             1 | 2290..=2292 | 1400 => DbErrorKind::Constraint,
             1722 | 932 | 1438 | 1439 | 1401 | 1489 | 1822 | 1858 => DbErrorKind::TypeConversion,
             1008 | 1745 => DbErrorKind::Bind,
