@@ -37,6 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config clang libclang-dev
+          eval "$(scripts/pin-clang.sh)"
 
       - name: Install build deps (macOS)
         if: runner.os == 'macOS'
