@@ -1,0 +1,93 @@
+# ZTS php-fpm image with rs_database_connect for one PHP version. Docker ships
+# ZTS only as cli images (php:8.3-zts), so PHP is built from source with
+# --enable-zts --enable-fpm. Build context: repository root.
+#
+#   docker build --build-arg PHP_VERSION=8.3 -f docker/web/Dockerfile-zts -t rsdb-web:8.3-zts .
+#
+# Normally built by docker compose (profile `web`), see docker/web/up.sh.
+ARG PHP_VERSION=8.3
+
+# --- Oracle Instant Client 23.7 basic-lite (public zip, x64 + arm64) -------------
+FROM debian:bookworm-slim AS instantclient
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && case "$TARGETARCH" in \
+      amd64) a=x64 ;; arm64) a=arm64 ;; *) echo "unsupported arch: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /tmp/ic.zip \
+      "https://download.oracle.com/otn_software/linux/instantclient/2370000/instantclient-basiclite-linux.${a}-23.7.0.25.01.zip" \
+ && unzip -q /tmp/ic.zip -d /opt/oracle \
+ && rm -rf /tmp/ic.zip /var/lib/apt/lists/*
+
+# --- PHP ZTS from source (same download logic as docker/zts/Dockerfile) -----------
+FROM debian:bookworm-slim AS php-zts
+ARG PHP_VERSION
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      build-essential autoconf bison re2c pkg-config libssl-dev curl ca-certificates; \
+    PHP_PATCH="$(curl -fsSL "https://www.php.net/releases/index.php?json&version=${PHP_VERSION}" \
+      | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -n1)"; \
+    echo "PHP ${PHP_PATCH}"; \
+    { curl -fsSL --http1.1 --retry 5 --retry-delay 5 --max-time 600 \
+        "https://www.php.net/distributions/php-${PHP_PATCH}.tar.gz" -o /tmp/php.tgz \
+      || curl -fsSL --retry 5 --retry-delay 5 \
+        "https://github.com/shivammathur/php-src-backup/releases/download/${PHP_PATCH}/php-${PHP_PATCH}.tar.gz" \
+        -o /tmp/php.tgz; }; \
+    mkdir -p /tmp/php-src; tar -xzf /tmp/php.tgz -C /tmp/php-src --strip-components=1; \
+    cd /tmp/php-src; \
+    ./configure --prefix=/opt/php --enable-zts --enable-fpm --enable-cli --disable-all; \
+    make -j"$(nproc)"; make install; \
+    cd /; rm -rf /tmp/php-src /tmp/php.tgz
+
+# --- build: the stage above has gcc and php-config; add the Rust toolchain -------
+FROM php-zts AS builder
+COPY --from=rust:1-slim-bookworm /usr/local/cargo /usr/local/cargo
+COPY --from=rust:1-slim-bookworm /usr/local/rustup /usr/local/rustup
+# php must be on PATH: ext-php-rs's build script runs it to detect ZTS
+ENV PATH="/opt/php/bin:/usr/local/cargo/bin:$PATH" \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    CARGO_TARGET_DIR=/target \
+    PHP_CONFIG=/opt/php/bin/php-config
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libclang-dev libssl-dev pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY core ./core
+COPY .cargo ./.cargo
+COPY src ./src
+# Cache mounts keep crates.io and the compiled dependencies between the variants;
+# build the variants sequentially (docker/web/up.sh): they share /target.
+# ext-php-rs's build script does not notice a different PHP installation (same
+# php-config path), so its cached bindings are dropped before every build.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/target \
+    cargo clean --release -p ext-php-rs \
+ && cargo build --release --features postgres,oracle \
+ && cp "$CARGO_TARGET_DIR/release/librs_database_connect.so" /tmp/rs_database_connect.so
+
+# --- runtime: PHP from the stage above + the extension + Instant Client ----------
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libaio1 libssl3 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=php-zts /opt/php /opt/php
+COPY --from=instantclient /opt/oracle/instantclient_* /opt/oracle/instantclient
+COPY --from=builder /tmp/rs_database_connect.so /tmp/rs_database_connect.so
+# nginx reaches fpm on the container network (listen = 9000) and the DSNs come
+# from the environment (clear_env = no); --disable-all builds no extension dir.
+RUN EXT_DIR="$(/opt/php/bin/php-config --extension-dir)" \
+ && install -d "$EXT_DIR" \
+ && install -m 0755 /tmp/rs_database_connect.so "$EXT_DIR/rs_database_connect.so" \
+ && rm /tmp/rs_database_connect.so \
+ && printf 'extension=rs_database_connect.so\nzend.exception_ignore_args=On\n' > /opt/php/lib/php.ini \
+ && cp -n /opt/php/etc/php-fpm.conf.default /opt/php/etc/php-fpm.conf \
+ && cp -n /opt/php/etc/php-fpm.d/www.conf.default /opt/php/etc/php-fpm.d/www.conf \
+ && sed -i -e 's/^listen = .*/listen = 9000/' -e 's/^group = .*/group = nogroup/' \
+        -e 's/^;clear_env = no/clear_env = no/' /opt/php/etc/php-fpm.d/www.conf
+ENV LD_LIBRARY_PATH=/opt/oracle/instantclient \
+    PATH="/opt/php/bin:/opt/php/sbin:$PATH"
+CMD ["php-fpm", "-F"]

@@ -11,7 +11,7 @@ cd "$(dirname "$0")"
 
 case "${1:-}" in
   --down)
-    docker compose down -v
+    docker compose --profile web down -v
     exit 0
     ;;
   --shell)

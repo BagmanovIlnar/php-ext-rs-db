@@ -1,5 +1,26 @@
 name: rsdb-test
 
+# --- web playground (profile `web`): nginx routes /php8_2/ .. /php8_5_zts/ to
+# one php-fpm container per PHP version and thread-safety mode; all of them
+# serve the same test page (docker/web/public/index.php). Build + start:
+#   docker/web/up.sh
+x-web-php: &web-php
+  build: &web-build
+    context: ../..
+    dockerfile: docker/web/Dockerfile
+  profiles: ["web"]
+  volumes:
+    - ../web/public:/var/www/public:ro
+  environment:
+    RSDB_PG_DSN: pg://rsdb:rsdb@postgres:5432/rsdb_test
+    RSDB_ORA_DSN: oci8://rsdb:rsdb@oracle:1521/FREEPDB1:dedicated
+  depends_on:
+    postgres:
+      condition: service_healthy
+    oracle:
+      condition: service_healthy
+
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -70,6 +91,52 @@ services:
       - ../..:/src:rw
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target-zts:/tmp/rsdb-target
+
+  # --- web playground (profile `web`): nginx routes /php8_2/ .. /php8_5_zts/ to
+  # one php-fpm container per PHP version and thread-safety mode; all of them
+  # serve the same test page (docker/web/public/index.php). Build + start:
+  #   docker/web/up.sh
+  php82:
+    <<: *web-php
+    build: { <<: *web-build, args: { PHP_IMAGE: php:8.2 } }
+  php82-zts:
+    <<: *web-php
+    build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.2" } }
+  php83:
+    <<: *web-php
+    build: { <<: *web-build, args: { PHP_IMAGE: php:8.3 } }
+  php83-zts:
+    <<: *web-php
+    build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.3" } }
+  php84:
+    <<: *web-php
+    build: { <<: *web-build, args: { PHP_IMAGE: php:8.4 } }
+  php84-zts:
+    <<: *web-php
+    build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.4" } }
+  php85:
+    <<: *web-php
+    build: { <<: *web-build, args: { PHP_IMAGE: php:8.5 } }
+  php85-zts:
+    <<: *web-php
+    build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.5" } }
+
+  nginx:
+    image: nginx:alpine
+    profiles: ["web"]
+    ports:
+      - "8085:80"
+    volumes:
+      - ../web/nginx:/etc/nginx/conf.d:ro
+    depends_on:
+      - php82
+      - php82-zts
+      - php83
+      - php83-zts
+      - php84
+      - php84-zts
+      - php85
+      - php85-zts
 
 volumes:
   pgdata:

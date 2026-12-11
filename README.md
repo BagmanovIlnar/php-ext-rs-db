@@ -182,6 +182,8 @@ cargo test --workspace --all-features        # unit + robustness (fuzz-like DSN/
 ## Docker / CI
 
 - `docker/test/` — one-command test environment: PostgreSQL + Oracle containers and a test image
+- `docker/web/` — nginx + php-fpm playground: PHP 8.2–8.5, NTS **and** ZTS, one test page everywhere
+  (`docker/web/up.sh` → http://localhost:8085/php8_3/, ZTS: `/php8_3_zts/`)
 - `docker/zts/` — ZTS test image (`Dockerfile` + `stress.sh`)
 - `scripts/build.sh` — the single build/package script used by CI and releases (`PHP_VERSION`, `PHP_TS`, `TARGET_OS`, `TARGET_ARCH`, `DATABASE_FEATURES`): build → load in PHP → `ldd`/`otool -L` dependency list (`DEPS.txt`) → archive + SHA-256
 - `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, feature combinations (postgres / oracle / both / none); PHP 8.2+8.5 × NTS/ZTS × Linux/macOS/Windows build; PostgreSQL smoke; **Oracle + PostgreSQL docker stack** (same as `run.sh`)

@@ -27,6 +27,24 @@ Oracle `localhost:11521`.
 | Smoke OCI | `tests/smoke_oracle.php` against `oracle:1521/FREEPDB1` (skipped with a notice when Instant Client libs are absent) |
 | PHPT | `tests/phpt/*.phpt` via `run-tests.php` fetched from php-src (skipped offline) |
 
+## Web playground: nginx + php-fpm 8.2–8.5 (NTS and ZTS)
+
+`docker/web/up.sh` builds 8 php-fpm images (PHP 8.2, 8.3, 8.4, 8.5 × NTS/ZTS, each with the
+extension and the Oracle Instant Client), starts them behind nginx and reuses the
+database containers of this stack. NTS uses the official `php:X-fpm` images; for ZTS
+PHP is built from source with `--enable-zts --enable-fpm` (`docker/web/Dockerfile-zts`),
+because Docker ships ZTS only as cli images. All serve the same page, `docker/web/public/index.php`:
+environment, INI, pool / parse-cache state, PostgreSQL and Oracle checks (binds, streaming,
+transaction guard, savepoints, classified errors, LOB streaming).
+
+```bash
+docker/web/up.sh                 # build (~1–2 min per variant after the first) + start
+open http://localhost:8085/php8_3/
+# http://localhost:8085/php8_2/  /php8_3/  /php8_4/  /php8_5/        NTS
+# http://localhost:8085/php8_2_zts/ ... /php8_5_zts/                  ZTS
+docker compose -f docker/test/docker-compose.yml --profile web down   # stop
+```
+
 ## Credentials / DSNs
 
 | Service | DSN |
@@ -39,10 +57,7 @@ Oracle `localhost:11521`.
 - **First Oracle boot** seeds the database for ~2–4 minutes (`gvenzl/oracle-free:23-slim`);
   the `oradata` volume keeps it for subsequent runs.
 - The OCI driver links `libclntsh` lazily, so building does not require Instant Client;
-  the runtime libraries are copied from the public
-  `container-registry.oracle.com/database/instantclient` image. On **arm64 hosts**
-  override the base image if needed:
-  `docker build --build-arg IC_IMAGE=<arm64-instantclient-image> -f docker/test/Dockerfile ..`
+  the runtime libraries come from the public Instant Client 23.7 zip (x64 and arm64).
 - Build artifacts stay inside the container (`CARGO_TARGET_DIR=/tmp/rsdb-target`);
   the bind-mounted source tree is never polluted.
 - To test **DRCP**, connect as `SYS` and enable the pool, then use a `:pooled` DSN:
