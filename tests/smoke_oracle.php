@@ -20,6 +20,13 @@ if ($dsn === false || $dsn === '') {
     exit(0);
 }
 
+function must_true(bool $ok, string $msg): void
+{
+    if (!$ok) {
+        fail($msg);
+    }
+}
+
 if (!extension_loaded('rs_database_connect')) {
     fail('extension not loaded');
 }
@@ -35,6 +42,88 @@ if (!$db->isConnection() || $db->getDriver() !== 'oci8') {
 if (!str_contains($db->getAddress(), '***')) {
     fail('password not masked');
 }
+
+// ---- native collection type (bug.md §5.2) + LOB table (bug.md §5.3) ----
+$db->prepare("BEGIN EXECUTE IMMEDIATE 'CREATE OR REPLACE TYPE RSDB_NUM_TAB_T AS TABLE OF NUMBER'; END;")->execute();
+$db->prepare("BEGIN EXECUTE IMMEDIATE 'CREATE TABLE rsdb_smoke_lob (id NUMBER PRIMARY KEY, doc CLOB, data BLOB)'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;")->execute();
+$db->prepare("DELETE FROM rsdb_smoke_lob")->execute();
+$db->commit();
+
+// ---- executeStreaming (bug.md §9 P3): 100 rows in batches of 7 ----
+$st = $db->prepare('SELECT LEVEL AS lv FROM dual CONNECT BY LEVEL <= :cnt');
+$st->bindValue('cnt', 100, -1, RsDataBasePrepare::INTEGER);
+must_true($st->executeStreaming(7), $st->getErrorMessage() ?? 'executeStreaming');
+$n = 0;
+$last = 0;
+while (($r = $st->fetchRow()) !== null) {
+    $n++;
+    $lv = (int) $r['LV'];
+    must_true($lv === $last + 1, 'stream order');
+    $last = $lv;
+}
+must_true($n === 100, "streamed rows: $n");
+$st->free();
+
+// ---- transaction guard (bug.md §11.2) and savepoints (§11.6) ----
+$r = $db->transaction(function () use ($db) {
+    return $db->prepare('SELECT 1 AS one FROM dual')->execute() ? 'ok' : 'no';
+});
+must_true($r === 'ok' && !$db->inTransaction(), 'transaction guard');
+$db->beginTransaction();
+$db->savepoint('sp1');
+$q = $db->prepare("INSERT INTO rsdb_smoke_lob (id, doc) VALUES (1, 'dropped')");
+must_true($q->execute(), $q->getErrorMessage() ?? 'insert');
+$db->rollBackTo('sp1');
+$q = $db->prepare('SELECT count(*) AS n FROM rsdb_smoke_lob');
+$q->execute();
+must_true((int) $q->fetchRow()['N'] === 0, 'rollBackTo(sp1)');
+must_true($db->getTransactionLevel() === 1, 'level unchanged by named savepoint');
+$db->rollBack();
+
+// ---- LOB streaming (bug.md §5.3): CLOB write with FOR UPDATE, chunked read ----
+$db->beginTransaction();
+$q = $db->prepare('INSERT INTO rsdb_smoke_lob (id, doc, data) VALUES (:id, EMPTY_CLOB(), EMPTY_BLOB())');
+$q->bindValue('id', 7);
+must_true($q->execute(), $q->getErrorMessage() ?? 'insert empty lob');
+$lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('doc');
+must_true($lob instanceof RsDataBaseLob && !$lob->isBinary(), 'clob stream');
+must_true($lob->write(str_repeat('x', 70000)) === 70000, 'clob write');
+must_true($lob->write('ü') === 2, 'clob write utf8');
+must_true($lob->getSize() === 70001 || $lob->getSize() === 70002, 'clob size: ' . $lob->getSize());
+$lob->seek(0);
+$total = 0;
+while (($chunk = $lob->read(65536)) !== null) {
+    $total += strlen($chunk);
+}
+must_true($total === 70002 && $lob->eof(), "clob read $total");
+$lob->close();
+$blob = $db->prepare('SELECT data FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('data');
+must_true($blob instanceof RsDataBaseLob && $blob->isBinary(), 'blob stream');
+$blob->write(hex2bin('00ff10'));
+$blob->seek(0);
+must_true($blob->readAll() === hex2bin('00ff10') && $blob->getSize() === 3, 'blob roundtrip');
+$blob->close();
+$db->commit();
+$q = $db->prepare('SELECT length(doc) AS n, DBMS_LOB.getlength(data) AS m FROM rsdb_smoke_lob WHERE id = :id');
+$q->bindValue('id', 7);
+must_true($q->execute() && (int) $q->fetchRow()['N'] === 70001, 'clob persisted');
+
+// ---- native COLLECTION bind (bug.md §5.2): TABLE(:ids) over a nested table ----
+$q = $db->prepare('SELECT count(*) AS n, sum(column_value) AS s FROM TABLE(:ids)');
+$q->bindValue('ids', [1, 2, 3, 4], -1, RsDataBasePrepare::COLLECTION, 'RSDB_NUM_TAB_T');
+must_true($q->execute(), $q->getErrorMessage() ?? 'collection bind');
+$row = $q->fetchRow();
+must_true((int) $row['N'] === 4 && (int) $row['S'] === 10, 'collection result ' . var_export($row, true));
+
+// ---- classified errors (bug.md §12C) ----
+$bad = $db->prepare('SELECT * FROM rsdb_no_such_table_xyz');
+must_true($bad->execute() === false, 'missing table must fail');
+$info = $bad->getErrorInfo();
+must_true(is_array($info) && $info['kind'] === 'syntax' && $info['code'] === 'ORA-00942', var_export($info, true));
+
+// ---- metrics ----
+$stats = RsDataBaseConnect::getPoolStats();
+must_true($stats['queries'] >= 10 && $stats['connects'] >= 1 && $stats['panics'] === 0, var_export($stats, true));
 
 $db->beginTransaction();
 $q = $db->prepare('SELECT :n + 1 AS n FROM dual');

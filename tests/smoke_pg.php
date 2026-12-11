@@ -101,7 +101,150 @@ must_true($okBad === false, 'expected failing execute');
 $ok2 = $db->prepare('SELECT 1 AS x');
 must_true($ok2->execute(), 'tx should still work with statement_rollback=on');
 
+// ---- executeStreaming: rows pulled in batches (bug.md §9 P3 / §11.1) ----
+$db->prepare('CREATE TABLE IF NOT EXISTS smoke_stream (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text)')->execute();
+$db->prepare('TRUNCATE smoke_stream')->execute();
+$ins = $db->prepare('INSERT INTO smoke_stream (v) VALUES (:v)');
+$v = '';
+$ins->bind('v', $v); // by reference: the value is read at execute()
+for ($i = 0; $i < 250; $i++) {
+    $v = "row$i";
+    must_true($ins->execute(), $ins->getErrorMessage() ?? 'insert');
+}
+$st = $db->prepare('SELECT id, v FROM smoke_stream ORDER BY id');
+must_true($st->executeStreaming(40), $st->getErrorMessage() ?? 'executeStreaming');
+$n = 0;
+$lastId = 0;
+while (($r = $st->fetchRow()) !== null) {
+    $n++;
+    $id = (int) ($r['ID'] ?? $r['id']);
+    must_true($id > $lastId, 'stream order');
+    $lastId = $id;
+}
+must_true($n === 250, "streamed rows: $n");
+must_true($st->fetchRow() === null, 'fetchRow after the end');
+must_true($st->fetchRows(10) === [], 'fetchRows after the end');
+$st->executeStreaming(7);
+must_true(count($st->fetchAllRows()) === 250, 'fetchAllRows while streaming');
+$st->executeStreaming(7);
+$b = $st->fetchRows(50);
+must_true(count($b) === 50, 'fetchRows(50) across batch boundaries');
+$b2 = $st->fetchRows(50);
+must_true(count($b2) === 50 && $b2[0]['ID'] === $b[49]['ID'] + 1, 'fetchRows continues');
+// a plain execute() on the same statement after streaming works, and free() ends the stream
+must_true($st->execute() && count($st->fetchAllRows()) === 250, 'execute after streaming');
+$st->executeStreaming(5);
+$st->free();
+$other = $db->prepare('SELECT count(*) AS n FROM smoke_stream');
+must_true($other->execute() && (int) $other->fetchRow()['N'] === 250, 'statement after a freed stream');
+
+// ---- transaction guard + named savepoints (bug.md §11.2 / §11.6) ----
+// (the outer explicit transaction is still open here: the guard nests via a savepoint)
+$lvl = $db->getTransactionLevel();
+$r = $db->transaction(function () use ($db, $lvl) {
+    return $db->prepare('SELECT 1 AS one')->execute() && $db->getTransactionLevel() === $lvl + 1 ? 'ok' : 'no';
+});
+must_true($r === 'ok' && $db->getTransactionLevel() === $lvl, 'transaction guard commit: ' . var_export($r, true) . ' level=' . $db->getTransactionLevel());
+$threw = false;
+try {
+    $db->transaction(function () use ($db) {
+        $db->prepare("INSERT INTO smoke_stream (v) VALUES ('rolled back')")->execute();
+        throw new RuntimeException('boom');
+    });
+} catch (RuntimeException $e) {
+    $threw = true;
+}
+must_true($threw && $db->getTransactionLevel() === $lvl, 'transaction guard rollback on exception');
+$cnt = $db->prepare("SELECT count(*) AS n FROM smoke_stream WHERE v = 'rolled back'");
+$cnt->execute();
+must_true((int) $cnt->fetchRow()['N'] === 0, 'guard rolled the insert back');
+must_true($db->transaction(function () { return false; }) === false && $db->getTransactionLevel() === $lvl, 'guard on false');
+$db->beginTransaction();
+$db->savepoint('sp1');
+$db->prepare("INSERT INTO smoke_stream (v) VALUES ('after sp')")->execute();
+$db->rollBackTo('sp1');
+$cnt = $db->prepare("SELECT count(*) AS n FROM smoke_stream WHERE v = 'after sp'");
+$cnt->execute();
+must_true((int) $cnt->fetchRow()['N'] === 0, 'rollBackTo(sp1)');
+$db->prepare("INSERT INTO smoke_stream (v) VALUES ('kept')")->execute();
+$db->savepoint('sp2');
+$db->prepare("INSERT INTO smoke_stream (v) VALUES ('dropped')")->execute();
+$db->rollBackTo('sp2');
+// a savepoint survives rollBackTo() and can be used again
+$db->prepare("INSERT INTO smoke_stream (v) VALUES ('dropped2')")->execute();
+$db->rollBackTo('sp2');
+$db->releaseSavepoint('sp2');
+$db->releaseSavepoint('sp1');
+must_true($db->getTransactionLevel() === $lvl + 1, 'named savepoints leave the level alone: ' . $db->getTransactionLevel());
 $db->commit();
+$cnt = $db->prepare("SELECT count(*) AS n FROM smoke_stream WHERE v LIKE 'dropped%'");
+$cnt->execute();
+must_true((int) $cnt->fetchRow()['N'] === 0, 'named savepoint effects');
+$cnt = $db->prepare("SELECT count(*) AS n FROM smoke_stream WHERE v = 'kept'");
+$cnt->execute();
+must_true((int) $cnt->fetchRow()['N'] === 1, 'named savepoint keeps earlier work');
+
+// ---- classified errors (bug.md §12C) ----
+$bad = $db->prepare('SELECT * FROM smoke_missing_table_xyz');
+must_true($bad->execute() === false, 'missing table must fail');
+$info = $bad->getErrorInfo();
+must_true(is_array($info) && $info['kind'] === 'syntax' && $info['code'] === '42P01' && !$info['retryable'], var_export($info, true));
+must_true($db->getErrorInfo()['code'] === '42P01', 'connection error info mirrors the statement');
+$db->prepare('CREATE TABLE IF NOT EXISTS smoke_uniq (k text PRIMARY KEY)')->execute();
+$db->prepare('TRUNCATE smoke_uniq')->execute();
+$db->prepare("INSERT INTO smoke_uniq VALUES ('a')")->execute();
+$u = $db->prepare("INSERT INTO smoke_uniq VALUES ('a')");
+must_true($u->execute() === false && $u->getErrorInfo()['kind'] === 'constraint' && $u->getErrorInfo()['code'] === '23505', 'unique violation classified: ' . var_export($u->getErrorInfo(), true));
+must_true($db->prepare('SELECT 1 AS x')->execute(), 'statement_rollback keeps the transaction usable');
+
+// ---- LOB streaming (bug.md §5.3 / §11.5): large object read/write in chunks ----
+$db->prepare('CREATE TABLE IF NOT EXISTS smoke_lob (id int PRIMARY KEY, doc oid)')->execute();
+$loidQ = $db->prepare('SELECT lo_create(0) AS loid');
+must_true($loidQ->execute(), $loidQ->getErrorMessage() ?? 'lo_create');
+$loid = (int) $loidQ->fetchRow()['LOID'];
+must_true($loid > 0, 'loid');
+$db->prepare('TRUNCATE smoke_lob')->execute();
+$insLob = $db->prepare('INSERT INTO smoke_lob (id, doc) VALUES (:id, :loid)');
+$insLob->bindValue('id', 1);
+$insLob->bindValue('loid', $loid);
+must_true($insLob->execute(), $insLob->getErrorMessage() ?? 'insert lob');
+$lob = $db->prepare('SELECT doc FROM smoke_lob WHERE id = :id')->bindValue('id', 1)->fetchLobStream('doc');
+must_true($lob instanceof RsDataBaseLob && $lob->isBinary() && $lob->getSize() === 0, 'lob stream');
+$written = 0;
+for ($i = 0; $i < 3; $i++) {
+    $written += $lob->write(str_repeat(chr(65 + $i), 100000));
+}
+must_true($written === 300000 && $lob->getSize() === 300000, 'lob write');
+$lob->seek(299990);
+must_true($lob->read(100) === str_repeat('C', 10) && $lob->eof(), 'lob seek + eof');
+$lob->seek(0);
+$total = 0;
+$chunks = 0;
+while (($chunk = $lob->read(65536)) !== null) {
+    $total += strlen($chunk);
+    $chunks++;
+}
+must_true($total === 300000 && $chunks === 5 && $lob->eof(), "lob read $total/$chunks");
+$lob->seek(0);
+must_true(strlen($lob->readAll()) === 300000, 'lob readAll');
+$lob->close();
+$closedErr = false;
+try {
+    $lob->read(10);
+} catch (RsDataBaseException $e) {
+    $closedErr = true;
+}
+must_true($closedErr, 'closed LOB rejects reads');
+$lob->close(); // idempotent
+$db->commit();
+
+// ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
+$stats = RsDataBaseConnect::getPoolStats();
+must_true($stats['queries'] >= 200, 'queries=' . $stats['queries']);
+must_true($stats['rows_returned'] >= 750, 'rows_returned=' . $stats['rows_returned']);
+must_true($stats['connects'] >= 1, 'connects=' . $stats['connects']);
+must_true($stats['open'] >= 1 && $stats['query_ms_total'] >= 0 && $stats['pool_exhausted'] === 0, 'pool stats');
+
 $db->close();
 
 $stats = RsDataBaseConnect::getParseCacheStats();

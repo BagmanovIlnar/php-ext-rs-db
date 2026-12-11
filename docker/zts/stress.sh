@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# ZTS stress (bug.md §10.2), executed INSIDE the test-zts container:
+#   docker compose run --rm --no-deps -T test-zts bash docker/zts/stress.sh
+set -euo pipefail
+cd /src
+php -v | head -n 1
+php -r 'exit(PHP_ZTS && extension_loaded("parallel") ? 0 : 1);' || { echo "need ZTS PHP + parallel"; exit 1; }
+echo '== build =='
+cargo build --features postgres,oracle
+EXT="$CARGO_TARGET_DIR/debug/librs_database_connect.so"
+export RSDB_DSN="${RSDB_DSN:-pg://rsdb:rsdb@postgres:5432/rsdb_test}"
+# Small pool so 30 threads really contend; generous wait; validate on every acquire.
+INI=(-d "extension=$EXT" -d zend.assertions=1
+     -d rs_database_connect.max_connections_per_process=4
+     -d rs_database_connect.pool_wait_timeout_ms=20000
+     -d rs_database_connect.idle_validate_ms=1)
+echo '== ZTS stress =='
+php "${INI[@]}" tests/stress_zts.php
+echo '== PHPT suite on ZTS =='
+RT=/tmp/run-tests.php
+PHP_BRANCH="PHP-$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
+curl -fsSL --max-time 30 "https://raw.githubusercontent.com/php/php-src/${PHP_BRANCH}/run-tests.php" -o "$RT" \
+  || echo "note: could not fetch run-tests.php"
+if [ -s "$RT" ]; then
+  rm -rf /tmp/phpt && mkdir -p /tmp/phpt && cp tests/phpt/*.phpt /tmp/phpt/ && cd /tmp/phpt
+  # options go after run-tests.php so it passes them to the child processes
+  # default INI values (004_ini checks the defaults), only the pool size differs
+  php "$RT" -n -d "extension=$EXT" -d zend.assertions=1 -d rs_database_connect.idle_validate_ms=1 .
+fi
+echo 'ZTS STRESS PASSED'
