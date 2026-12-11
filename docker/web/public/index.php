@@ -140,6 +140,7 @@ code{color:#a3be8c}.err{color:#bf616a}.ok{color:#a3be8c}
 <?php foreach (VARIANTS as $path => $label): ?>
 <a href="/<?= h($path) ?>/"<?= $path === $me ? ' class="on"' : '' ?>><?= h($label) ?></a>
 <?php endforeach; ?>
+<a href="/<?= h($me) ?>/phpinfo">phpinfo →</a>
 </nav>
 
 <?php if (!$loaded): ?>

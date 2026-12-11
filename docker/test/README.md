@@ -42,6 +42,7 @@ docker/web/up.sh                 # build (~1–2 min per variant after the first
 open http://localhost:8085/php8_3/
 # http://localhost:8085/php8_2/  /php8_3/  /php8_4/  /php8_5/        NTS
 # http://localhost:8085/php8_2_zts/ ... /php8_5_zts/                  ZTS
+# http://localhost:8085/php8_X/phpinfo, /php8_X_zts/phpinfo         phpinfo()
 docker compose -f docker/test/docker-compose.yml --profile web down   # stop
 ```
 
