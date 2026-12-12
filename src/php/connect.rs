@@ -803,15 +803,9 @@ impl RsDataBaseConnect {
                 // Roll back what the callback started; the exception the callback
                 // threw is re-thrown as-is (`try_call` took it out of EG(exception)).
                 let _ = rollback_tx(&state);
-                match e {
-                    ext_php_rs::error::Error::Exception(mut obj) => {
-                        let mut z = Zval::new();
-                        z.set_object(&mut obj);
-                        drop(obj);
-                        Err(PhpException::default(String::new()).with_object(z))
-                    }
-                    other => Err(PhpException::from(other)),
-                }
+                // The user's exception stays pending in EG(exception) and is
+                // re-thrown as-is (`PhpException::throw` never replaces it).
+                Err(PhpException::from(e))
             }
         }
     }

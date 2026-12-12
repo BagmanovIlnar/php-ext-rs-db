@@ -80,14 +80,14 @@ fn base_ce() -> &'static ClassEntry {
 pub fn register_classes() -> Result<(), String> {
     ClassBuilder::new(BASE)
         .extends((ce::exception, "\\Exception"))
-        .registration(|ce| BASE_CE.store(ce as *mut ClassEntry, Ordering::Release))
+        .registration(|ce, _| BASE_CE.store(ce as *mut ClassEntry, Ordering::Release))
         .register()
         .map_err(|e| format!("cannot register {}: {:?}", BASE, e))?;
     for name in [CONNECTION, POOL_EXHAUSTED, POOL_TIMEOUT] {
         ClassBuilder::new(name)
             .extends((base_ce, BASE))
             .flags(ClassFlags::Final)
-            .registration(|_| {})
+            .registration(|_, _| {})
             .register()
             .map_err(|e| format!("cannot register {}: {:?}", name, e))?;
     }

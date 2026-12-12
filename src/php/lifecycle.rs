@@ -21,27 +21,48 @@ use crate::config::GlobalConfig;
 use crate::php::request;
 use crate::pool;
 use ext_php_rs::flags::IniEntryPermission;
-use ext_php_rs::zend::{ExecutorGlobals, IniEntryDef};
+use ext_php_rs::zend::{ExecutorGlobals, IniEntryDef, IniEntryDefs};
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::panic::catch_unwind;
 
-/// INI directives: `(name without prefix, default value)`.
-pub const INI_DEFAULTS: [(&str, &str); 12] = [
-    ("max_connections_per_process", "2"),
-    ("pool_wait_timeout_ms", "30000"),
-    ("idle_validate_ms", "60000"),
-    ("persistent_timeout_s", "0"),
-    ("connect_timeout_ms", "10000"),
-    ("call_timeout_ms", "0"),
-    ("session_reset", "1"),
-    ("parse_cache_entries", "512"),
-    ("parse_cache_max_bytes", "4194304"),
-    ("parse_cache_max_sql_bytes", "65536"),
-    ("lob_max_bytes", "16777216"),
-    ("stmt_cache_size", "20"),
-];
+/// One INI directive: `name = "default"` (without the extension prefix).
+macro_rules! ini {
+    ($($name:literal = $default:literal),* $(,)?) => {
+        /// INI directives: `(name without prefix, default value)`.
+        pub const INI_DEFAULTS: [(&str, &str); [$($name),*].len()] =
+            [$(($name, $default)),*];
+
+        /// The engine keeps this table for the life of the process: a `static`,
+        /// like a C extension's `zend_ini_entry_def[]`.
+        static INI_TABLE: IniEntryDefs<{ INI_DEFAULTS.len() + 1 }> = IniEntryDefs::new([
+            $(IniEntryDef::new(
+                // SAFETY: literals with the terminating NUL appended; literals cannot contain NUL.
+                unsafe { CStr::from_bytes_with_nul_unchecked(concat!("rs_database_connect.", $name, "\0").as_bytes()) },
+                unsafe { CStr::from_bytes_with_nul_unchecked(concat!($default, "\0").as_bytes()) },
+                IniEntryPermission::System,
+            ),)*
+            IniEntryDef::end(),
+        ]);
+    };
+}
 
 const INI_PREFIX: &str = "rs_database_connect.";
+
+ini! {
+    "max_connections_per_process" = "2",
+    "pool_wait_timeout_ms" = "30000",
+    "idle_validate_ms" = "60000",
+    "persistent_timeout_s" = "0",
+    "connect_timeout_ms" = "10000",
+    "call_timeout_ms" = "0",
+    "session_reset" = "1",
+    "parse_cache_entries" = "512",
+    "parse_cache_max_bytes" = "4194304",
+    "parse_cache_max_sql_bytes" = "65536",
+    "lob_max_bytes" = "16777216",
+    "stmt_cache_size" = "20",
+}
 
 /// Register all INI entries as `PHP_INI_SYSTEM` (not changeable via `ini_set()`).
 ///
@@ -51,17 +72,7 @@ const INI_PREFIX: &str = "rs_database_connect.";
 /// register_ini(module_number);
 /// ```
 pub fn register_ini(module_number: i32) {
-    let entries: Vec<IniEntryDef> = INI_DEFAULTS
-        .iter()
-        .map(|(name, default)| {
-            IniEntryDef::new(
-                format!("{}{}", INI_PREFIX, name),
-                (*default).to_string(),
-                &IniEntryPermission::System,
-            )
-        })
-        .collect();
-    IniEntryDef::register(entries, module_number);
+    IniEntryDef::register(INI_TABLE.as_slice(), module_number);
 }
 
 /// Read the effective INI values (falling back to defaults), validate and apply them.

@@ -8,7 +8,7 @@ edition = "2021"
 description = "Synchronous PHP extension for Oracle and PostgreSQL (RsDataBaseConnect)"
 license = "MIT"
 readme = "README.md"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -20,11 +20,11 @@ oracle = ["rs-db-core/oracle"]
 
 [dependencies]
 rs-db-core = { path = "core" }
-ext-php-rs = "0.15"
+ext-php-rs = "0.16.5"
 hex = "0.4"
 
 [build-dependencies]
-ext-php-rs-build = "0.1"
+ext-php-rs-build = "0.2"
 
 [profile.release]
 lto = true

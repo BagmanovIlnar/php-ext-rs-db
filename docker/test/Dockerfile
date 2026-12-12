@@ -8,7 +8,7 @@
 #
 #   docker build -t rsdb-test -f docker/test/Dockerfile .
 
-# Latest stable, like CI (the lockfile needs rustc >= 1.88).
+# Latest stable, like CI (the lockfile needs rustc >= 1.95).
 ARG RUST_VERSION=1
 ARG PHP_VERSION=8.3
 # Oracle Instant Client 23.7 from the public zip (container-registry.oracle.com
