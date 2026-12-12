@@ -1,0 +1,12 @@
+{
+    "name": "bagmanovilnar/php-ext-rs-db",
+    "description": "rs_database_connect PHP extension (Rust): Oracle + PostgreSQL with a persistent connection pool. The package ships the IDE stub, so PhpStorm / VS Code (Intelephense) / Zed / phpactor know the classes without any setup.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["php", "extension", "oracle", "oci8", "postgresql", "rust", "stub", "ide"],
+    "support": {
+        "issues": "https://github.com/BagmanovIlnar/php-ext-rs-db/issues",
+        "source": "https://github.com/BagmanovIlnar/php-ext-rs-db"
+    },
+    "autoload": {}
+}

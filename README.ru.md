@@ -219,6 +219,32 @@ echo $msg;                                           // HELLO
 $db->rollBack();
 ```
 
+## Автодополнение в IDE (PhpStorm, VS Code, Zed, phpactor, …)
+
+Ни одна IDE не знает это расширение «из коробки». API описано обычным PHP-стабом с полными docblock'ами —
+[`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub.php) (он же есть в каждом архиве релиза):
+объявления классов, методов и констант с пустыми телами. IDE, которой ничего не известно о расширении, берёт из него
+классы, сигнатуры, имена параметров, `@return` / `@throws` — без каких-либо настроек самой IDE:
+
+1. **Composer — ничего не нужно делать в каждом проекте.** Репозиторий — это Composer-пакет, единственное содержимое
+   которого стаб (без `autoload`, в рантайме ничего не подгружается); папку `vendor/` индексирует любая IDE:
+   ```bash
+   composer require --dev bagmanovilnar/php-ext-rs-db
+   # пока пакета нет на Packagist:
+   # composer config repositories.php-ext-rs-db vcs https://github.com/BagmanovIlnar/php-ext-rs-db
+   ```
+2. **Скопировать файл** в проект (например, в папку `ide/`): `*.stub.php` подпадает под тип файла `*.php`,
+   поэтому PhpStorm, VS Code + Intelephense, Zed и phpactor индексируют его как PHP.
+3. **Никогда не `require`/не автозагружайте стаб в рантайме** — классы объявляет расширение; стаб нужен только
+   редактору (поэтому у пакета пустой `autoload`).
+
+PHPStan / Psalm: `stubFiles: - vendor/bagmanovilnar/php-ext-rs-db/stubs/rs_database_connect.stub.php` в
+`phpstan.neon` / `psalm.xml`.
+
+Стаб не может «разъехаться» с расширением: `tests/phpt/007_stub_sync.phpt` сравнивает его с живыми классами
+(методы, имена и значения по умолчанию параметров, передачу по ссылке, статичность, константы, `final`, родителей)
+и валит набор тестов при любом расхождении.
+
 ## Диагностика, ошибки, транзакции
 
 ```php

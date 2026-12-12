@@ -219,6 +219,32 @@ echo $msg;                                           // HELLO
 $db->rollBack();
 ```
 
+## IDE autocompletion (PhpStorm, VS Code, Zed, phpactor, …)
+
+No IDE knows this extension out of the box. The API is described by a plain PHP stub with full
+docblocks — [`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub.php) (also inside every
+release archive): class, method and constant declarations with empty bodies. An IDE that knows nothing about
+the extension reads classes, signatures, parameter names, `@return` / `@throws` from it, with no IDE setup:
+
+1. **Composer — nothing to do per project.** The repository is a Composer package whose only payload is the stub
+   (no `autoload`, nothing is loaded at runtime); `vendor/` is indexed by every IDE:
+   ```bash
+   composer require --dev bagmanovilnar/php-ext-rs-db
+   # until the package is on Packagist:
+   # composer config repositories.php-ext-rs-db vcs https://github.com/BagmanovIlnar/php-ext-rs-db
+   ```
+2. **Copy the file** into the project (e.g. an `ide/` folder): `*.stub.php` is matched by the `*.php` file type,
+   so PhpStorm, VS Code + Intelephense, Zed and phpactor index it as PHP.
+3. **Never `require` / autoload the stub at runtime** — the classes are declared by the extension; the stub is
+   for the editor only (that is why the package has an empty `autoload`).
+
+PHPStan / Psalm: `stubFiles: - vendor/bagmanovilnar/php-ext-rs-db/stubs/rs_database_connect.stub.php` in
+`phpstan.neon` / `psalm.xml`.
+
+The stub cannot drift: `tests/phpt/007_stub_sync.phpt` compares it with the live classes (methods, parameter
+names and defaults, by-reference marks, static flags, constants, `final`, parents) and fails the suite on any
+difference.
+
 ## Diagnostics, errors, transactions
 
 ```php
