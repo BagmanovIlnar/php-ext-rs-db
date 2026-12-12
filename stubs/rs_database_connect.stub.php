@@ -339,7 +339,7 @@ final class RsDataBaseConnect
      * @param callable $fn
      * @return mixed
      */
-    public function transaction(callable $fn): mixed
+    public function transaction(callable $callback): mixed
     {
     }
 
@@ -454,7 +454,7 @@ final class RsDataBasePrepare
      * For `CURSOR`, `$value` becomes an `RsDataBaseCursor` after a successful execute.
      * For `COLLECTION`, pass `$tdo` (`D_CL_ID` / `D_CL_STR` on PostgreSQL).
      *
-     * @param string $variableName
+     * @param string $variable_name
      * @param mixed $value
      * @param int $size
      * @param string|null $type One of the class constants
@@ -474,7 +474,7 @@ final class RsDataBasePrepare
      * ```
      */
     public function bind(
-        string $variableName,
+        string $variable_name,
         mixed &$value,
         int $size = -1,
         ?string $type = null,
@@ -485,7 +485,7 @@ final class RsDataBasePrepare
     /**
      * Bind IN with an owned copy of `$value` (not by reference).
      *
-     * @param string $variableName
+     * @param string $variable_name
      * @param mixed $value
      * @param int $size
      * @param string|null $type
@@ -494,7 +494,7 @@ final class RsDataBasePrepare
      * @throws RsDataBaseException
      */
     public function bindValue(
-        string $variableName,
+        string $variable_name,
         mixed $value,
         int $size = -1,
         ?string $type = null,
@@ -640,10 +640,10 @@ final class RsDataBasePrepare
     }
 
     /**
-     * Execute in streaming mode: rows are pulled from the server in `$batchSize` batches as
+     * Execute in streaming mode: rows are pulled from the server in `$batch_size` batches as
      * `fetchRow()` / `fetchRows()` consume them. Single SELECT with named binds only.
      */
-    public function executeStreaming(int $batchSize = 500): bool
+    public function executeStreaming(int $batch_size = 500): bool
     {
     }
 
@@ -727,7 +727,7 @@ final class RsDataBaseBind
      * @param string|null $type
      * @return RsDataBaseBind
      */
-    public function setType(?string $type): RsDataBaseBind
+    public function setType(?string $type = null): RsDataBaseBind
     {
     }
 
@@ -737,7 +737,7 @@ final class RsDataBaseBind
      * @param string|null $tdo
      * @return RsDataBaseBind
      */
-    public function setTdo(?string $tdo): RsDataBaseBind
+    public function setTdo(?string $tdo = null): RsDataBaseBind
     {
     }
 }

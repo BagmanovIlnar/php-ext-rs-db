@@ -136,6 +136,24 @@ pub struct RsDataBasePrepare {
 }
 
 impl RsDataBasePrepare {
+    /// Pull the next batch from the server when the current one is consumed.
+    fn refill(&mut self) -> PhpResult<()> {
+        if !self.cursor.needs_refill() {
+            return Ok(());
+        }
+        let batch = self.cursor.batch();
+        match run_on_connection(&self.state, |c| c.fetch_stream(batch)) {
+            Ok(Some(rs)) => {
+                crate::metrics::metrics()
+                    .rows_returned
+                    .fetch_add(rs.rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.cursor.set(Some(rs))
+            }
+            Ok(None) => self.cursor.finish_stream(),
+            Err(e) => return Err(php_exception(note_failure(&self.state, e))),
+        }
+        Ok(())
+    }
     /// Build a statement for `sql` on the connection `conn_obj` / `state`.
     ///
     /// Parses through the global cache; rejected SQL (`BEGIN;`, `COMMIT`, `COMMIT` inside a
@@ -808,7 +826,7 @@ impl RsDataBasePrepare {
     /// $out = null;
     /// $q->bind('result', $out, 4000, RsDataBasePrepare::STRING);
     /// ```
-    #[php(optional = size)]
+    #[php(defaults(size = -1))]
     pub fn bind<'a>(
         self_: &'a mut ZendClassObject<RsDataBasePrepare>,
         variable_name: String,
@@ -844,7 +862,7 @@ impl RsDataBasePrepare {
     /// ```php
     /// $q->bindValue('active', true, -1, RsDataBasePrepare::BOOLEAN);
     /// ```
-    #[php(optional = size)]
+    #[php(defaults(size = -1))]
     pub fn bind_value<'a>(
         self_: &'a mut ZendClassObject<RsDataBasePrepare>,
         variable_name: String,
@@ -961,7 +979,7 @@ impl RsDataBasePrepare {
     }
 
     /// Execute in **streaming mode** (bug.md §9 P3, §11.1): `fetchRow()` /
-    /// `fetchRows()` pull `$batchSize` rows at a time from the server, so a
+    /// `fetchRows()` pull `$batch_size` rows at a time from the server, so a
     /// large result never lives in memory as a whole. Single SELECT with named
     /// binds only. The connection stays leased until the statement is freed,
     /// executed again or closed (any other statement on the connection ends
@@ -976,29 +994,10 @@ impl RsDataBasePrepare {
     pub fn execute_streaming(&mut self, batch_size: i64) -> PhpResult<bool> {
         guard(|| {
             if batch_size < 1 {
-                return Err(usage_error("executeStreaming(): batchSize must be >= 1"));
+                return Err(usage_error("executeStreaming(): batch_size must be >= 1"));
             }
             self.execute_impl(false, Some(batch_size as usize))
         })
-    }
-
-    /// Pull the next batch from the server when the current one is consumed.
-    fn refill(&mut self) -> PhpResult<()> {
-        if !self.cursor.needs_refill() {
-            return Ok(());
-        }
-        let batch = self.cursor.batch();
-        match run_on_connection(&self.state, |c| c.fetch_stream(batch)) {
-            Ok(Some(rs)) => {
-                crate::metrics::metrics()
-                    .rows_returned
-                    .fetch_add(rs.rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                self.cursor.set(Some(rs))
-            }
-            Ok(None) => self.cursor.finish_stream(),
-            Err(e) => return Err(php_exception(note_failure(&self.state, e))),
-        }
-        Ok(())
     }
 
     /// Run this one-row SELECT and return its LOB as a chunked stream (bug.md §5.3 /

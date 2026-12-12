@@ -44,6 +44,7 @@ if [ -s "$RT" ]; then
   # the bind-mounted source tree.
   rm -rf /tmp/phpt && mkdir -p /tmp/phpt
   cp tests/phpt/*.phpt /tmp/phpt/
+  export RSDB_STUB="${RSDB_STUB:-/src/stubs/rs_database_connect.stub.php}"   # 007_stub_sync.phpt
   cd /tmp/phpt
   php "$RT" -n "${PHP_EXT_FLAGS[@]}" . || {
     code=$?
