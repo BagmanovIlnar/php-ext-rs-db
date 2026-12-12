@@ -22,7 +22,7 @@ jobs:
         php: ["8.2", "8.3", "8.4", "8.5", "8.6"]
         ts: [nts, zts]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: shivammathur/setup-php@v2
         with:
@@ -52,7 +52,7 @@ jobs:
           PHP_TS: ${{ matrix.ts }}
         run: scripts/build.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: rsdb-${{ matrix.os }}-php${{ matrix.php }}-${{ matrix.ts }}
           path: |
@@ -68,7 +68,7 @@ jobs:
         php: ["8.2", "8.3", "8.4", "8.5", "8.6"]
         ts: [nts, zts]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # ext-php-rs needs nightly on Windows (vectorcall ABI).
       - uses: dtolnay/rust-toolchain@nightly
@@ -108,7 +108,7 @@ jobs:
           TARGET_ARCH: x86_64
         run: scripts/build.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: rsdb-windows-php${{ matrix.php }}-${{ matrix.ts }}
           path: |
@@ -120,10 +120,10 @@ jobs:
     needs: [build-unix, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           path: artifacts
           merge-multiple: true

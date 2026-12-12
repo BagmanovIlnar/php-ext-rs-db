@@ -13,7 +13,7 @@ jobs:
     name: Rust quality (fmt, clippy, tests, feature combinations)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -54,7 +54,7 @@ jobs:
         php: ["8.2", "8.6"]
         ts: [nts, zts]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os != 'Windows'
       - uses: dtolnay/rust-toolchain@nightly
@@ -119,9 +119,9 @@ jobs:
           --health-cmd "pg_isready -U rsdb -d rsdb_test"
           --health-interval 5s
           --health-timeout 5s
-          --health-retries: 10
+          --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: shivammathur/setup-php@v2
         with:
@@ -147,7 +147,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Start PostgreSQL + Oracle Free and run the suite
         working-directory: docker/test
         run: docker compose run --rm -T test
