@@ -1,0 +1,126 @@
+# Транзакции: вложенность, savepoint'ы, guard, read-only
+
+## Autocommit нет
+
+Расширение не делает autocommit: первый же оператор открывает транзакцию на сервере, и она живёт, пока
+вы не вызовете `commit()` или `rollBack()`. Всё незакоммиченное **откатывается** при `close()` и в конце
+запроса (слот возвращается в пул только «чистым»). Поэтому любое DML — внутри явной транзакции:
+
+```php
+$db = RsDataBaseConnect::getInstance('pg://u:p@127.0.0.1:5432/shop', true);
+$db->beginTransaction();
+$db->prepare('UPDATE counter SET value = value + 1 WHERE id = :id')->bindValue('id', 1)->execute();
+$db->commit();
+```
+
+DDL — тоже: `CREATE TABLE …` без `commit()` исчезнет при `close()`.
+
+## Вложенность
+
+`beginTransaction()` можно вызывать повторно: уровень ≥ 2 превращается в `SAVEPOINT`, `commit()` на
+вложенном уровне — в `RELEASE SAVEPOINT`, `rollBack()` — в `ROLLBACK TO SAVEPOINT`.
+
+```php
+$db->beginTransaction();                       // BEGIN (уровень 1)
+$db->prepare('INSERT INTO rsdb_web_demo (id, name) VALUES (:id, :name)')->bindValue('id', 777)->bindValue('name', 'outer')->execute();
+$db->beginTransaction();                       // SAVEPOINT (уровень 2)
+$db->prepare('INSERT INTO rsdb_web_demo (id, name) VALUES (:id, :name)')->bindValue('id', 778)->bindValue('name', 'inner')->execute();
+$db->rollBack();                               // ROLLBACK TO SAVEPOINT: 778 исчез, 777 на месте
+var_dump($db->getTransactionLevel());          // 1
+$db->commit();                                 // COMMIT: 777 сохранён
+var_dump($db->inTransaction());                // false
+```
+
+Это позволяет писать функции, которые сами управляют транзакцией и вызывают друг друга.
+
+## Именованные savepoint'ы
+
+Не зависят от уровня вложенности; имя — ваше.
+
+```php
+$db->beginTransaction();
+$db->prepare('INSERT INTO rsdb_web_demo (id, name) VALUES (:id, :name)')->bindValue('id', 777)->bindValue('name', 'a')->execute();
+$db->savepoint('sp1');
+$db->prepare('INSERT INTO rsdb_web_demo (id, name) VALUES (:id, :name)')->bindValue('id', 778)->bindValue('name', 'b')->execute();
+$db->savepoint('sp2');
+$db->prepare('INSERT INTO rsdb_web_demo (id, name) VALUES (:id, :name)')->bindValue('id', 779)->bindValue('name', 'c')->execute();
+$db->rollBackTo('sp2');                        // 779 отменён, 777 и 778 живы
+$db->releaseSavepoint('sp2');                  // освободить имя (данные остаются)
+$db->rollBack();                               // всё отменено
+```
+
+## transaction(): guard с автоматическим commit / rollback
+
+`transaction(callable $callback)` делает `beginTransaction()`, вызывает `$callback` и: при нормальном
+выходе — `commit()`, при исключении — `rollBack()` и пробрасывает исключение, при возврате `false` —
+`rollBack()` и возвращает `false`. Возвращает то, что вернул `$callback`. Вложенные вызовы работают через savepoint'ы.
+
+```php
+try {
+    $db->transaction(function () use ($db) {
+        $db->prepare('UPDATE accounts SET amount = amount - :sum WHERE id = :id')->bindValue('sum', 100)->bindValue('id', 1)->execute();
+        $db->prepare('UPDATE accounts SET amount = amount + :sum WHERE id = :id')->bindValue('sum', 100)->bindValue('id', 2)->execute();
+        return 'переведено';
+    });
+} catch (RsDataBaseException $e) {
+    // всё откатано; классификация — $db->getErrorInfo()
+}
+
+// внутри уже открытой транзакции: callback бросил исключение → откат только до savepoint, уровень не меняется
+$db->beginTransaction();
+try {
+    $db->transaction(function () { throw new RuntimeException('не удалось'); });
+} catch (RuntimeException $e) { /* проброшено, внешняя транзакция продолжается */ }
+var_dump($db->getTransactionLevel());          // 1
+$db->rollBack();
+```
+
+## Ошибка оператора внутри транзакции
+
+| | PostgreSQL | Oracle |
+| --- | --- | --- |
+| упавший оператор без `statement_rollback` | транзакция переходит в состояние *aborted*: следующие операторы — `25P02`, пока не сделать `rollBack()` / `rollBackTo()` | только оператор откатан, транзакция продолжает работать |
+| DSN-опция `statement_rollback` | расширение оборачивает каждый оператор в savepoint — поведение как в Oracle | — |
+
+```php
+$db->beginTransaction();
+$q = $db->prepare('INSERT INTO rsdb_web_demo (id, name) VALUES (:id, :name)');   // id = 1 уже существует
+$q->bindValue('id', 1)->bindValue('name', 'x');
+if (!$q->execute()) {                                  // false, не исключение
+    $info = $q->getErrorInfo();
+    var_dump($info['kind'], $info['code'], $info['transaction_aborted']);
+    // PostgreSQL: 'constraint', '23505', true  → нужен rollBack()/rollBackTo()
+    // Oracle:     'constraint', 'ORA-00001', false → можно продолжать
+}
+$db->rollBack();
+```
+
+## Read-only соединения: access_mode=ro
+
+DSN-опция `access_mode=ro` делает **каждую** транзакцию соединения read-only (PostgreSQL
+`default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY` в начале каждой транзакции). Основa
+для маршрутизации: код один, DSN выбирается по типу запроса.
+
+```php
+$ro = RsDataBaseConnect::getInstance('oci8://ro:p@replica:1521/ORCLPDB1?access_mode=ro', true);
+$ro->beginTransaction();
+$st = $ro->prepare('UPDATE rsdb_web_demo SET price = 1 WHERE id = :id');
+$st->bindValue('id', 1);
+var_dump($st->execute());                    // false
+var_dump($st->getErrorInfo()['kind'], $st->getErrorInfo()['code']);
+// PostgreSQL: 'transaction', '25006'      Oracle: 'transaction', 'ORA-01456'
+$ro->rollBack();
+```
+
+## Переподключение внутри транзакции
+
+Если соединение умерло (сервер перезапустили, сеть), расширение переподключается прозрачно при следующей
+операции — но **только вне транзакции**: внутри открытой транзакции любое действие бросает
+`RsDataBaseConnectionException` (данные транзакции потеряны, повторите её целиком). `execute(true)`
+позволяет реконнект лишь когда транзакции нет. `getErrorInfo()['connection_lost']` подскажет, что произошло.
+
+## LOB и транзакции
+
+Запись в LOB (`RsDataBaseLob::write()`) требует `SELECT … FOR UPDATE` внутри транзакции; чтение — нет.
+Все операции с LOB делайте до `commit()` / `rollBack()` и закрывайте его (`close()`) до следующего оператора
+на этом соединении — любой другой оператор соединения завершает открытый LOB-поток. Подробнее — в [Выборка](04-fetch-streaming).

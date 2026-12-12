@@ -19,6 +19,8 @@
 API повторяет возможности слоя `DataBase/Query` из Kernel, не завися от классов Kernel.
 Стабы для IDE: [`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub.php).
 План проектирования: [`RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md`](RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md).
+Подробные запускаемые примеры (подключение, бинды, транзакции, стриминг, ошибки, особенности каждой СУБД) —
+в [вики репозитория](https://github.com/BagmanovIlnar/php-ext-rs-db/wiki) (исходники: [`wiki/`](wiki/)).
 
 ## Возможности
 

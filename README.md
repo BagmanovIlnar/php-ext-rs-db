@@ -19,6 +19,8 @@ threads or dependencies on any framework.
 The API mirrors the capabilities of a Kernel `DataBase/Query` layer without depending on
 Kernel classes. IDE stubs: [`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub.php).
 Design plan (Russian): [`RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md`](RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md).
+Detailed, runnable examples (connections, binds, transactions, streaming, errors, per-driver notes) — in the
+[repository wiki](https://github.com/BagmanovIlnar/php-ext-rs-db/wiki) (sources: [`wiki/`](wiki/)).
 
 ## Features
 

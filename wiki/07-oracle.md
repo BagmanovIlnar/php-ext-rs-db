@@ -1,0 +1,140 @@
+# Oracle: типы и особенности
+
+## Типы результата → PHP
+
+| Тип Oracle | Значение в PHP |
+| --- | --- |
+| `NUMBER` | `int`, если значение целое, иначе `string` (точно, без потери) |
+| `BINARY_FLOAT` / `BINARY_DOUBLE` | `float` |
+| `VARCHAR2` / `NVARCHAR2` / `CHAR` | `string` |
+| `DATE` / `TIMESTAMP` | `string` в формате NLS сессии (по умолчанию `DD-MON-YY`, `DD-MON-RR HH.MI.SSXFF AM`) — форматируйте в SQL: `TO_CHAR(d, 'YYYY-MM-DD')` |
+| `CLOB` / `NCLOB` / `BLOB` | `string` целиком, но не больше `lob_max_bytes` (16 МиБ); длиннее — `fetchLobStream()` |
+| `REF CURSOR` OUT | объект `RsDataBaseCursor` |
+| collections | IN — нативно при TDO; OUT / IN OUT не поддерживаются |
+
+```php
+$q = $db->prepare("SELECT id, name, price, active, TO_CHAR(created, 'YYYY-MM-DD HH24:MI:SS') AS created
+                   FROM rsdb_web_demo WHERE id = :id");
+$q->bindValue('id', 1);
+$q->execute();
+$row = $q->fetchRow();        // ['ID' => 1, 'NAME' => 'name 1', 'PRICE' => '1.5', 'ACTIVE' => 1, 'CREATED' => '2026-11-10 17:08:40']
+```
+
+## Параметры → Oracle
+
+- Автоопределение: `int` → NUMBER, `float` → FLOAT, `string` → VARCHAR2 (буфер по длине значения),
+  `bool` → NUMBER 0/1, `null` → типизированный NULL.
+- **Имена биндов не должны совпадать с зарезервированными словами Oracle** (`FROM`, `LEVEL`, `SIZE`,
+  `COMMENT`, `UID`…) — иначе `ORA-01745` (`kind = bind`). Пишите `from_id`, `is_active`, `row_count`.
+- `DATE` передавайте строкой + `TO_DATE(:d, 'YYYY-MM-DD HH24:MI:SS')`.
+- `CLOB` / `BLOB` — длинный текст или сырые байты с типом `CLOB` / `BLOB` (по значению и по ссылке).
+
+```php
+$q = $db->prepare("SELECT :a + :b AS sum, :f AS price, :t AS name, TO_DATE(:d, 'YYYY-MM-DD HH24:MI:SS') AS created FROM dual");
+$q->bindValue('a', 3); $q->bindValue('b', 4); $q->bindValue('f', 1.5); $q->bindValue('t', 'Acme');
+$q->bindValue('d', '2024-01-15 10:30:00');
+
+$text = str_repeat('Съешь ещё этих мягких французских булок, да выпей чаю. ', 40);     // ~110 КБ
+$q = $db->prepare('SELECT length(:c) AS chars, substr(:c, 1, 11) AS head, dbms_lob.getlength(:c) AS bytes FROM dual');
+$q->bindValue('c', $text, -1, RsDataBasePrepare::CLOB);
+
+$q = $db->prepare('SELECT dbms_lob.getlength(:b) AS len, rawtohex(dbms_lob.substr(:b, 5, 1)) AS head FROM dual');
+$q->bindValue('b', 'hello', -1, RsDataBasePrepare::BLOB);           // LEN 5, HEAD 68656C6C6F
+```
+
+## PL/SQL-блоки с OUT-параметрами
+
+Блок (`BEGIN … END;`, `DECLARE …`) распознаётся автоматически (`isPLSQL()`). OUT-параметры — только через
+`bind()` по ссылке с явным типом. Для строк — буфер OUT: третий аргумент `bind()` или `setSize()`;
+по умолчанию 4000 байт (максимум 32767).
+
+```php
+$src = 'документ'; $msg = ''; $len = 0;
+$q = $db->prepare('BEGIN :result_message := upper(:source_message); :result_length := length(:result_message); END;');
+$q->bind('source_message', $src, -1, RsDataBasePrepare::STRING);      // IN
+$q->bind('result_message', $msg, 200, RsDataBasePrepare::STRING);     // OUT, буфер 200 байт
+$q->bind('result_length', $len, -1, RsDataBasePrepare::INTEGER);      // OUT, число
+$q->execute();
+var_dump($msg, $len);                                                  // 'ДОКУМЕНТ', 8
+```
+
+- Начальное значение OUT-строки может быть пустым (`''`) или `null` — буфер всё равно будет 4000 байт
+  или `setSize()`.
+- Если блок записывает в OUT-строку больше, чем буфер, — `ORA-06502` (`kind = sql`, текст «character string buffer too small»).
+- OUT-числу с `null` расширение ставит заглушку `0`, блок перезапишет её.
+
+## RETURNING INTO
+
+```php
+$outId = 0; $outName = '';
+$q = $db->prepare('INSERT INTO rsdb_web_demo (id, name, price, active, created)
+                   VALUES (:id, :name, :price, :active, SYSDATE) RETURNING id, name INTO :out_id, :out_name');
+$q->bindValue('id', 100)->bindValue('name', 'new')->bindValue('price', '9.99')->bindValue('active', 0);
+$q->bind('out_id', $outId, -1, RsDataBasePrepare::INTEGER);
+$q->bind('out_name', $outName, 200, RsDataBasePrepare::STRING);
+$q->execute();
+var_dump($outId, $outName);                                            // 100, 'new'
+```
+
+## Коллекции
+
+```sql
+CREATE OR REPLACE TYPE RSDB_NUM_TAB_T AS TABLE OF NUMBER;   -- один раз в схеме
+```
+
+```php
+$ids = [1, 2, 3, 4];
+$q = $db->prepare('SELECT count(*) AS n, sum(column_value) AS s FROM TABLE(:ids)');
+$q->bindValue('ids', $ids, -1, RsDataBasePrepare::COLLECTION, 'RSDB_NUM_TAB_T');   // tdo = имя типа
+$q->execute();                                                         // N 4, S 10
+
+// в DML: DELETE FROM t WHERE id IN (SELECT column_value FROM TABLE(:ids))
+```
+
+Коллекции записей (object types) и OUT / IN OUT коллекции не поддерживаются crate `oracle`.
+
+## REF CURSOR
+
+```php
+$cur = null;
+$q = $db->prepare('BEGIN OPEN :rc FOR SELECT id, name FROM rsdb_web_demo WHERE id <= :max_id ORDER BY id; END;');
+$q->bind('rc', $cur, -1, RsDataBasePrepare::CURSOR);
+$q->bindValue('max_id', 3);
+$q->execute();                                                         // $cur — RsDataBaseCursor
+foreach ($cur->fetchAllRows() as $row) { echo $row['NAME'], PHP_EOL; }
+$cur->free();
+```
+
+## MERGE (upsert)
+
+```php
+$q = $db->prepare('MERGE INTO rsdb_web_demo t USING (SELECT :id AS id, :name AS name FROM dual) s ON (t.id = s.id)
+                   WHEN MATCHED THEN UPDATE SET t.name = s.name
+                   WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)');
+$q->bindValue('id', 100)->bindValue('name', 'merged')->execute();
+echo $q->getAffectedRows();                                            // 1
+```
+
+## Пейджинг: LIMIT нет
+
+```php
+$q = $db->prepare('SELECT * FROM (SELECT id, name, price, active, created FROM rsdb_web_demo
+                   WHERE id >= :from_id AND active = :is_active ORDER BY id) WHERE rownum <= :lim');
+$q->bindValue('from_id', 1)->bindValue('is_active', 1)->bindValue('lim', 10);
+```
+
+## Соединение и сессия
+
+- без суффикса или `:dedicated` — выделенный серверный процесс; `:pooled` — DRCP (пул серверных процессов Oracle,
+  класс соединения `RS_DATABASE_CONNECT`). Для DRCP проверьте на своём стенде и держите `session_reset=1` (RESET_PACKAGE).
+- Нужен Oracle Instant Client на сервере (`libclntsh` в `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH`);
+  `protocol=tcps` — TLS.
+- `call_timeout_ms` → OCI call timeout (мс), `keepalive_s` → `expire_time` (минуты, округляется вверх).
+- `SET TRANSACTION READ ONLY` в начале каждой транзакции при `access_mode=ro`; DML в такой транзакции —
+  `ORA-01456`, `kind = transaction`.
+- Ошибка оператора откатывает только этот оператор — транзакцию можно продолжать (как `statement_rollback`
+  в PostgreSQL).
+- `session_reset=1` (RESET_PACKAGE) не отменяет `ALTER SESSION`, NLS, `CURRENT_SCHEMA`, роли, контекст
+  приложения. Меняете сессию — ставьте состояние в начале каждого запроса или `session_reset=3`.
+- Перебой соединения (3113, 3135, …) → `connection_lost = true`, следующая операция вне транзакции
+  выполняется на переподключённом соединении.

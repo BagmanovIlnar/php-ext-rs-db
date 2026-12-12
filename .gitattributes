@@ -11,3 +11,4 @@
 /RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md export-ignore
 /.gitattributes      export-ignore
 /.gitignore          export-ignore
+wiki/ export-ignore
