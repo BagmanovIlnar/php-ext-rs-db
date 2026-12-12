@@ -140,6 +140,22 @@ $q = $db->prepare('SELECT length(:c) AS n FROM dual');
 $q->bindValue('c', str_repeat('я', 100), -1, RsDataBasePrepare::CLOB);
 must_true($q->execute() && (int) $q->fetchRow()['N'] === 100, 'CLOB bind by value'); // LENGTH(CLOB) counts characters
 
+// ---- PL/SQL OUT string: the buffer is setSize() / 4000, not the initial value's length ----
+$plsqlOut = function (RsDataBaseConnect $db, int $size, string &$out) use (&$src): RsDataBasePrepare {
+    $q = $db->prepare('BEGIN :result_message := rpad(upper(:source_message), 4000, :source_message); END;');
+    $q->bind('source_message', $src, -1, RsDataBasePrepare::STRING);
+    $q->bind('result_message', $out, $size, RsDataBasePrepare::STRING);
+    return $q;
+};
+$src = 'document';
+$out = 'x';
+$q = $plsqlOut($db, -1, $out);
+must_true($q->execute(), $q->getErrorMessage() ?? 'OUT string longer than its initial value');
+must_true(strlen($out) === 4000 && str_starts_with($out, 'DOCUMENT'), 'OUT string buffer: got ' . strlen($out) . ' bytes');
+$out = 'x';
+$q = $plsqlOut($db, 16, $out); // setSize(16) bounds the buffer: a longer OUT value is ORA-06502, not a truncation
+must_true(!$q->execute() && ($q->getErrorInfo()['code'] ?? '') === 'ORA-06502', 'setSize() bounds the OUT buffer: ' . var_export($q->getErrorInfo(), true));
+
 // ---- access_mode=ro: every transaction of such a connection is READ ONLY ----
 $ro = RsDataBaseConnect::getNewInstance($dsn . '?access_mode=ro', true);
 $ro->beginTransaction();

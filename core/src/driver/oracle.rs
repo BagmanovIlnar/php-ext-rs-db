@@ -376,6 +376,17 @@ impl OracleConnection {
                     stmt.bind(bind_name, &OracleType::Varchar2(size))
                         .map_err(map_err)?;
                 }
+                // IN/OUT string: a plain `String` bind sizes the OUT buffer to the
+                // current value (ORA-06502 when the block writes more); keep the
+                // `setSize()` / 4000 headroom like the NULL case.
+                bind_type::STRING if b.is_out => {
+                    let s = match &b.value {
+                        BindValue::String(s) => s.as_str(),
+                        _ => "",
+                    };
+                    stmt.bind(bind_name, &OutString(s, out_varchar2_size(b.size)))
+                        .map_err(map_err)?;
+                }
                 // Numeric OUT with a NULL input: bind a typed zero placeholder,
                 // the OUT assignment overwrites it.
                 bind_type::INTEGER if b.is_out && null => {
@@ -753,6 +764,18 @@ fn bind_to_box(
             "unsupported Oracle bind type '{}' / {:?}",
             type_name, v
         ))),
+    }
+}
+
+/// IN/OUT VARCHAR2 bind with an explicit buffer size (see [`oracle::sql_type::ToSql`]).
+struct OutString<'a>(&'a str, u32);
+
+impl ToSql for OutString<'_> {
+    fn oratype(&self, _conn: &Connection) -> oracle::Result<OracleType> {
+        Ok(OracleType::Varchar2(self.1.max(self.0.len() as u32)))
+    }
+    fn to_sql(&self, val: &mut oracle::SqlValue) -> oracle::Result<()> {
+        val.set(&self.0)
     }
 }
 
