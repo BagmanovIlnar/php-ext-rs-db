@@ -1,6 +1,6 @@
 # rs_database_connect
 
-Synchronous PHP 8.2–8.5 extension (Rust / `ext-php-rs`) for **Oracle** and **PostgreSQL**:
+Synchronous PHP 8.2–8.6 extension (Rust / `ext-php-rs`) for **Oracle** and **PostgreSQL**:
 
 | Class | Role |
 | --- | --- |
@@ -26,7 +26,7 @@ Design plan: [`RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md`](RS_DATABASE_CONNECT_
 
 | Component | Notes |
 | --- | --- |
-| PHP | 8.2–8.5 **NTS** and **ZTS** (separate binaries; match `php -i` Thread Safety) |
+| PHP | 8.2–8.6 **NTS** and **ZTS** (separate binaries; match `php -i` Thread Safety) |
 | Rust | 1.75+ (CI uses stable) |
 | OpenSSL | For PostgreSQL TLS (`postgres-openssl`) |
 | Oracle Instant Client | Runtime dependency for OCI DSN (`oci8://…`); not required to *load* the extension |
@@ -78,7 +78,7 @@ rs_database_connect.stmt_cache_size=20
 
 **SAPI:** NTS (PHP-FPM) and ZTS (e.g. Apache worker). Use the matching archive; NTS/ZTS binaries are not interchangeable. On ZTS, exhausted pools wait up to `pool_wait_timeout_ms` (FIFO).
 
-**Why one binary per PHP minor:** the Zend module API changes with every minor (`ZEND_MODULE_API_NO`: 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924, 8.5 → 20250925); PHP refuses an extension built for another API number, and `ext-php-rs` generates bindings from the installed PHP headers. One source, one matrix (`release.yml`); dropping ZTS halves it.
+**Why one binary per PHP minor:** the Zend module API changes with every minor (`ZEND_MODULE_API_NO`: 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924, 8.5 → 20250925, 8.6 → 20261112); PHP refuses an extension built for another API number, and `ext-php-rs` generates bindings from the installed PHP headers. One source, one matrix (`release.yml`); dropping ZTS halves it.
 
 **Runtime:** OpenSSL for PostgreSQL TLS; Oracle Instant Client on `PATH` / `LD_LIBRARY_PATH` for OCI.
 
@@ -182,14 +182,14 @@ cargo test --workspace --all-features        # unit + robustness (fuzz-like DSN/
 ## Docker / CI
 
 - `docker/test/` — one-command test environment: PostgreSQL + Oracle containers and a test image
-- `docker/web/` — nginx + php-fpm playground: PHP 8.2–8.5, NTS **and** ZTS, one test page everywhere,
+- `docker/web/` — nginx + php-fpm playground: PHP 8.2–8.6, NTS **and** ZTS, one test page everywhere,
   with runnable query examples (edit SQL + binds, press a button; `docker/web/public/examples.php`)
   (`docker/web/up.sh` → http://localhost:8085/php8_3/, ZTS: `/php8_3_zts/`)
 - `docker/zts/` — ZTS test image (`Dockerfile` + `stress.sh`)
 - `scripts/build.sh` — the single build/package script used by CI and releases (`PHP_VERSION`, `PHP_TS`, `TARGET_OS`, `TARGET_ARCH`, `DATABASE_FEATURES`): build → load in PHP → `ldd`/`otool -L` dependency list (`DEPS.txt`) → archive + SHA-256
-- `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, feature combinations (postgres / oracle / both / none); PHP 8.2+8.5 × NTS/ZTS × Linux/macOS/Windows build; PostgreSQL smoke; **Oracle + PostgreSQL docker stack** (same as `run.sh`)
+- `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, feature combinations (postgres / oracle / both / none); PHP 8.2+8.6 × NTS/ZTS × Linux/macOS/Windows build; PostgreSQL smoke; **Oracle + PostgreSQL docker stack** (same as `run.sh`)
 - `.github/workflows/nightly.yml` — full docker stack, ZTS stress and a valgrind leak check (`docker/test/leak-check.sh`) on schedule
-- `.github/workflows/release.yml` — full 8.2–8.5 matrix via `scripts/build.sh`
+- `.github/workflows/release.yml` — full 8.2–8.6 matrix via `scripts/build.sh`
 
 ## Supported PostgreSQL types
 

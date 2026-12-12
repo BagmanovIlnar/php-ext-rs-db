@@ -51,7 +51,7 @@ jobs:
         os: [ubuntu-latest, macos-14, windows-latest]
         # Edges only: the PHP version changes nothing but ext-php-rs's generated
         # bindings. The full 8.2-8.5 matrix is built by release.yml.
-        php: ["8.2", "8.5"]
+        php: ["8.2", "8.6"]
         ts: [nts, zts]
     steps:
       - uses: actions/checkout@v4

@@ -27,13 +27,14 @@ Oracle `localhost:11521`.
 | Smoke OCI | `tests/smoke_oracle.php` against `oracle:1521/FREEPDB1` (skipped with a notice when Instant Client libs are absent) |
 | PHPT | `tests/phpt/*.phpt` via `run-tests.php` fetched from php-src (skipped offline) |
 
-## Web playground: nginx + php-fpm 8.2–8.5 (NTS and ZTS)
+## Web playground: nginx + php-fpm 8.2–8.6 (NTS and ZTS)
 
-`docker/web/up.sh` builds 8 php-fpm images (PHP 8.2, 8.3, 8.4, 8.5 × NTS/ZTS, each with the
+`docker/web/up.sh` builds 10 php-fpm images (PHP 8.2, 8.3, 8.4, 8.5, 8.6 × NTS/ZTS, each with the
 extension and the Oracle Instant Client), starts them behind nginx and reuses the
 database containers of this stack. NTS uses the official `php:X-fpm` images; for ZTS
 PHP is built from source with `--enable-zts --enable-fpm` (`docker/web/Dockerfile-zts`),
-because Docker ships ZTS only as cli images. All serve the same page, `docker/web/public/index.php`:
+because Docker ships ZTS only as cli images. The official `php:8.6` images are ZTS, so
+both 8.6 variants are built from source (`PHP_TS=nts` / `zts`). All serve the same page, `docker/web/public/index.php`:
 environment, INI, pool / parse-cache state, PostgreSQL and Oracle checks (binds, streaming,
 transaction guard, savepoints, classified errors, LOB streaming), and the catalogue of
 runnable query examples (`docker/web/public/examples.php`): every card is a query with binds

@@ -1,6 +1,6 @@
 name: rsdb-test
 
-# --- web playground (profile `web`): nginx routes /php8_2/ .. /php8_5_zts/ to
+# --- web playground (profile `web`): nginx routes /php8_2/ .. /php8_6_zts/ to
 # one php-fpm container per PHP version and thread-safety mode; all of them
 # serve the same test page (docker/web/public/index.php). Build + start:
 #   docker/web/up.sh
@@ -120,6 +120,13 @@ services:
   php85-zts:
     <<: *web-php
     build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.5" } }
+  # The official php:8.6 images are ZTS, so both 8.6 variants are built from source.
+  php86:
+    <<: *web-php
+    build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.6", PHP_TS: nts } }
+  php86-zts:
+    <<: *web-php
+    build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.6" } }
 
   nginx:
     image: nginx:alpine
@@ -137,6 +144,8 @@ services:
       - php84-zts
       - php85
       - php85-zts
+      - php86
+      - php86-zts
 
 volumes:
   pgdata:

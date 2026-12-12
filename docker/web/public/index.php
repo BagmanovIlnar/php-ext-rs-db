@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 /**
  * Test page served by every php-fpm container of `docker compose --profile web`
- * (routes: docker/web/nginx.conf): /php8_2/ ... /php8_5_zts/. It shows the
+ * (routes: docker/web/nginx/default.conf): /php8_2/ ... /php8_6_zts/. It shows the
  * environment, the extension's INI / pool / parse-cache state and runs the same
  * PostgreSQL and Oracle checks on every PHP version and thread-safety mode,
  * and the catalogue of query examples (examples.php): every card is a runnable
@@ -17,6 +17,7 @@ const VARIANTS = [
     'php8_3' => '8.3', 'php8_3_zts' => '8.3 ZTS',
     'php8_4' => '8.4', 'php8_4_zts' => '8.4 ZTS',
     'php8_5' => '8.5', 'php8_5_zts' => '8.5 ZTS',
+    'php8_6' => '8.6', 'php8_6_zts' => '8.6 ZTS',
 ];
 
 $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/')), '/') . '/';

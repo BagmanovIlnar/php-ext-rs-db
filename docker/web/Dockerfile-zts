@@ -1,11 +1,13 @@
 # ZTS php-fpm image with rs_database_connect for one PHP version. Docker ships
 # ZTS only as cli images (php:8.3-zts), so PHP is built from source with
-# --enable-zts --enable-fpm. Build context: repository root.
+# --enable-zts --enable-fpm. PHP_TS=nts builds the NTS variant the same way —
+# needed for 8.6, whose official images are ZTS. Build context: repository root.
 #
 #   docker build --build-arg PHP_VERSION=8.3 -f docker/web/Dockerfile-zts -t rsdb-web:8.3-zts .
 #
 # Normally built by docker compose (profile `web`), see docker/web/up.sh.
 ARG PHP_VERSION=8.3
+ARG PHP_TS=zts
 
 # --- Oracle Instant Client 23.7 basic-lite (public zip, x64 + arm64) -------------
 FROM debian:bookworm-slim AS instantclient
@@ -23,6 +25,7 @@ RUN apt-get update \
 # --- PHP ZTS from source (same download logic as docker/zts/Dockerfile) -----------
 FROM debian:bookworm-slim AS php-zts
 ARG PHP_VERSION
+ARG PHP_TS
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -37,12 +40,14 @@ RUN set -eux; \
         -o /tmp/php.tgz; }; \
     mkdir -p /tmp/php-src; tar -xzf /tmp/php.tgz -C /tmp/php-src --strip-components=1; \
     cd /tmp/php-src; \
-    ./configure --prefix=/opt/php --enable-zts --enable-fpm --enable-cli --disable-all; \
+    ts_flag=--enable-zts; [ "$PHP_TS" = nts ] && ts_flag=--disable-zts; \
+    ./configure --prefix=/opt/php "$ts_flag" --enable-fpm --enable-cli --disable-all; \
     make -j"$(nproc)"; make install; \
     cd /; rm -rf /tmp/php-src /tmp/php.tgz
 
 # --- build: the stage above has gcc and php-config; add the Rust toolchain -------
 FROM php-zts AS builder
+ARG PHP_TS
 COPY --from=rust:1-slim-bookworm /usr/local/cargo /usr/local/cargo
 COPY --from=rust:1-slim-bookworm /usr/local/rustup /usr/local/rustup
 # php must be on PATH: ext-php-rs's build script runs it to detect ZTS
@@ -50,7 +55,8 @@ ENV PATH="/opt/php/bin:/usr/local/cargo/bin:$PATH" \
     RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     CARGO_TARGET_DIR=/target \
-    PHP_CONFIG=/opt/php/bin/php-config
+    PHP_CONFIG=/opt/php/bin/php-config \
+    PHP_TS=${PHP_TS}
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libclang-dev libssl-dev pkg-config \
  && rm -rf /var/lib/apt/lists/*
