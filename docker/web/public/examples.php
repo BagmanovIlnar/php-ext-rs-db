@@ -100,7 +100,8 @@ return [
         'binds' => ['ids' => ['v' => '[1,2,3]', 'type' => 'array'], 'patterns' => ['v' => '["%a%", "%1%"]', 'type' => 'array']],
     ],
     'pg-collection' => [
-        'driver' => 'pg', 'title' => 'COLLECTION с TDO (легаси-формат): D_CL_ID → bigint[]',
+        'driver' => 'pg', 'title' => 'COLLECTION (легаси-код Oracle): на PostgreSQL это просто массив, TDO игнорируется',
+        'note' => '`D_CL_ID` — объектный тип Oracle; в PostgreSQL TDO нет. `COLLECTION` работает как `ARRAY`, тип элементов задаёт SQL (`::bigint[]` или колонка). Новый код на PostgreSQL: `ARRAY` без TDO.',
         'sql' => 'SELECT :ids::bigint[] AS ids, cardinality(:ids::bigint[]) AS n',
         'binds' => ['ids' => ['v' => '[10,20,30]', 'type' => 'collection', 'tdo' => 'D_CL_ID']],
     ],

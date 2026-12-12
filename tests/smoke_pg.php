@@ -108,12 +108,18 @@ must_true($resultMessage === 'ДОКУМЕНТ', 'OUT resultMessage mismatch');
 must_true($resultLength === 8, 'OUT resultLength mismatch');
 
 $arr = $db->prepare('SELECT :ids::bigint[] AS ids');
-$arr->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::COLLECTION, 'D_CL_ID');
+$arr->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::COLLECTION, 'D_CL_ID');   // legacy Oracle label: ignored by PG
 must_true($arr->execute(), $arr->getErrorMessage() ?? 'collection failed');
 $arow = $arr->fetchRow();
 must_true(is_array($arow), 'collection fetchRow');
 $ids = $arow['IDS'] ?? $arow['ids'] ?? null;
 must_true(is_array($ids) && count($ids) === 3, 'collection result');
+
+// PG has no TDO: COLLECTION without one is a plain array too
+$arr = $db->prepare('SELECT :ids::bigint[] AS ids');
+$arr->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::COLLECTION);
+must_true($arr->execute(), $arr->getErrorMessage() ?? 'collection without TDO failed');
+must_true(array_values($arr->fetchRow()['IDS'] ?? []) === [10, 20, 30], 'collection without TDO result');
 
 $clob = $db->prepare('SELECT length(:body) AS n');
 $clob->bindValue('body', str_repeat('я', 100), -1, RsDataBasePrepare::CLOB);

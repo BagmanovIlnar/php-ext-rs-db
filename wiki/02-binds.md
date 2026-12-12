@@ -23,8 +23,10 @@ $q->removeBind('limit');           // по имени ('limit' / ':limit') ил�
 - Имена `id` и `:id` эквивалентны. Один параметр можно использовать в SQL несколько раз.
 - `$type = null` — автоопределение по значению PHP: `null` → NULL, `bool` → BOOLEAN, `int` → INTEGER,
   `float` → FLOAT, `string` → STRING, одномерный `array` → ARRAY / COLLECTION (вложенные массивы — ошибка `bind`).
-- Типы: `INTEGER`, `FLOAT`, `STRING`, `BOOLEAN`, `NULL`, `CLOB`, `BLOB`, `ARRAY` (PostgreSQL), `COLLECTION`
-  (Oracle с TDO, PostgreSQL легаси `D_CL_ID` / `D_CL_STR`), `CURSOR` (Oracle REF CURSOR OUT).
+- Типы: `INTEGER`, `FLOAT`, `STRING`, `BOOLEAN`, `NULL`, `CLOB`, `BLOB`, `ARRAY`, `COLLECTION`, `CURSOR`.
+  Имена общие для обеих СУБД, но смысл разный: `COLLECTION` и `CURSOR` — понятия Oracle (TDO, REF CURSOR);
+  на PostgreSQL `COLLECTION` — то же, что `ARRAY` (TDO там нет и игнорируется), `CURSOR` — `refcursor`;
+  `CLOB`/`BLOB` на PostgreSQL — просто `text`/`bytea`.
 - После `execute()` переменные, связанные через `bind()`, обновлены OUT-значениями. После `execute()`
   набор биндов менять нельзя — готовьте новый `prepare()`.
 - На Oracle **имена биндов не должны совпадать с зарезервированными словами** (`from`, `level`, `comment`,
@@ -129,7 +131,7 @@ $q = $db->prepare("SELECT length(:b::bytea) AS len, encode(:b::bytea, 'hex') AS 
 $q->bindValue('b', "\xDE\xAD\xBE\xEF");                                   // сырые байты, не hex-строка
 ```
 
-## Коллекции (Oracle) и легаси-коллекции (PostgreSQL)
+## Массивы (PostgreSQL) и коллекции (Oracle)
 
 ```php
 // Oracle: тип RSDB_NUM_TAB_T AS TABLE OF NUMBER, связывается нативно как nested table
@@ -137,12 +139,23 @@ $q = $db->prepare('SELECT count(*) AS n, sum(column_value) AS s FROM TABLE(:ids)
 $q->bindValue('ids', [1, 2, 3, 4], -1, RsDataBasePrepare::COLLECTION, 'RSDB_NUM_TAB_T');
 $q->execute();                                  // N = 4, S = 10
 
-// PostgreSQL: устаревший формат «список через запятую» VARCHAR2 → bigint[]
-$q = $db->prepare('SELECT :ids::bigint[] AS ids, cardinality(:ids::bigint[]) AS n');
-$q->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::COLLECTION, 'D_CL_ID');
+// PostgreSQL: массив — тип элементов выводит сервер из контекста (колонка или приведение)
+$q = $db->prepare('SELECT :ids::bigint[] AS ids, cardinality(:ids) AS n');
+$q->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::ARRAY);
+$q->execute();                                  // IDS = [1 => 10, 2 => 20, 3 => 30], N = 3
+
+// Легаси-код Oracle с COLLECTION + TDO на PostgreSQL работает без изменений:
+// TDO (например 'D_CL_ID' — объектный тип Oracle) не читается, массив уходит как есть.
+$legacy = $db->prepare('SELECT id FROM rsdb_web_demo WHERE id = ANY(:ids::int[]) ORDER BY id');
+$legacy->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::COLLECTION, 'D_CL_ID');   // то же самое, что ARRAY
 ```
 
-OUT / IN OUT коллекции Oracle не поддерживаются (ограничение crate `oracle`).
+- `D_CL_ID` / `D_CL_STR` — имена типов Oracle, а не форматы PostgreSQL: никакого «преобразования объекта в
+  `bigint[]` нет. На PostgreSQL пишите `ARRAY`, а тип элементов задавайте в SQL (`:ids::bigint[]`, `= ANY(:ids)`).
+- OUT / IN OUT коллекции Oracle не поддерживаются (ограничение crate `oracle`). На Oracle имя TDO должно быть
+  реально существующим типом-коллекцией (`TABLE OF` / `VARRAY`); если типа с таким именем нет или это не
+  коллекция — расширение молча связывает элементы списком VARCHAR2 через запятую (`'1,2,3'`) — так делало
+  старое расширение. Для объектных типов с полями это значит, что поля теряются.
 
 ## Блоки с OUT-параметрами
 
@@ -168,7 +181,7 @@ $q = $db->prepare("BEGIN\n    :result_message := upper(:source_message);\n    :r
 ## CLOB / BLOB как IN-параметр
 
 ```php
-$text = str_repeat('Съешь ещё этих мягких французских булок, да выпей чаю. ', 40);   // ~110 КБ
+$text = str_repeat('Съешь ещё этих мягких французских булок, да выпей чаю. ', 40);   // 2360 символов, ~4 КБ в UTF-8
 $q = $db->prepare('SELECT length(:c) AS chars, substr(:c, 1, 11) AS head, dbms_lob.getlength(:c) AS bytes FROM dual');
 $q->bindValue('c', $text, -1, RsDataBasePrepare::CLOB);           // и bind() по ссылке тоже работает
 $q->execute();

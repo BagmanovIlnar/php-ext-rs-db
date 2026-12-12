@@ -207,10 +207,11 @@ impl RsDataBaseBind {
         Ok(self_)
     }
 
-    /// Set the Oracle type descriptor used for `COLLECTION` binds (e.g. `'D_CL_ID'`).
+    /// Set the Oracle type descriptor used for `COLLECTION` binds (e.g. `'RSDB_NUM_TAB_T'`).
+    /// Ignored on PostgreSQL, where a collection is a plain array.
     ///
     /// ```php
-    /// $bind->setType(RsDataBasePrepare::COLLECTION)->setTdo('D_CL_ID');
+    /// $bind->setType(RsDataBasePrepare::COLLECTION)->setTdo('RSDB_NUM_TAB_T');
     /// ```
     pub fn set_tdo(
         self_: &mut ZendClassObject<RsDataBaseBind>,

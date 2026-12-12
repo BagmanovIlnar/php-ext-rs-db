@@ -315,10 +315,11 @@ impl RsDataBasePrepare {
             let declared = st.type_name.clone();
             let tdo = st.tdo.clone();
             if declared.as_deref() == Some(bind_type::COLLECTION)
+                && self.state.borrow().driver == DriverKind::Oci8
                 && tdo.as_deref().unwrap_or("").is_empty()
             {
                 return Err(usage_error(
-                    "COLLECTION bind requires setTdo() (e.g. D_CL_ID, D_CL_STR)",
+                    "Oracle COLLECTION bind requires setTdo() (the object type name)",
                 ));
             }
             let value = if declared.as_deref() == Some(bind_type::CURSOR) {

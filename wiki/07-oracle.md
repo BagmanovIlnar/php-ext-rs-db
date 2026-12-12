@@ -34,7 +34,7 @@ $q = $db->prepare("SELECT :a + :b AS sum, :f AS price, :t AS name, TO_DATE(:d, '
 $q->bindValue('a', 3); $q->bindValue('b', 4); $q->bindValue('f', 1.5); $q->bindValue('t', 'Acme');
 $q->bindValue('d', '2024-01-15 10:30:00');
 
-$text = str_repeat('Съешь ещё этих мягких французских булок, да выпей чаю. ', 40);     // ~110 КБ
+$text = str_repeat('Съешь ещё этих мягких французских булок, да выпей чаю. ', 40);     // 2360 символов, ~4 КБ в UTF-8
 $q = $db->prepare('SELECT length(:c) AS chars, substr(:c, 1, 11) AS head, dbms_lob.getlength(:c) AS bytes FROM dual');
 $q->bindValue('c', $text, -1, RsDataBasePrepare::CLOB);
 
@@ -92,6 +92,11 @@ $q->execute();                                                         // N 4, S
 ```
 
 Коллекции записей (object types) и OUT / IN OUT коллекции не поддерживаются crate `oracle`.
+
+`setTdo()` должен называть существующий тип-коллекцию. Легаси-имена старого расширения (`D_CL_ID`, `D_CL_STR`) —
+это не «форматы массивов»: если типа с таким именем в схеме нет (или это объектный тип, а не коллекция), элементы
+молча связываются списком VARCHAR2 через запятую (`'1,2,3'`), как в старом расширении. Для объектного типа
+с полями это потеря данных — заводите настоящий `TYPE … AS TABLE OF …`.
 
 ## REF CURSOR
 

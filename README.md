@@ -289,6 +289,7 @@ $lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data)
 ```
 
 Oracle collections are bound natively as nested tables / VARRAYs when `setTdo()` / the `tdo` argument names an Oracle object type (e.g. `'RSDB.NUMBER_TAB_T'`); legacy `D_CL_ID` / `D_CL_STR` names without such a type keep the VARCHAR2 comma list. `TABLE(:ids)` works in SQL; OUT / IN OUT collections are not supported by the `oracle` crate.
+PostgreSQL has no TDO: there `COLLECTION` is an alias of `ARRAY` (`$tdo` is ignored) and the element type comes from the SQL context — `id = ANY(:ids)`, `:ids::bigint[]`.
 
 ## Tests
 

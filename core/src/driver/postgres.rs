@@ -3,9 +3,9 @@
 //! Includes per-connection LRU statement cache, one-shot stale-plan retry,
 //! COLLECTION/TDO mapping, LOB limits (via BindSpec), and refcursor FETCH.
 
-use crate::bind_value::{bind_type, map_tdo_to_pg, BindSpec, BindValue, PgCollectionKind};
+use crate::bind_value::{bind_type, BindSpec, BindValue};
 use crate::config::{GlobalConfig, SessionResetMode};
-use crate::driver::pg_codec::{array_literal, bind_to_text_param, decode_cell, Raw};
+use crate::driver::pg_codec::{bind_to_text_param, decode_cell, Raw};
 use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
 use crate::dsn::{ColumnCase, Dsn, PgSslMode};
 use crate::error::{DbError, Error};
@@ -333,7 +333,6 @@ impl PgConnection {
         self.ensure_physical_tx()?;
         for b in binds {
             b.check_lob_limit()?;
-            validate_pg_bind(b)?;
         }
 
         let run = |c: &mut Self| c.execute_cached(sql, binds, column_case, true);
@@ -377,7 +376,6 @@ impl PgConnection {
         self.ensure_physical_tx()?;
         for b in binds {
             b.check_lob_limit()?;
-            validate_pg_bind(b)?;
         }
         let stmt = self.cached_statement(sql)?;
         let params = build_params(binds)?;
@@ -481,7 +479,6 @@ impl PgConnection {
         self.ensure_physical_tx()?;
         for b in binds {
             b.check_lob_limit()?;
-            validate_pg_bind(b)?;
         }
         let stmt = self.cached_statement(sql)?;
         let params = build_params(binds)?;
@@ -769,25 +766,6 @@ impl PgConnection {
     }
 }
 
-fn validate_pg_bind(b: &BindSpec) -> Result<(), Error> {
-    match b.type_name.as_str() {
-        bind_type::COLLECTION => {
-            let tdo = b
-                .tdo
-                .as_deref()
-                .or(match &b.value {
-                    BindValue::Collection { tdo, .. } => Some(tdo.as_str()),
-                    _ => None,
-                })
-                .ok_or_else(|| Error::Bind("COLLECTION requires TDO".into()))?;
-            let _ = map_tdo_to_pg(tdo)?;
-            Ok(())
-        }
-        bind_type::CURSOR => Ok(()),
-        _ => Ok(()),
-    }
-}
-
 fn build_params(binds: &[BindSpec]) -> Result<Vec<Box<dyn postgres::types::ToSql + Sync>>, Error> {
     let mut out = Vec::with_capacity(binds.len());
     for b in binds {
@@ -796,57 +774,14 @@ fn build_params(binds: &[BindSpec]) -> Result<Vec<Box<dyn postgres::types::ToSql
         if matches!(b.value, BindValue::CursorPlaceholder) {
             continue;
         }
-        let value = match (&b.type_name[..], &b.value, &b.tdo) {
-            (bind_type::COLLECTION, BindValue::Array(items), Some(tdo))
-            | (bind_type::COLLECTION, BindValue::Collection { items, .. }, Some(tdo)) => {
-                let kind = map_tdo_to_pg(tdo)?;
-                let coerced = coerce_collection_items(items, kind)?;
-                BindValue::Array(coerced)
-            }
-            (bind_type::COLLECTION, BindValue::Collection { tdo, items }, None) => {
-                let kind = map_tdo_to_pg(tdo)?;
-                BindValue::Array(coerce_collection_items(items, kind)?)
-            }
-            (bind_type::CLOB, BindValue::String(s), _) => BindValue::String(s.clone()),
-            (bind_type::BLOB, BindValue::Bytes(b), _) => BindValue::Bytes(b.clone()),
-            (bind_type::BLOB, BindValue::String(s), _) => BindValue::Bytes(s.as_bytes().to_vec()),
+        // Every parameter travels as text; PostgreSQL infers its type from the SQL
+        // context. CLOB = text, BLOB = bytea, COLLECTION = ARRAY (no TDO in PG).
+        let value = match (&b.type_name[..], &b.value) {
+            (bind_type::BLOB, BindValue::String(s)) => BindValue::Bytes(s.as_bytes().to_vec()),
             _ => b.value.clone(),
         };
         out.push(Box::new(bind_to_text_param(&value)) as Box<dyn postgres::types::ToSql + Sync>);
     }
-    Ok(out)
-}
-
-fn coerce_collection_items(
-    items: &[BindValue],
-    kind: PgCollectionKind,
-) -> Result<Vec<BindValue>, Error> {
-    let mut out = Vec::with_capacity(items.len());
-    for it in items {
-        match (kind, it) {
-            (_, BindValue::Null) => out.push(BindValue::Null),
-            (PgCollectionKind::Bigint, BindValue::Integer(i)) => out.push(BindValue::Integer(*i)),
-            (PgCollectionKind::Bigint, BindValue::String(s)) => {
-                let i: i64 = s
-                    .parse()
-                    .map_err(|_| Error::Bind(format!("D_CL_ID element not integer: {}", s)))?;
-                out.push(BindValue::Integer(i));
-            }
-            (PgCollectionKind::Text, BindValue::String(s)) => {
-                out.push(BindValue::String(s.clone()))
-            }
-            (PgCollectionKind::Text, BindValue::Integer(i)) => {
-                out.push(BindValue::String(i.to_string()))
-            }
-            _ => {
-                return Err(Error::Bind(format!(
-                    "incompatible collection element for {:?}",
-                    kind
-                )))
-            }
-        }
-    }
-    let _ = array_literal(&out); // ensure encode path works
     Ok(out)
 }
 

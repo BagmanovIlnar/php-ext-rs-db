@@ -35,7 +35,9 @@ $q = $db->prepare('SELECT inet_client_addr()::text AS ip, now()::date + interval
   неоднозначен (арифметика, конкатенация, `LIMIT`, `generate_series`), приводите в SQL: `CAST(:a AS int)`,
   `:doc::jsonb`, `:b::bytea`, `:loid::oid`, `:ids::bigint[]`.
 - Массивы: PHP-массив → массив любого базового типа (`= ANY(:ids)`, `LIKE ANY(:patterns)`, вставка в `text[]`,
-  `int[]`). Вложенные массивы не поддерживаются.
+  `int[]`). Вложенные массивы не поддерживаются. Тип `COLLECTION` (и его TDO) — Oracle-термины: на PostgreSQL
+  это тот же `ARRAY`, TDO игнорируется, «преобразования» `D_CL_ID → bigint[]` не существует.
+- В блоке `DO` массив объявляется `text[]`; для чисел приводите в самом блоке: `:ids::bigint[]`.
 - `json` / `jsonb` — обычной строкой с приведением `::jsonb`; `bytea` — сырыми байтами (не hex-строкой).
 - `boolean` — настоящим `bool` PHP.
 

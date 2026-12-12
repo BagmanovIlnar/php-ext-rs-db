@@ -486,7 +486,7 @@ public function setTdo(?string $tdo): self;
 
 - `INTEGER ↔ bigint`, `FLOAT ↔ double precision`, `BOOLEAN ↔ boolean`, `STRING/CLOB ↔ text`;
 - `ARRAY ↔ bigint[]` (если все элементы целые) или `text[]`;
-- `COLLECTION`: `TDO → PG-тип` из явной таблицы соответствий (`D_CL_ID → bigint[]`, `D_CL_STR → text[]`), неизвестный TDO — ошибка;
+- `COLLECTION` = `ARRAY` (в PostgreSQL нет TDO, `$tdo` игнорируется; тип элементов задаёт контекст SQL — `::bigint[]`, колонка). Таблица соответствий `D_CL_ID → bigint[]` отменена: `D_CL_ID` — объектный тип Oracle, а не массив;
 - `BLOB ↔ bytea` (hex-представление `\x...`);
 - литералы массивов строятся с корректным экранированием.
 

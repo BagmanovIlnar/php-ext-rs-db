@@ -29,7 +29,8 @@ pub enum BindValue {
     Array(Vec<BindValue>),
     /// OUT REF CURSOR / refcursor placeholder (no IN payload).
     CursorPlaceholder,
-    /// Typed collection: Oracle object type name / PG array via TDO map.
+    /// COLLECTION bind: `tdo` is the Oracle object type name (native nested
+    /// table / VARRAY); PostgreSQL has no TDO and treats the items as an array.
     Collection {
         tdo: String,
         items: Vec<BindValue>,
@@ -127,28 +128,6 @@ impl BindSpec {
     }
 }
 
-/// Map Oracle/legacy TDO names to PostgreSQL array element kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PgCollectionKind {
-    Bigint,
-    Text,
-}
-
-/// Resolve TDO → PostgreSQL array type. Unknown TDO is an error.
-pub fn map_tdo_to_pg(tdo: &str) -> Result<PgCollectionKind, Error> {
-    match tdo.trim().to_ascii_uppercase().as_str() {
-        "D_CL_ID" => Ok(PgCollectionKind::Bigint),
-        "D_CL_STR" => Ok(PgCollectionKind::Text),
-        "" => Err(Error::Bind(
-            "COLLECTION bind requires setTdo() (e.g. D_CL_ID, D_CL_STR)".into(),
-        )),
-        other => Err(Error::Bind(format!(
-            "unknown COLLECTION TDO '{}'; supported: D_CL_ID, D_CL_STR",
-            other
-        ))),
-    }
-}
-
 /// Encode for PostgreSQL transactional `set_config` (plan section 7).
 pub fn encode_set_config_payload(value: &BindValue) -> String {
     match value {
@@ -198,12 +177,5 @@ mod tests {
             encode_set_config_payload(&BindValue::String("x".into())),
             "Vx"
         );
-    }
-
-    #[test]
-    fn tdo_map() {
-        assert_eq!(map_tdo_to_pg("D_CL_ID").unwrap(), PgCollectionKind::Bigint);
-        assert_eq!(map_tdo_to_pg("d_cl_str").unwrap(), PgCollectionKind::Text);
-        assert!(map_tdo_to_pg("UNKNOWN").is_err());
     }
 }

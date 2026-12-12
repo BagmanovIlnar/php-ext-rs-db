@@ -452,13 +452,13 @@ final class RsDataBasePrepare
      *
      * Names `id` and `:id` are equivalent. `$type = null` enables auto-detection.
      * For `CURSOR`, `$value` becomes an `RsDataBaseCursor` after a successful execute.
-     * For `COLLECTION`, pass `$tdo` (`D_CL_ID` / `D_CL_STR` on PostgreSQL).
+     * For Oracle `COLLECTION`, pass `$tdo` (object type name); PostgreSQL has no TDO — ignored.
      *
      * @param string $variable_name
      * @param mixed $value
      * @param int $size
      * @param string|null $type One of the class constants
-     * @param string|null $tdo Oracle/PG type descriptor for COLLECTION
+     * @param string|null $tdo Oracle type descriptor for COLLECTION (ignored on PostgreSQL)
      * @return RsDataBasePrepare
      * @throws RsDataBaseException
      *
@@ -470,7 +470,7 @@ final class RsDataBasePrepare
      * $rows = $cur->fetchAllRows();
      *
      * $ids = [10, 20];
-     * $q->bindValue('ids', $ids, -1, RsDataBasePrepare::COLLECTION, 'D_CL_ID');
+     * $q->bindValue('ids', $ids, -1, RsDataBasePrepare::COLLECTION, 'RSDB_NUM_TAB_T');
      * ```
      */
     public function bind(
@@ -732,7 +732,7 @@ final class RsDataBaseBind
     }
 
     /**
-     * Oracle type descriptor object name for COLLECTION.
+     * Oracle type descriptor object name for COLLECTION (ignored on PostgreSQL).
      *
      * @param string|null $tdo
      * @return RsDataBaseBind
