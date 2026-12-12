@@ -1,103 +1,200 @@
 # rs_database_connect
 
-Synchronous PHP 8.2–8.6 extension (Rust / `ext-php-rs`) for **Oracle** and **PostgreSQL**:
+**[English](README.md) · [Русский](README.ru.md)**
+
+Synchronous PHP 8.2–8.6 extension (Rust, `ext-php-rs`) for **Oracle** and **PostgreSQL**:
+a persistent connection pool per PHP process, named binds, nested transactions with
+savepoints, streaming of large results and LOBs, classified errors — without background
+threads or dependencies on any framework.
 
 | Class | Role |
 | --- | --- |
-| `RsDataBaseConnect` | Lease of a physical connection, process-local persistent pool, transactions |
-| `RsDataBasePrepare` | SQL, binds, execute, fetch |
-| `RsDataBaseBind` | One bind parameter (optional IN/OUT by reference) |
-| `RsDataBaseCursor` | OUT REF CURSOR / refcursor result |
+| `RsDataBaseConnect` | Connection lease from the process pool (`getInstance()`), transactions and savepoints, pool statistics, error info |
+| `RsDataBasePrepare` | SQL, binds, `execute()` / `executeStreaming()`, fetch, LOB streaming (`fetchLobStream()`) |
+| `RsDataBaseBind` | One bind parameter created with `createBind()` (fluent alternative to `bind()` / `bindValue()`) |
+| `RsDataBaseCursor` | Result of an OUT `REF CURSOR` / `refcursor` bind |
+| `RsDataBaseLob` | Chunked read / write of PostgreSQL large objects and Oracle `CLOB` / `NCLOB` / `BLOB` |
+| `RsDataBaseException` ← `RsDataBaseConnectionException`, `RsDataBasePoolExhaustedException`, `RsDataBasePoolTimeoutException` | Errors; `getErrorInfo()` returns the class (`kind`, `code`, `retryable`, `connection_lost`, `transaction_aborted`) |
 
-API mirrors capabilities of a Kernel `DataBase/Query` layer without depending on Kernel classes.
-
-Design plan: [`RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md`](RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md).
+The API mirrors the capabilities of a Kernel `DataBase/Query` layer without depending on
+Kernel classes. IDE stubs: [`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub.php).
+Design plan (Russian): [`RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md`](RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md).
 
 ## Features
 
-- Named binds (`:id` / `id`), SQL lexer (not regex) with parse cache
-- Persistent pool **per PHP process** (same model as `oci_pconnect` / `pg_pconnect`)
-- Nested transactions via savepoints; PostgreSQL statement savepoints for Oracle-like error isolation
-- PostgreSQL anonymous blocks with IN/OUT via transactional `set_config` + generated `DO`
-- Password never appears in diagnostics (`***` in addresses / errors)
-- No background heartbeat threads by default
+- Named binds (`:id` / `id`), IN by value, IN/OUT by reference, REF CURSOR, arrays (PostgreSQL) and collections (Oracle)
+- SQL lexer (not regex) with a parse cache; PL/SQL blocks and PostgreSQL anonymous blocks with OUT parameters
+- Persistent pool **per PHP process** (the `oci_pconnect` / `pg_pconnect` model): lazy growth, idle validation, transparent reconnect, FIFO waits on ZTS
+- Nested transactions via savepoints; PostgreSQL statement savepoints for Oracle-like error isolation; `transaction()` guard with automatic commit / rollback
+- `executeStreaming()`: large result sets are fetched from the server in batches; LOBs are read and written in chunks
+- Streaming of `access_mode=ro` connections (read-only transactions) — the basis for primary/replica routing
+- Classified errors and process-wide metrics (`getPoolStats()`, `phpinfo()`)
+- Password never appears in diagnostics (`***` in addresses / error messages)
+- `fork()` safe on NTS (the child reconnects); panics inside the extension never kill the request
 
 ## Requirements
 
 | Component | Notes |
 | --- | --- |
-| PHP | 8.2–8.6 **NTS** and **ZTS** (separate binaries; match `php -i` Thread Safety) |
-| Rust | 1.75+ (CI uses stable) |
-| OpenSSL | For PostgreSQL TLS (`postgres-openssl`) |
-| Oracle Instant Client | Runtime dependency for OCI DSN (`oci8://…`); not required to *load* the extension |
+| PHP | 8.2–8.6, **NTS** and **ZTS** (separate binaries; match `php -i` → *Thread Safety*) |
+| Rust | **1.95+** (CI and releases use stable) — only to build from source |
+| OpenSSL | Runtime dependency for PostgreSQL TLS (`libssl` / `libcrypto`) |
+| Oracle Instant Client | Runtime dependency for `oci8://` DSNs (`libclntsh` is loaded by ODPI-C); not required to *load* the extension |
+| clang / libclang | Build time only (`bindgen` reads the PHP headers) |
 
-## Prebuilt releases
+## Installation
 
-GitHub Releases (`v*`) attach archives (both drivers included):
+### 1. Prebuilt binaries (recommended)
 
-- Linux/macOS: `rs_database_connect-<ver>-<os>-<arch>-php<x.y>-{nts|zts}.tar.gz`
+GitHub Releases (`v*`) attach archives for every PHP minor, NTS and ZTS, both drivers included:
+
+- Linux / macOS: `rs_database_connect-<ver>-<os>-<arch>-php<x.y>-{nts|zts}.tar.gz` (`os` = `linux` | `macos`, `arch` = `x86_64` | `aarch64`)
 - Windows: `rs_database_connect-<ver>-windows-x86_64-php<x.y>-{nts|zts}.zip`
 
-Inside: `rs_database_connect.so` / `.dylib` / `.dll`, ini snippet, stub, `INSTALL.txt`.
-
-## Build
+Archive contents: `rs_database_connect.so` / `.dylib` / `.dll` (Windows: also `php_rs_database_connect.dll`), `rs_database_connect.ini`
+(Windows: `php.ini.snippet`), the IDE stub, `DEPS.txt` (dynamic dependencies), `INSTALL.txt`; `<archive>.sha256` next to it.
 
 ```bash
-export PHP_CONFIG="$(which php-config)"   # must match target PHP
-# default features = postgres + oracle
-cargo build --release
-# or explicit:
-cargo build --release --features postgres,oracle
+# 1. Pick the archive for your PHP: version and thread safety must match exactly
+php -i | grep -E "^PHP Version|Thread Safety|extension_dir"
+# PHP Version => 8.3.14   Thread Safety => disabled   →  php8.3-nts   (enabled → php8.3-zts)
+
+# 2. Linux: copy the binary into extension_dir (PHP looks for <name>.so on every Unix)
+tar -xzf rs_database_connect-v*-linux-x86_64-php8.3-nts.tar.gz
+sudo install rs_database_connect/rs_database_connect.so "$(php-config --extension-dir)/rs_database_connect.so"
+
+# 2. macOS: the archive has a .dylib, install it as .so
+sudo install rs_database_connect/rs_database_connect.dylib "$(php-config --extension-dir)/rs_database_connect.so"
+
+# 2. Windows: extract php_rs_database_connect.dll into extension_dir (C:\php\ext)
+#    and load it as extension=rs_database_connect (PHP adds php_ and .dll itself)
+
+# 3. Enable: put the INI snippet into the ini scan dir (or php.ini), e.g. /etc/php/8.3/fpm/conf.d/rs_database_connect.ini
+cat rs_database_connect/rs_database_connect.ini
+
+# 4. Oracle only: install the Instant Client and make libclntsh reachable
+#    Linux: LD_LIBRARY_PATH or ldconfig; macOS: DYLD_LIBRARY_PATH or ~/lib; Windows: PATH
+
+# 5. Restart the SAPI (php-fpm) and check
+php -m | grep rs_database_connect
+php -r 'var_dump(extension_loaded("rs_database_connect"), class_exists("RsDataBaseConnect"));'
+```
+
+A wrong pair (e.g. an NTS build in a ZTS PHP) is refused by PHP with
+`Module compiled with build ID=API20230829,NTS` vs `...ZTS` or with `undefined symbol`; take the other archive.
+
+### 2. Build from source
+
+Needs the PHP dev headers (`php-config`), Rust ≥ 1.95, `libclang`, `pkg-config` + OpenSSL dev files
+(`apt install php-dev clang libclang-dev pkg-config libssl-dev`, on macOS `brew install php rustup openssl`).
+
+```bash
+git clone https://github.com/BagmanovIlnar/php-ext-rs-db && cd php-ext-rs-db
+export PHP_CONFIG="$(which php-config)"        # must be the php-config of the target PHP
+cargo build --release                          # default features = postgres + oracle
+# explicit: cargo build --release --features postgres,oracle   (postgres / oracle alone also work)
 # several LLVMs installed? keep libclang and `clang` on the same version:
 #   eval "$(scripts/pin-clang.sh)"
 ```
 
-Artifact (macOS): `target/release/librs_database_connect.dylib`  
-Artifact (Linux): `target/release/librs_database_connect.so`
+Artifacts: Linux `target/release/librs_database_connect.so`, macOS `librs_database_connect.dylib`,
+Windows `rs_database_connect.dll` — install as in step 2 above.
 
-Install:
+`scripts/build.sh` does the whole pipeline the releases use (build → load test → dependency list → archive + SHA-256):
+`PHP_VERSION=8.3 PHP_TS=nts TARGET_OS=linux TARGET_ARCH=x86_64 DATABASE_FEATURES=postgres,oracle scripts/build.sh`.
+
+### 3. Docker (nothing to install)
 
 ```bash
-# copy into extension_dir, then enable
-extension=rs_database_connect
+docker/web/up.sh        # nginx + php-fpm 8.2–8.6, NTS and ZTS, with a test page and runnable examples:
+                        #   http://localhost:8085/php8_3/   (… /php8_2/ … /php8_6/, ZTS: /php8_3_zts/)
+cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + the whole test suite
 ```
 
-Recommended production INI (see plan §4):
+## Configuration
+
+All settings are `PHP_INI_SYSTEM`: `php.ini` or a file in the ini scan dir, no `ini_set()`.
+Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse to load the extension with a message on stderr.
+
+| INI (`rs_database_connect.`) | Default | Meaning |
+| --- | --- | --- |
+| `max_connections_per_process` | `2` | Max simultaneous connections to one DSN **inside one PHP process** (≥ 1). A ceiling, not a preallocated number: connections are opened lazily. Total for a server = `pm.max_children × this × number of distinct DSNs`. |
+| `pool_wait_timeout_ms` | `30000` | ZTS only: when all slots of the DSN are busy, threads wait in FIFO up to this long, then `RsDataBasePoolTimeoutException`. NTS fails immediately with `RsDataBasePoolExhaustedException` (one request at a time — waiting would deadlock). `0` = fail immediately. |
+| `idle_validate_ms` | `60000` | A slot idle longer than this is validated (`ping`) before being handed out again; a dead connection is reconnected transparently. `0` disables validation. |
+| `persistent_timeout_s` | `0` | A slot idle longer than this is closed (checked on pool access and at request shutdown). `0` = never (like `oci8.persistent_timeout=−1`). |
+| `connect_timeout_ms` | `10000` | Connect timeout; the DSN parameter `connect_timeout_ms` overrides it per DSN. |
+| `call_timeout_ms` | `0` | Statement / call timeout: Oracle *call timeout*, PostgreSQL `statement_timeout`. `0` = unlimited; the DSN parameter overrides it. |
+| `session_reset` | `1` | What happens to a used connection when it returns to the pool (see below). |
+| `parse_cache_entries` | `512` | Parse cache: max cached SQL texts; `0` disables the cache (every statement is lexed again). |
+| `parse_cache_max_bytes` | `4194304` | Soft memory limit of the parse cache (4 MiB). |
+| `parse_cache_max_sql_bytes` | `65536` | SQL texts longer than this are parsed but never cached. |
+| `lob_max_bytes` | `16777216` | Max bytes when a `CLOB` / `BLOB` / large object is read **as a whole** into a string (16 MiB). Larger values need `fetchLobStream()` with chunked `read()`. |
+| `stmt_cache_size` | `20` | Server-side statement cache entries per connection (Oracle ODPI-C / PostgreSQL prepared statements). `0` disables it. |
+
+Recommended production INI:
 
 ```ini
 extension=rs_database_connect
-zend.exception_ignore_args=On
+zend.exception_ignore_args=On            ; DSN arguments never end up in stack traces
 rs_database_connect.max_connections_per_process=2
+rs_database_connect.pool_wait_timeout_ms=30000
 rs_database_connect.idle_validate_ms=60000
 rs_database_connect.session_reset=1
 rs_database_connect.lob_max_bytes=16777216
 rs_database_connect.stmt_cache_size=20
 ```
 
-`session_reset` runs when a persistent connection is returned to the pool: `0` = nothing, `1` = PostgreSQL `DISCARD ALL` / Oracle `DBMS_SESSION.RESET_PACKAGE`, `2` = soft (keep prepared statements), `3` = **close the connection instead of pooling it**. Oracle's `1` clears PL/SQL package state but *not* `ALTER SESSION`, `CURRENT_SCHEMA`, NLS parameters, roles or application context — if your code changes session state and must not leak it to the next request, use `3` (or set the state at the start of every request). `stmt_cache_size=0` disables the server-side statement cache.
+Sizing: a php-fpm pool with `pm.max_children=20` and `max_connections_per_process=2` may open up to
+40 connections per DSN; in practice about 20, because a worker runs one request at a time. Size the
+database `max_connections` (Oracle `PROCESSES`/`SESSIONS`, PostgreSQL `max_connections`) accordingly.
 
-**SAPI:** NTS (PHP-FPM) and ZTS (e.g. Apache worker). Use the matching archive; NTS/ZTS binaries are not interchangeable. On ZTS, exhausted pools wait up to `pool_wait_timeout_ms` (FIFO).
+`session_reset` modes:
 
-**Why one binary per PHP minor:** the Zend module API changes with every minor (`ZEND_MODULE_API_NO`: 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924, 8.5 → 20250925, 8.6 → 20261112); PHP refuses an extension built for another API number, and `ext-php-rs` generates bindings from the installed PHP headers. One source, one matrix (`release.yml`); dropping ZTS halves it.
+| Value | PostgreSQL | Oracle |
+| --- | --- | --- |
+| `0` | nothing | nothing — for PgBouncer in transaction mode, or when every request sets its state |
+| `1` (default) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — clears PL/SQL package state but **not** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS parameters, roles, application context |
+| `2` | soft: without `DEALLOCATE ALL`, prepared statements survive | same as `1` |
+| `3` | the connection is **closed** instead of pooled | the same — strict isolation, every request gets a fresh session (costs a connect per request) |
 
-**Runtime:** OpenSSL for PostgreSQL TLS; Oracle Instant Client on `PATH` / `LD_LIBRARY_PATH` for OCI.
+If your code changes session state (`SET`, `ALTER SESSION`, `SET_ROLE`, `DBMS_SESSION.SET_CONTEXT`) and must
+not leak it to the next request, use `3` or set the state at the start of every request.
+
+**SAPI:** NTS (php-fpm, CLI) and ZTS (Apache `worker`/`event` with `mod_php`, CLI with `parallel`) need
+their own binary; NTS / ZTS archives are not interchangeable. One binary per PHP minor: the Zend module API
+changes with every minor (`ZEND_MODULE_API_NO`: 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924,
+8.5 → 20250925, 8.6 → 20261112), and `ext-php-rs` generates the bindings from the installed PHP headers.
+
+**Runtime:** OpenSSL for PostgreSQL TLS; Oracle Instant Client on `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH` for OCI.
 
 ## DSN
 
 ```text
-oci8://user:password@host:port/service:pooled
-oci8://user:password@host:port/service:dedicated
+oci8://user:password@host:port/service:pooled        ; DRCP
+oci8://user:password@host:port/service:dedicated      ; dedicated server process
 pg://user:password@host:port/database
 ```
 
-Query parameters (unknown or repeated keys are errors): `connect_timeout_ms`, `call_timeout_ms`, `keepalive_s`, `protocol`, `sslmode`, `sslrootcert`, `application_name`, `statement_rollback`, `column_case`, `access_mode` (`ro` = every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; the basis for primary/replica routing — pick the DSN per request). Values are taken literally.
+| Query parameter | Driver | Meaning |
+| --- | --- | --- |
+| `connect_timeout_ms` | both | Connect timeout (overrides the INI) |
+| `call_timeout_ms` | both | Oracle call timeout / PostgreSQL `statement_timeout` |
+| `keepalive_s` | both | TCP keepalive interval (Oracle `expire_time` is in minutes: rounded up, min 1) |
+| `protocol=tcp\|tcps` | oci8 | TLS for Oracle |
+| `sslmode=disable\|prefer\|require\|verify-ca\|verify-full`, `sslrootcert` | pg | TLS for PostgreSQL |
+| `application_name` | pg | `application_name` |
+| `statement_rollback` | pg | Statement-level savepoints: a failed statement does not abort the transaction (Oracle-like behaviour) |
+| `column_case` | both | Case of column names in result rows: `upper` (default, Oracle style) / `lower` (PostgreSQL style) / `native` (as the server returns them) |
+| `access_mode=ro` | both | Every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY` — pick the DSN per request to route primary/replica |
 
-Percent-encode special characters in user/password (`@` → `%40`, `:` → `%3A`); non-ASCII credentials must be percent-encoded UTF-8 (`пароль` → `%D0%BF...`).
+Unknown or repeated parameters are errors; values are taken literally. Percent-encode special characters in
+user / password (`@` → `%40`, `:` → `%3A`); non-ASCII credentials must be percent-encoded UTF-8 (`пароль` → `%D0%BF...`).
+IPv6 hosts go in brackets: `pg://u:p@[::1]:5432/db`.
 
 ## Quick example
 
 ```php
-$db = RsDataBaseConnect::getInstance('pg://DEV:secret@127.0.0.1:5432/DEV', true);
+$db = RsDataBaseConnect::getInstance('pg://DEV:secret@127.0.0.1:5432/DEV', true);   // true = persistent (pooled)
 
 $q = $db->prepare('SELECT id, name FROM organisation WHERE active = :active');
 $q->bindValue('active', true, -1, RsDataBasePrepare::BOOLEAN);
@@ -106,11 +203,21 @@ if (!$q->execute()) {
     throw new RsDataBaseException($q->getErrorMessage());
 }
 
-$rows = $q->fetchAllRows();
-$db->close();
+foreach ($q->fetchAllRows() as $row) { /* ... */ }
+$db->close();   // returns the connection to the pool
 ```
 
-IDE stubs: [`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub.php).
+```php
+// Oracle PL/SQL block with OUT parameters (PostgreSQL: anonymous blocks work the same way)
+$db->beginTransaction();
+$msg = '';                                           // OUT: gets its value after execute()
+$q = $db->prepare('BEGIN :msg := upper(:src); END;');
+$q->bind('src', $src = 'hello');                     // IN/OUT binds use bind() by reference
+$q->bind('msg', $msg, 200, RsDataBasePrepare::STRING);   // 200 = OUT buffer size (setSize())
+$q->execute();
+echo $msg;                                           // HELLO
+$db->rollBack();
+```
 
 ## Diagnostics, errors, transactions
 
@@ -138,7 +245,7 @@ Panics inside the extension are reported as `Internal error (panic)` with the de
 
 ```php
 // Streaming SELECT: rows are pulled from the server in batches as you fetch them,
-// so a million-row result never lives in memory as a whole (bug.md §9, §11.1).
+// so a million-row result never lives in memory as a whole.
 $q = $db->prepare('SELECT id, body FROM big_table WHERE id > :from');
 $q->bindValue(':from', 0);
 $q->executeStreaming(1000);                  // batch size
@@ -146,8 +253,8 @@ while (($row = $q->fetchRow()) !== null) { process($row); }
 // fetchRows($n) and fetchAllRows() keep pulling across batch boundaries;
 // free(), re-executing or closing the connection ends the stream.
 
-// LOBs in chunks (bug.md §5.3, §11.5): PostgreSQL large objects (oid columns),
-// Oracle CLOB / NCLOB / BLOB. Writable with SELECT ... FOR UPDATE in a transaction.
+// LOBs in chunks: PostgreSQL large objects (oid columns), Oracle CLOB / NCLOB / BLOB.
+// Writable with SELECT ... FOR UPDATE inside a transaction.
 $lob = $db->prepare('SELECT document FROM docs WHERE id = :id')->bindValue(':id', 7)->fetchLobStream('document');
 while (($chunk = $lob->read(65536)) !== null) { echo $chunk; }   // null at the end
 $lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data); $lob->close();
@@ -178,6 +285,8 @@ cargo test --workspace --all-features        # unit + robustness (fuzz-like DSN/
 # PHPT (requires built extension + DSN env):
 # RSDB_DSN='pg://…' php run-tests.php -n -d extension=/path/to/librs_database_connect.so tests/phpt
 ```
+
+Details: [`docker/test/README.md`](docker/test/README.md).
 
 ## Docker / CI
 

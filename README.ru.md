@@ -1,0 +1,338 @@
+# rs_database_connect
+
+**[English](README.md) · [Русский](README.ru.md)**
+
+Синхронное расширение PHP 8.2–8.6 (Rust, `ext-php-rs`) для **Oracle** и **PostgreSQL**:
+пул постоянных соединений внутри процесса PHP, именованные bind-параметры, вложенные транзакции
+с savepoint'ами, потоковое чтение больших выборок и LOB, классифицированные ошибки — без фоновых
+потоков и без зависимости от какого-либо фреймворка.
+
+| Класс | Назначение |
+| --- | --- |
+| `RsDataBaseConnect` | Аренда соединения из пула процесса (`getInstance()`), транзакции и savepoint'ы, статистика пула, информация об ошибках |
+| `RsDataBasePrepare` | SQL, bind-параметры, `execute()` / `executeStreaming()`, выборка, потоковое чтение LOB (`fetchLobStream()`) |
+| `RsDataBaseBind` | Один bind-параметр, создаётся через `createBind()` (fluent-альтернатива `bind()` / `bindValue()`) |
+| `RsDataBaseCursor` | Результат OUT-параметра типа `REF CURSOR` / `refcursor` |
+| `RsDataBaseLob` | Чтение / запись кусками больших объектов PostgreSQL и `CLOB` / `NCLOB` / `BLOB` Oracle |
+| `RsDataBaseException` ← `RsDataBaseConnectionException`, `RsDataBasePoolExhaustedException`, `RsDataBasePoolTimeoutException` | Ошибки; `getErrorInfo()` возвращает классификацию (`kind`, `code`, `retryable`, `connection_lost`, `transaction_aborted`) |
+
+API повторяет возможности слоя `DataBase/Query` из Kernel, не завися от классов Kernel.
+Стабы для IDE: [`stubs/rs_database_connect.stub.php`](stubs/rs_database_connect.stub.php).
+План проектирования: [`RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md`](RS_DATABASE_CONNECT_PLAN_RUST_HEARTBEAT.md).
+
+## Возможности
+
+- Именованные bind-параметры (`:id` / `id`): IN по значению, IN/OUT по ссылке, `REF CURSOR`, массивы (PostgreSQL) и коллекции (Oracle)
+- Лексический разбор SQL (не регулярные выражения) с кешем разбора; блоки PL/SQL и анонимные блоки PostgreSQL с OUT-параметрами
+- Пул постоянных соединений **в каждом процессе PHP** (модель `oci_pconnect` / `pg_pconnect`): ленивый рост, проверка простаивающих, прозрачный реконнект, FIFO-ожидание на ZTS
+- Вложенные транзакции через savepoint'ы; по-операторные savepoint'ы PostgreSQL для изоляции ошибок «как в Oracle»; обёртка `transaction()` с автоматическим commit / rollback
+- `executeStreaming()`: большие выборки читаются с сервера пачками; LOB читаются и пишутся кусками
+- Соединения `access_mode=ro` (только чтение) — основа для маршрутизации мастер/реплика
+- Классифицированные ошибки и счётчики на процесс (`getPoolStats()`, `phpinfo()`)
+- Пароль никогда не попадает в диагностику (`***` в адресах и сообщениях)
+- Безопасен при `fork()` на NTS (дочерний процесс переподключается); паники внутри расширения не роняют запрос
+
+## Требования
+
+| Компонент | Комментарий |
+| --- | --- |
+| PHP | 8.2–8.6, **NTS** и **ZTS** (разные бинарники; сверяйте с `php -i` → *Thread Safety*) |
+| Rust | **1.95+** (CI и релизы собираются на stable) — только для сборки из исходников |
+| OpenSSL | Рантайм-зависимость для TLS к PostgreSQL (`libssl` / `libcrypto`) |
+| Oracle Instant Client | Рантайм-зависимость для DSN `oci8://` (`libclntsh` подгружается через ODPI-C); для *загрузки* расширения не нужен |
+| clang / libclang | Только на этапе сборки (`bindgen` читает заголовки PHP) |
+
+## Установка
+
+### 1. Готовые бинарники (рекомендуется)
+
+GitHub Releases (`v*`) содержат архивы для каждого минорного PHP, NTS и ZTS, оба драйвера в одном бинарнике:
+
+- Linux / macOS: `rs_database_connect-<ver>-<os>-<arch>-php<x.y>-{nts|zts}.tar.gz` (`os` = `linux` | `macos`, `arch` = `x86_64` | `aarch64`)
+- Windows: `rs_database_connect-<ver>-windows-x86_64-php<x.y>-{nts|zts}.zip`
+
+В архиве: `rs_database_connect.so` / `.dylib` / `.dll` (Windows: дополнительно `php_rs_database_connect.dll`), `rs_database_connect.ini`
+(Windows: `php.ini.snippet`), стаб для IDE, `DEPS.txt` (динамические зависимости), `INSTALL.txt`; рядом лежит `<архив>.sha256`.
+
+```bash
+# 1. Выберите архив под свой PHP: версия и thread safety должны совпадать точно
+php -i | grep -E "^PHP Version|Thread Safety|extension_dir"
+# PHP Version => 8.3.14   Thread Safety => disabled   →  php8.3-nts   (enabled → php8.3-zts)
+
+# 2. Linux: скопируйте бинарник в extension_dir (PHP на всех Unix ищет <имя>.so)
+tar -xzf rs_database_connect-v*-linux-x86_64-php8.3-nts.tar.gz
+sudo install rs_database_connect/rs_database_connect.so "$(php-config --extension-dir)/rs_database_connect.so"
+
+# 2. macOS: в архиве .dylib, кладём его под именем .so
+sudo install rs_database_connect/rs_database_connect.dylib "$(php-config --extension-dir)/rs_database_connect.so"
+
+# 2. Windows: распакуйте php_rs_database_connect.dll в extension_dir (C:\php\ext)
+#    и подключите как extension=rs_database_connect (PHP сам добавит php_ и .dll)
+
+# 3. Включите: положите INI-сниппет в каталог сканирования (или в php.ini), например /etc/php/8.3/fpm/conf.d/rs_database_connect.ini
+cat rs_database_connect/rs_database_connect.ini
+
+# 4. Только для Oracle: установите Instant Client и сделайте libclntsh доступным
+#    Linux: LD_LIBRARY_PATH или ldconfig; macOS: DYLD_LIBRARY_PATH или ~/lib; Windows: PATH
+
+# 5. Перезапустите SAPI (php-fpm) и проверьте
+php -m | grep rs_database_connect
+php -r 'var_dump(extension_loaded("rs_database_connect"), class_exists("RsDataBaseConnect"));'
+```
+
+Несовпадающая пара (например, NTS-сборка в ZTS-PHP) отклоняется PHP с сообщением
+`Module compiled with build ID=API20230829,NTS` против `...ZTS` либо с `undefined symbol` — возьмите другой архив.
+
+### 2. Сборка из исходников
+
+Нужны заголовки PHP (`php-config`), Rust ≥ 1.95, `libclang`, `pkg-config` и dev-файлы OpenSSL
+(`apt install php-dev clang libclang-dev pkg-config libssl-dev`, на macOS `brew install php rustup openssl`).
+
+```bash
+git clone https://github.com/BagmanovIlnar/php-ext-rs-db && cd php-ext-rs-db
+export PHP_CONFIG="$(which php-config)"        # именно php-config целевого PHP
+cargo build --release                          # features по умолчанию = postgres + oracle
+# явно: cargo build --release --features postgres,oracle   (можно и каждый драйвер отдельно)
+# несколько LLVM? держите libclang и `clang` одной версии:
+#   eval "$(scripts/pin-clang.sh)"
+```
+
+Результат: Linux `target/release/librs_database_connect.so`, macOS `librs_database_connect.dylib`,
+Windows `rs_database_connect.dll` — устанавливается как в шаге 2 выше.
+
+`scripts/build.sh` делает весь конвейер релизов (сборка → проверка загрузки → список зависимостей → архив + SHA-256):
+`PHP_VERSION=8.3 PHP_TS=nts TARGET_OS=linux TARGET_ARCH=x86_64 DATABASE_FEATURES=postgres,oracle scripts/build.sh`.
+
+### 3. Docker (ничего не нужно устанавливать)
+
+```bash
+docker/web/up.sh        # nginx + php-fpm 8.2–8.6, NTS и ZTS, тестовая страница с запускаемыми примерами:
+                        #   http://localhost:8085/php8_3/   (… /php8_2/ … /php8_6/, ZTS: /php8_3_zts/)
+cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + весь набор тестов
+```
+
+## Настройка
+
+Все настройки — `PHP_INI_SYSTEM`: `php.ini` или файл в каталоге сканирования, через `ini_set()` не меняются.
+Недопустимые значения (отрицательные, неизвестный режим, `max_connections_per_process=0`) не дают расширению загрузиться — сообщение в stderr.
+
+| INI (`rs_database_connect.`) | По умолчанию | Значение |
+| --- | --- | --- |
+| `max_connections_per_process` | `2` | Максимум одновременных соединений к одному DSN **в одном процессе PHP** (≥ 1). Это потолок, а не заранее открытые соединения: они открываются лениво. Итог на сервер = `pm.max_children × это значение × число разных DSN`. |
+| `pool_wait_timeout_ms` | `30000` | Только ZTS: когда все слоты DSN заняты, потоки ждут в FIFO не дольше этого, затем `RsDataBasePoolTimeoutException`. NTS падает сразу с `RsDataBasePoolExhaustedException` (один запрос за раз — ожидание привело бы к deadlock). `0` = падать сразу. |
+| `idle_validate_ms` | `60000` | Слот, простаивавший дольше, перед выдачей проверяется (`ping`); мёртвое соединение переподключается прозрачно. `0` — без проверки. |
+| `persistent_timeout_s` | `0` | Слот, простаивавший дольше, закрывается (проверяется при обращении к пулу и при завершении запроса). `0` = никогда (как `oci8.persistent_timeout=-1`). |
+| `connect_timeout_ms` | `10000` | Таймаут подключения; параметр DSN `connect_timeout_ms` перекрывает его для конкретного DSN. |
+| `call_timeout_ms` | `0` | Таймаут выполнения: Oracle *call timeout*, PostgreSQL `statement_timeout`. `0` = без ограничения; перекрывается параметром DSN. |
+| `session_reset` | `1` | Что происходит с соединением при возврате в пул (см. ниже). |
+| `parse_cache_entries` | `512` | Кеш разбора: максимум закешированных SQL; `0` выключает кеш (каждый оператор разбирается заново). |
+| `parse_cache_max_bytes` | `4194304` | Мягкий лимит памяти кеша разбора (4 МиБ). |
+| `parse_cache_max_sql_bytes` | `65536` | SQL длиннее этого разбирается, но не кешируется. |
+| `lob_max_bytes` | `16777216` | Максимум байт при чтении `CLOB` / `BLOB` / большого объекта **целиком** в строку (16 МиБ). Для больших значений — `fetchLobStream()` и `read()` кусками. |
+| `stmt_cache_size` | `20` | Записи серверного кеша операторов на соединение (ODPI-C для Oracle, prepared statements для PostgreSQL). `0` выключает. |
+
+Рекомендуемый INI для продакшена:
+
+```ini
+extension=rs_database_connect
+zend.exception_ignore_args=On            ; аргументы (DSN с паролем) не попадают в stack trace
+rs_database_connect.max_connections_per_process=2
+rs_database_connect.pool_wait_timeout_ms=30000
+rs_database_connect.idle_validate_ms=60000
+rs_database_connect.session_reset=1
+rs_database_connect.lob_max_bytes=16777216
+rs_database_connect.stmt_cache_size=20
+```
+
+Расчёт нагрузки: пул php-fpm с `pm.max_children=20` и `max_connections_per_process=2` может открыть
+до 40 соединений на DSN; на практике около 20, потому что worker обрабатывает один запрос за раз.
+Подгоняйте `max_connections` PostgreSQL и `PROCESSES`/`SESSIONS` Oracle под эту цифру.
+
+Режимы `session_reset`:
+
+| Значение | PostgreSQL | Oracle |
+| --- | --- | --- |
+| `0` | ничего | ничего — для PgBouncer в transaction-режиме или когда каждый запрос сам задаёт своё состояние |
+| `1` (по умолчанию) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — сбрасывает состояние PL/SQL-пакетов, но **не** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS-параметры, роли, контекст приложения |
+| `2` | мягкий: без `DEALLOCATE ALL`, prepared statements остаются | как `1` |
+| `3` | соединение **закрывается**, а не возвращается в пул | то же — строгая изоляция, каждый запрос получает свежую сессию (цена — подключение на запрос) |
+
+Если код меняет состояние сессии (`SET`, `ALTER SESSION`, `SET_ROLE`, `DBMS_SESSION.SET_CONTEXT`) и оно не должно
+перейти в следующий запрос — используйте `3` или устанавливайте состояние в начале каждого запроса.
+
+**SAPI:** NTS (php-fpm, CLI) и ZTS (Apache `worker`/`event` с `mod_php`, CLI с `parallel`) требуют
+свой бинарник; архивы NTS / ZTS не взаимозаменяемы. Один бинарник на минорный релиз PHP: Zend module API
+меняется с каждым минорным (`ZEND_MODULE_API_NO`: 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924,
+8.5 → 20250925, 8.6 → 20261112), а `ext-php-rs` генерирует привязки по установленным заголовкам PHP.
+
+**Рантайм:** OpenSSL для TLS к PostgreSQL; Oracle Instant Client в `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH` для OCI.
+
+## DSN
+
+```text
+oci8://user:password@host:port/service:pooled        ; DRCP
+oci8://user:password@host:port/service:dedicated      ; выделенный серверный процесс
+pg://user:password@host:port/database
+```
+
+| Параметр query | Драйвер | Значение |
+| --- | --- | --- |
+| `connect_timeout_ms` | оба | Таймаут подключения (перекрывает INI) |
+| `call_timeout_ms` | оба | Oracle call timeout / PostgreSQL `statement_timeout` |
+| `keepalive_s` | оба | Интервал TCP keepalive (Oracle `expire_time` в минутах: округляется вверх, минимум 1) |
+| `protocol=tcp\|tcps` | oci8 | TLS для Oracle |
+| `sslmode=disable\|prefer\|require\|verify-ca\|verify-full`, `sslrootcert` | pg | TLS для PostgreSQL |
+| `application_name` | pg | `application_name` |
+| `statement_rollback` | pg | Savepoint на оператор: упавший оператор не отменяет транзакцию (поведение как в Oracle) |
+| `column_case` | оба | Регистр имён колонок в строках результата: `upper` (по умолчанию, как в Oracle) / `lower` (как в PostgreSQL) / `native` (как возвращает сервер) |
+| `access_mode=ro` | оба | Все транзакции на соединении — только чтение: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; выбирая DSN per request, можно маршрутизировать мастер/реплику |
+
+Неизвестные или повторяющиеся параметры — ошибка; значения берутся буквально. Спецсимволы в пользователе / пароле
+кодируются percent-encoding (`@` → `%40`, `:` → `%3A`); не-ASCII учётные данные — UTF-8 в percent-encoding (`пароль` → `%D0%BF...`).
+IPv6-хост — в скобках: `pg://u:p@[::1]:5432/db`.
+
+## Быстрый пример
+
+```php
+$db = RsDataBaseConnect::getInstance('pg://DEV:secret@127.0.0.1:5432/DEV', true);   // true = постоянное (из пула)
+
+$q = $db->prepare('SELECT id, name FROM organisation WHERE active = :active');
+$q->bindValue('active', true, -1, RsDataBasePrepare::BOOLEAN);
+
+if (!$q->execute()) {
+    throw new RsDataBaseException($q->getErrorMessage());
+}
+
+foreach ($q->fetchAllRows() as $row) { /* ... */ }
+$db->close();   // вернуть соединение в пул
+```
+
+```php
+// Блок PL/SQL с OUT-параметрами (анонимные блоки PostgreSQL работают так же)
+$db->beginTransaction();
+$msg = '';                                           // OUT: значение появится после execute()
+$q = $db->prepare('BEGIN :msg := upper(:src); END;');
+$q->bind('src', $src = 'hello');                     // IN/OUT-параметры связываются по ссылке через bind()
+$q->bind('msg', $msg, 200, RsDataBasePrepare::STRING);   // 200 = размер буфера OUT (setSize())
+$q->execute();
+echo $msg;                                           // HELLO
+$db->rollBack();
+```
+
+## Диагностика, ошибки, транзакции
+
+```php
+$db = RsDataBaseConnect::getInstance('pg://u:p@127.0.0.1:5432/db');
+
+// guard-транзакция: commit при нормальном выходе, rollBack() при исключении (оно пробрасывается дальше) или при `false`
+$db->transaction(function () use ($db) { $db->prepare('UPDATE t SET a = 1')->execute(); });
+
+// именованные savepoint'ы (не зависят от уровня вложенности beginTransaction())
+$db->beginTransaction(); $db->savepoint('sp1'); $db->rollBackTo('sp1'); $db->releaseSavepoint('sp1'); $db->commit();
+
+// классифицированные ошибки: kind (connection|authentication|timeout|transaction|constraint|syntax|bind|type_conversion|sql|internal),
+// code (SQLSTATE / ORA-xxxxx), retryable, connection_lost, transaction_aborted — не нужно парсить текст
+try { $db->prepare('INSERT INTO t VALUES (1)')->execute(); }
+catch (RsDataBaseException $e) { var_dump($db->getErrorInfo()); }
+
+// счётчики на процесс (подключения, реконнекты, неудачные rollback/reset, удалённые слоты, ожидания, таймауты, запросы, строки, время)
+print_r(RsDataBaseConnect::getPoolStats());   // также в phpinfo(); RsDataBaseConnect::resetPoolStats() обнуляет
+```
+
+Паники внутри расширения сообщаются как `Internal error (panic)`, подробности — в stderr (лог php-fpm), но не в тексте исключения. Паника внутри операции драйвера закрывает это соединение вместо возврата в пул.
+
+## Большие выборки и LOB
+
+```php
+// Потоковый SELECT: строки забираются с сервера пачками по мере выборки,
+// миллион строк никогда не лежит в памяти целиком.
+$q = $db->prepare('SELECT id, body FROM big_table WHERE id > :from');
+$q->bindValue(':from', 0);
+$q->executeStreaming(1000);                  // размер пачки
+while (($row = $q->fetchRow()) !== null) { process($row); }
+// fetchRows($n) и fetchAllRows() продолжают чтение через границы пачек;
+// free(), повторный execute или закрытие соединения завершают поток.
+
+// LOB кусками: большие объекты PostgreSQL (колонки oid), Oracle CLOB / NCLOB / BLOB.
+// Запись — в транзакции через SELECT ... FOR UPDATE.
+$lob = $db->prepare('SELECT document FROM docs WHERE id = :id')->bindValue(':id', 7)->fetchLobStream('document');
+while (($chunk = $lob->read(65536)) !== null) { echo $chunk; }   // null в конце
+$lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data); $lob->close();
+```
+
+Коллекции Oracle связываются нативно как nested table / VARRAY, когда `setTdo()` / аргумент `tdo` называет объектный тип Oracle
+(например `'RSDB.NUMBER_TAB_T'`); устаревшие имена `D_CL_ID` / `D_CL_STR` без такого типа остаются списком VARCHAR2 через запятую.
+`TABLE(:ids)` работает в SQL; OUT / IN OUT коллекции не поддерживаются crate `oracle`.
+
+## Тесты
+
+Самодостаточные (нужен только Docker; поднимают PostgreSQL 16 + Oracle 23ai Free + весь набор):
+
+```bash
+cd docker/test
+./run.sh          # unit + smoke (pg, oci8) + PHPT против обеих СУБД
+# утечки памяти (valgrind, Zend allocator выключен): падает на definitely-lost блоках расширения
+docker compose run --rm --no-deps -T test bash docker/test/leak-check.sh
+# ZTS: PHP --enable-zts из исходников + потоки `parallel` — 30 потоков на пул из 4 слотов (FIFO-
+# ожидание, без исчерпания), несколько DSN, смерть потока в транзакции, реконнект после kill сервера,
+# таймауты ожидания, набор PHPT (образ собирается из исходников, первый раз ~10 мин):
+docker compose up -d postgres
+docker compose run --rm --no-deps -T test-zts bash docker/zts/stress.sh
+```
+
+Без Docker (нужны локальные PHP + Rust):
+
+```bash
+cargo test --workspace --all-features        # unit + устойчивость (fuzz-подобные тесты DSN/токенизатора)
+# PHPT (нужен собранный extension + DSN в env):
+# RSDB_DSN='pg://…' php run-tests.php -n -d extension=/path/to/librs_database_connect.so tests/phpt
+```
+
+Подробности: [`docker/test/README.md`](docker/test/README.md).
+
+## Docker / CI
+
+- `docker/test/` — тестовое окружение одной командой: контейнеры PostgreSQL + Oracle и тестовый образ
+- `docker/web/` — playground на nginx + php-fpm: PHP 8.2–8.6, NTS **и** ZTS, одна тестовая страница везде,
+  с запускаемыми примерами запросов (правьте SQL и bind-параметры, жмите кнопку; карточка показывает тот же
+  запрос в виде PHP-кода; `docker/web/public/examples.php`)
+  (`docker/web/up.sh` → http://localhost:8085/php8_3/, ZTS: `/php8_3_zts/`)
+- `docker/zts/` — тестовый образ ZTS (`Dockerfile` + `stress.sh`)
+- `scripts/build.sh` — единый скрипт сборки/упаковки для CI и релизов (`PHP_VERSION`, `PHP_TS`, `TARGET_OS`, `TARGET_ARCH`, `DATABASE_FEATURES`): сборка → проверка загрузки в PHP → список зависимостей через `ldd`/`otool -L` (`DEPS.txt`) → архив + SHA-256
+- `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, комбинации features (postgres / oracle / оба / без); сборка под PHP 8.2+8.6 × NTS/ZTS × Linux/macOS/Windows; smoke PostgreSQL; **docker-стек Oracle + PostgreSQL** (как `run.sh`)
+- `.github/workflows/nightly.yml` — полный docker-стек, ZTS-стресс и проверка утечек под valgrind (`docker/test/leak-check.sh`) по расписанию
+- `.github/workflows/release.yml` — полная матрица 8.2–8.6 через `scripts/build.sh`
+
+## Поддерживаемые типы PostgreSQL
+
+| Тип PostgreSQL | Значение в PHP |
+| --- | --- |
+| `bool` | `bool` |
+| `smallint`/`int`/`bigint`/`oid` | `int` |
+| `real`/`double precision` | `float` |
+| `numeric` | `string` (точный текст, без потери точности) |
+| `text`/`varchar`/`bpchar`/`name`/`"char"`/`json`/`jsonb` | `string` |
+| `bytea` | `string` (сырые байты) |
+| `uuid` | `string` |
+| `date` | `string` `YYYY-MM-DD`; `infinity` / `-infinity` как есть |
+| `timestamp` | `string` `YYYY-MM-DD HH:MM:SS[.ffffff]` (часовой пояс сервера, без зоны); `infinity` / `-infinity` как есть |
+| `timestamptz` | `string` `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` (всегда UTC: бинарный формат — UTC) |
+| `time` | `string` `HH:MM:SS[.ffffff]` |
+| одномерные массивы перечисленного (включая элементы NULL) | `array` (с 1, `NULL` для SQL NULL) |
+| всё остальное (`timetz`, `interval`, многомерные массивы, composite, range, `inet`, `xml`, `bit`, hstore) | только с явным приведением `::text`, иначе ошибка `TypeConversion` |
+
+Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно); `BINARY_FLOAT/DOUBLE` → `float`; `DATE`/timestamps → `string`; `CLOB`/`BLOB` → `string` (до `lob_max_bytes`); OUT `REF CURSOR` → материализованный результат; коллекции — см. Ограничения.
+
+## Ограничения
+
+- Oracle: OUT / IN OUT коллекции не поддерживаются (crate `oracle` не умеет связывать объектные типы OUT); IN-коллекции нативные, если TDO называет тип Oracle.
+- `RsDataBaseLob` — объект с `read()` / `write()` / `seek()` / `eof()`, а не stream-ресурс PHP.
+- `sslmode=verify-ca` / `verify-full` требуют CA (`sslrootcert` или системное хранилище).
+- `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается (`RsDataBaseConnectionException`).
+- `parse_cache_max_bytes` — мягкий лимит (размер записи оценивается: строки SQL + плоская цена на элемент).
+- `session_reset=1` не отменяет Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA` — для строгой изоляции используйте `session_reset=3`.
+- Пока открыт поток или LOB, любой другой оператор на том же соединении завершает его.
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).

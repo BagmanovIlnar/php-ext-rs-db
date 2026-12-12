@@ -107,7 +107,7 @@ Platform: $OS $ARCH
 PHP: $PHP_VERSION $PHP_TS
 Drivers: $FEATURES (Oracle needs the Instant Client at runtime, see DEPS.txt)
 
-1. Copy rs_database_connect.$NATIVE into the PHP extension directory (php-config --extension-dir / php --ini)
+1. Copy the binary into the PHP extension directory (php-config --extension-dir; Windows: php_rs_database_connect.dll)
 2. Enable it: extension=rs_database_connect (ini snippet: $(basename "$INI"))
 3. For Oracle: install the Instant Client and put it on LD_LIBRARY_PATH (macOS: DYLD_LIBRARY_PATH; Windows: PATH)
 4. Restart the SAPI; php -m | grep rs_database_connect
