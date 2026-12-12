@@ -37,7 +37,14 @@ $q = $db->prepare('SELECT inet_client_addr()::text AS ip, now()::date + interval
 - Массивы: PHP-массив → массив любого базового типа (`= ANY(:ids)`, `LIKE ANY(:patterns)`, вставка в `text[]`,
   `int[]`). Вложенные массивы не поддерживаются. Тип `COLLECTION` (и его TDO) — Oracle-термины: на PostgreSQL
   это тот же `ARRAY`, TDO игнорируется, «преобразования» `D_CL_ID → bigint[]` не существует.
-- В блоке `DO` массив объявляется `text[]`; для чисел приводите в самом блоке: `:ids::bigint[]`.
+- Тип элементов массива расширение не угадывает — его задаёт сервер по контексту (колонка, приведение `::int[]`,
+  `::date[]`), а затем парсит литерал: `['1','2']` для `int`-колонки — это `1, 2`; `[1,'a']` — ошибка `22P02`.
+  Без контекста (`SELECT :ids`) параметр остаётся `text` — получите литерал `'{1,2}'` строкой.
+- В блоке `DO` тип переменной известен заранее, поэтому: массив целиком из PHP-`int` → `bigint[]`, любой другой
+  (`string`, `float`, пустой) → `text[]`. Содержимое строк не анализируется: `['007','8']` — это `text[]`.
+  Для остальных типов приводите в блоке: `:ids::date[]`, `:ids::numeric[]`.
+- OUT-массив из блока приходит как `text[]`/`bigint[]` по тому же правилу: элементы `string`, кроме массива
+  из `int`-заглушки (например `$out = [0]`) — тогда `int`.
 - `json` / `jsonb` — обычной строкой с приведением `::jsonb`; `bytea` — сырыми байтами (не hex-строкой).
 - `boolean` — настоящим `bool` PHP.
 
@@ -66,6 +73,17 @@ $q->bind('result_message', $msg, 4000, RsDataBasePrepare::STRING);   // буфе
 $q->bind('result_length', $len, -1, RsDataBasePrepare::INTEGER);
 $q->execute();
 var_dump($msg, $len);                                  // 'ДОКУМЕНТ', 8
+```
+
+```php
+// массивы в блоке: int → bigint[] (без приведения), строки → text[]
+$ids = [1, 2, 3]; $names = ['name 1', 'name 2']; $n = 0; $s = '';
+$q = $db->prepare("BEGIN :n := (SELECT count(*) FROM rsdb_web_demo WHERE id = ANY(:ids) AND name = ANY(:names));
+                          :s := array_to_string(:names, ' + '); END;");
+$q->bindValue('ids', $ids, -1, RsDataBasePrepare::ARRAY)->bindValue('names', $names, -1, RsDataBasePrepare::ARRAY)
+    ->bind('n', $n, -1, RsDataBasePrepare::INTEGER)->bind('s', $s, 4000, RsDataBasePrepare::STRING);
+$q->execute();
+var_dump($n, $s);                                   // 2, 'name 1 + name 2'
 ```
 
 ## Изоляция ошибок как в Oracle: statement_rollback

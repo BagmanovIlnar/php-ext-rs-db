@@ -59,18 +59,37 @@ pub fn build_set_config_batch(keys: &[String], values: &[BindValue]) -> (String,
     (sql, params)
 }
 
-/// PL/pgSQL type for a bind variable from type name (plan section 7).
-pub fn pg_decl_type(type_name: Option<&str>) -> &'static str {
+/// PL/pgSQL type for a block variable (plan section 7).
+///
+/// Scalars follow the declared bind type. An array is `bigint[]` when every
+/// element is a PHP int (NULLs allowed; an empty array is `text[]`), else
+/// `text[]`. The type is taken from the PHP values only and never guessed
+/// from string contents, so `'007'` stays a string.
+pub fn pg_decl_type(type_name: Option<&str>, items: &[BindValue]) -> &'static str {
     match type_name {
         Some("integer") => "bigint",
         Some("float") => "double precision",
         Some("boolean") => "boolean",
         Some("blob") => "bytea",
-        Some("array") | Some("collection") => "text[]",
+        Some("array") | Some("collection") => {
+            if all_ints(items) {
+                "bigint[]"
+            } else {
+                "text[]"
+            }
+        }
         // OUT refcursor portal name is text; FETCH happens after execute.
         Some("cursor") => "text",
         _ => "text",
     }
+}
+
+/// Whether [`pg_decl_type`] declares the array as `bigint[]`.
+pub fn all_ints(items: &[BindValue]) -> bool {
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|i| matches!(i, BindValue::Null | BindValue::Integer(_)))
 }
 
 /// Dollar tag for DO wrapper; must not appear in user SQL.
@@ -82,24 +101,21 @@ pub fn dollar_tag(execution_id: &str) -> String {
 pub fn build_do_wrapper(
     execution_id: &str,
     user_block_sql: &str,
-    bind_count: usize,
-    bind_types: &[Option<String>],
+    decl_types: &[&'static str],
     out_indices: &[usize],
 ) -> String {
     let tag = dollar_tag(execution_id);
     let body = ParsedSql::replace_bare_return_for_pg_wrap(user_block_sql);
     let mut sql = format!("DO ${tag}$\nDECLARE\n");
-    for i in 0..bind_count {
-        let ty = pg_decl_type(bind_types.get(i).and_then(|t| t.as_deref()));
+    for (i, &ty) in decl_types.iter().enumerate() {
         if i > 0 {
             sql.push_str("  ");
         }
         writeln!(sql, "rsdb_v{i} {ty};").unwrap();
     }
     sql.push_str("BEGIN\n");
-    for i in 0..bind_count {
+    for (i, &ty) in decl_types.iter().enumerate() {
         let key = bind_config_key(execution_id, i);
-        let ty = pg_decl_type(bind_types.get(i).and_then(|t| t.as_deref()));
         writeln!(
             sql,
             "  rsdb_v{i} := CASE WHEN left(current_setting('{key}', true), 1) = 'N' THEN NULL \
@@ -165,16 +181,31 @@ mod tests {
 
     #[test]
     fn do_wrapper_contains_tag_and_main() {
-        let w = build_do_wrapper(
-            "0011223344556677",
-            "BEGIN NULL; END;",
-            1,
-            &[Some("integer".into())],
-            &[0],
-        );
+        let w = build_do_wrapper("0011223344556677", "BEGIN NULL; END;", &["bigint"], &[0]);
         assert!(w.contains("$rsdb_0011223344556677$"));
         assert!(w.contains("<<rsdb_main>>"));
-        assert!(w.contains("rsdb_v0"));
+        assert!(w.contains("rsdb_v0 bigint;"));
+    }
+
+    #[test]
+    fn decl_type_follows_php_values_not_string_contents() {
+        let int = |v: i64| BindValue::Integer(v);
+        let s = |v: &str| BindValue::String(v.into());
+        assert_eq!(pg_decl_type(Some("integer"), &[]), "bigint");
+        assert_eq!(
+            pg_decl_type(Some("array"), &[int(1), BindValue::Null]),
+            "bigint[]"
+        );
+        assert_eq!(pg_decl_type(Some("collection"), &[int(1)]), "bigint[]");
+        assert_eq!(pg_decl_type(Some("array"), &[s("1"), s("2")]), "text[]");
+        assert_eq!(pg_decl_type(Some("array"), &[s("007"), s("8")]), "text[]");
+        assert_eq!(pg_decl_type(Some("array"), &[int(1), s("a")]), "text[]");
+        assert_eq!(
+            pg_decl_type(Some("array"), &[BindValue::Float(1.5)]),
+            "text[]"
+        );
+        assert_eq!(pg_decl_type(Some("array"), &[]), "text[]");
+        assert_eq!(pg_decl_type(None, &[]), "text");
     }
 
     #[test]

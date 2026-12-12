@@ -358,12 +358,19 @@ pub fn is_known_bind_type(t: &str) -> bool {
 /// # Example
 ///
 /// ```ignore
-/// assert_eq!(decode_out_payload(Some("42"), "integer")?, BindValue::Integer(42));
-/// assert_eq!(decode_out_payload(None, "string")?, BindValue::Null);
-/// assert_eq!(decode_out_payload(Some("{1,2}"), "array")?,
+/// assert_eq!(decode_out_payload(Some("42"), "integer", false)?, BindValue::Integer(42));
+/// assert_eq!(decode_out_payload(None, "string", false)?, BindValue::Null);
+/// assert_eq!(decode_out_payload(Some("{1,2}"), "array", true)?,
 ///            BindValue::Array(vec![BindValue::Integer(1), BindValue::Integer(2)]));
+/// // `int_elements` is false for a `text[]` variable: `'007'` is not sniffed into `7`
+/// assert_eq!(decode_out_payload(Some("{\"007\",8}"), "array", false)?,
+///            BindValue::Array(vec![BindValue::String("007".into()), BindValue::String("8".into())]));
 /// ```
-pub fn decode_out_payload(payload: Option<&str>, type_name: &str) -> Result<BindValue, Error> {
+pub fn decode_out_payload(
+    payload: Option<&str>,
+    type_name: &str,
+    int_elements: bool,
+) -> Result<BindValue, Error> {
     let Some(text) = payload else {
         return Ok(BindValue::Null);
     };
@@ -390,19 +397,21 @@ pub fn decode_out_payload(payload: Option<&str>, type_name: &str) -> Result<Bind
         }
         bind_type::ARRAY | bind_type::COLLECTION => {
             let items = parse_pg_text_array(text)?;
-            let all_int = items
-                .iter()
-                .all(|i| i.as_ref().map(|s| s.parse::<i64>().is_ok()).unwrap_or(true));
-            Ok(BindValue::Array(
-                items
-                    .into_iter()
-                    .map(|i| match i {
-                        None => BindValue::Null,
-                        Some(s) if all_int => BindValue::Integer(s.parse().unwrap_or(0)),
-                        Some(s) => BindValue::String(s),
-                    })
-                    .collect(),
-            ))
+            let items = items
+                .into_iter()
+                .map(|i| match i {
+                    None => Ok(BindValue::Null),
+                    Some(s) if int_elements => s
+                        .trim()
+                        .parse::<i64>()
+                        .map(BindValue::Integer)
+                        .map_err(|_| {
+                            Error::Bind(format!("OUT array element '{}' is not an integer", s))
+                        }),
+                    Some(s) => Ok(BindValue::String(s)),
+                })
+                .collect::<Result<Vec<BindValue>, Error>>()?;
+            Ok(BindValue::Array(items))
         }
         _ => Ok(BindValue::String(text.to_string())),
     }

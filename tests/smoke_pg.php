@@ -121,6 +121,29 @@ $arr->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::COLLECTION);
 must_true($arr->execute(), $arr->getErrorMessage() ?? 'collection without TDO failed');
 must_true(array_values($arr->fetchRow()['IDS'] ?? []) === [10, 20, 30], 'collection without TDO result');
 
+// DO block: an all-int array is declared bigint[] (plan §7), anything else text[]
+$ids = [1, 2, 3]; $n = 0;
+$blk = $db->prepare('BEGIN :n := (SELECT count(*) FROM smoke_org WHERE id = ANY(:ids)); END;');
+$blk->bindValue('ids', $ids, -1, RsDataBasePrepare::ARRAY)->bind('n', $n, -1, RsDataBasePrepare::INTEGER);
+must_true($blk->execute(), $blk->getErrorMessage() ?? 'block int array failed');
+must_true($n === 3, "block int array: expected 3 rows, got " . var_export($n, true));
+$codes = ['007', '8']; $joined = '';
+$blk = $db->prepare("BEGIN :s := array_to_string(:ids, '|'); END;");
+$blk->bindValue('ids', $codes, -1, RsDataBasePrepare::ARRAY)->bind('s', $joined, 4000, RsDataBasePrepare::STRING);
+must_true($blk->execute(), $blk->getErrorMessage() ?? 'block text array failed');
+must_true($joined === '007|8', "block text array: leading zero lost? got " . var_export($joined, true));
+// OUT array elements follow the declared variable type, never the look of the text
+$out = [];
+$blk = $db->prepare("BEGIN :o := ARRAY['007','8']::text[]; END;");
+$blk->bind('o', $out, -1, RsDataBasePrepare::ARRAY);
+must_true($blk->execute(), $blk->getErrorMessage() ?? 'block OUT text array failed');
+must_true($out === ['007', '8'], "OUT text array sniffed into ints? got " . json_encode($out));
+$out = [0];
+$blk = $db->prepare('BEGIN :o := ARRAY[4,5,6]::bigint[]; END;');
+$blk->bind('o', $out, -1, RsDataBasePrepare::ARRAY);
+must_true($blk->execute(), $blk->getErrorMessage() ?? 'block OUT int array failed');
+must_true($out === [4, 5, 6], "OUT int array: expected [4,5,6], got " . json_encode($out));
+
 $clob = $db->prepare('SELECT length(:body) AS n');
 $clob->bindValue('body', str_repeat('я', 100), -1, RsDataBasePrepare::CLOB);
 must_true($clob->execute(), $clob->getErrorMessage() ?? 'clob failed');

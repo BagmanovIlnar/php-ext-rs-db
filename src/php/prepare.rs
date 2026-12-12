@@ -502,8 +502,16 @@ impl RsDataBasePrepare {
             ));
         }
         let block_sql = substitute_block_placeholders(&parsed.normalized_sql, &parsed.placeholders);
-        let types: Vec<Option<String>> =
-            resolved.iter().map(|r| Some(r.type_name.clone())).collect();
+        let decl_types: Vec<&'static str> = resolved
+            .iter()
+            .map(|r| {
+                let items: &[BindValue] = match &r.value {
+                    BindValue::Array(items) | BindValue::Collection { items, .. } => items,
+                    _ => &[],
+                };
+                pg_block::pg_decl_type(Some(&r.type_name), items)
+            })
+            .collect();
         let out_indices: Vec<usize> = resolved
             .iter()
             .enumerate()
@@ -514,8 +522,7 @@ impl RsDataBasePrepare {
             .map(|i| pg_block::bind_config_key(&exec_id, i))
             .collect();
         let values: Vec<BindValue> = resolved.iter().map(|r| r.value.clone()).collect();
-        let do_sql =
-            pg_block::build_do_wrapper(&exec_id, &block_sql, resolved.len(), &types, &out_indices);
+        let do_sql = pg_block::build_do_wrapper(&exec_id, &block_sql, &decl_types, &out_indices);
         let out_keys: Vec<String> = out_indices.iter().map(|&i| keys[i].clone()).collect();
 
         let payloads: Vec<Option<String>> = run_on_connection(&self.state, |c| {
@@ -537,7 +544,16 @@ impl RsDataBasePrepare {
         let mut out_values = Vec::new();
         for (k, &idx) in out_indices.iter().enumerate() {
             let payload = payloads.get(k).and_then(|p| p.as_deref());
-            out_values.push((idx, decode_out_payload(payload, &resolved[idx].type_name)?));
+            // Elements follow the declared variable type (`bigint[]` → int), never
+            // the look of the text: a text[] of `'007'` stays `'007'`.
+            let int_elems = pg_block::all_ints(match &resolved[idx].value {
+                BindValue::Array(items) | BindValue::Collection { items, .. } => items,
+                _ => &[],
+            });
+            out_values.push((
+                idx,
+                decode_out_payload(payload, &resolved[idx].type_name, int_elems)?,
+            ));
         }
         Ok(RunOutput {
             outcome: ExecuteOutcome::empty_ok(0),

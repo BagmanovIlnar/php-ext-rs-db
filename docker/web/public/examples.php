@@ -111,6 +111,12 @@ return [
         'sql' => "BEGIN\n    :result_message := upper(:source_message);\n    :result_length := length(:result_message);\nEND;",
         'binds' => ['source_message' => ['v' => 'документ', 'type' => 'string'], 'result_message' => ['v' => '', 'type' => 'string'], 'result_length' => ['v' => '0', 'type' => 'integer']],
     ],
+    'pg-block-array' => [
+        'driver' => 'pg', 'title' => 'PL/pgSQL блок с массивами: int → bigint[], строки → text[]',
+        'note' => 'Тип массива в блоке берётся из значений PHP, а не из содержимого строк: все элементы int → `bigint[]` (приведение не нужно), иначе `text[]`. Для остальных типов пишите в блоке `:ids::date[]`.',
+        'sql' => "BEGIN\n    :n := (SELECT count(*) FROM rsdb_web_demo WHERE id = ANY(:ids) AND name = ANY(:names));\n    :s := array_to_string(:names, ' + ');\nEND;",
+        'binds' => ['ids' => ['v' => '[1,2,3]', 'type' => 'array'], 'names' => ['v' => '["name 1", "name 2"]', 'type' => 'array'], 'n' => ['v' => '0', 'type' => 'integer'], 's' => ['v' => '', 'type' => 'string']],
+    ],
     'pg-jsonb' => [
         'driver' => 'pg', 'title' => 'jsonb: параметр → ::jsonb',
         'sql' => 'SELECT (:doc::jsonb ->> \'name\') AS name, jsonb_array_length(:doc::jsonb -> \'tags\') AS tags, (:doc::jsonb -> \'price\')::numeric * 2 AS double_price',

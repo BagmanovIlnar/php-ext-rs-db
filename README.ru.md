@@ -291,7 +291,7 @@ $lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data)
 Коллекции Oracle связываются нативно как nested table / VARRAY, когда `setTdo()` / аргумент `tdo` называет объектный тип Oracle
 (например `'RSDB.NUMBER_TAB_T'`); устаревшие имена `D_CL_ID` / `D_CL_STR` без такого типа остаются списком VARCHAR2 через запятую.
 `TABLE(:ids)` работает в SQL; OUT / IN OUT коллекции не поддерживаются crate `oracle`.
-В PostgreSQL нет TDO: там `COLLECTION` — синоним `ARRAY` (`$tdo` игнорируется), тип элементов задаёт контекст SQL — `id = ANY(:ids)`, `:ids::bigint[]`.
+В PostgreSQL нет TDO: там `COLLECTION` — синоним `ARRAY` (`$tdo` игнорируется), тип элементов задаёт контекст SQL — `id = ANY(:ids)`, `:ids::bigint[]`. В блоке `DO` тип массива берётся из значений PHP: все элементы `int` → `bigint[]`, иначе `text[]` (для остальных типов приводите в блоке); содержимое строк не анализируется — `'007'` остаётся строкой.
 
 ## Тесты
 
