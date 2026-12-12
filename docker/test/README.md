@@ -41,7 +41,9 @@ runnable query examples (`docker/web/public/examples.php`): every card is a quer
 (scalars, arrays, collections, OUT binds, ref cursors, blocks, streaming, DML … RETURNING,
 classified errors, `access_mode=ro`, LOBs, savepoints) — edit the SQL and the values, press
 «Выполнить», the result / `getErrorInfo()` / OUT values appear under the card. Writes run in a
-transaction that is rolled back.
+transaction that is rolled back. Every card also shows the equivalent PHP code (`getInstance`,
+`prepare`, `bind` / `bindValue`, `execute`, `getErrorInfo()`, fetch), regenerated as you edit.
+The page is split into tabs (`#tab-pg`, `#tab-ora`, `#tab-check-pg`, `#tab-check-ora`, `#tab-state`).
 
 ```bash
 docker/web/up.sh                 # build (~1–2 min per variant after the first) + start

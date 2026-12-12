@@ -108,7 +108,7 @@ return [
         'driver' => 'pg', 'title' => 'PL/pgSQL блок с IN и OUT параметрами',
         'note' => 'Блок оборачивается в DO; OUT-значения возвращаются через set_config().',
         'sql' => "BEGIN\n    :result_message := upper(:source_message);\n    :result_length := length(:result_message);\nEND;",
-        'binds' => ['source_message' => ['v' => '"документ"', 'type' => 'string'], 'result_message' => ['v' => 'null', 'type' => 'string'], 'result_length' => ['v' => '0', 'type' => 'integer']],
+        'binds' => ['source_message' => ['v' => 'документ', 'type' => 'string'], 'result_message' => ['v' => '', 'type' => 'string'], 'result_length' => ['v' => '0', 'type' => 'integer']],
     ],
     'pg-jsonb' => [
         'driver' => 'pg', 'title' => 'jsonb: параметр → ::jsonb',
@@ -223,7 +223,7 @@ return [
         'driver' => 'oci8', 'title' => 'INSERT … RETURNING … INTO :out_id, :out_name',
         'note' => 'OUT-бинды по ссылке; значения появятся в таблице «Бинды после execute». Откатывается.',
         'sql' => 'INSERT INTO rsdb_web_demo (id, name, price, active, created) VALUES (:id, :name, :price, :active, SYSDATE) RETURNING id, name INTO :out_id, :out_name',
-        'binds' => ['id' => '100', 'name' => '"new"', 'price' => '"9.99"', 'active' => '0', 'out_id' => ['v' => '0', 'type' => 'integer'], 'out_name' => ['v' => 'null', 'type' => 'string']],
+        'binds' => ['id' => '100', 'name' => '"new"', 'price' => '"9.99"', 'active' => '0', 'out_id' => ['v' => '0', 'type' => 'integer'], 'out_name' => ['v' => '', 'type' => 'string']],
     ],
     'ora-merge' => [
         'driver' => 'oci8', 'title' => 'MERGE (upsert)',
@@ -257,17 +257,17 @@ WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)',
     'ora-plsql' => [
         'driver' => 'oci8', 'title' => 'PL/SQL блок с IN и OUT параметрами',
         'sql' => 'BEGIN :result_message := upper(:source_message); :result_length := length(:result_message); END;',
-        'binds' => ['source_message' => ['v' => '"документ"', 'type' => 'string'], 'result_message' => ['v' => 'null', 'type' => 'string'], 'result_length' => ['v' => '0', 'type' => 'integer']],
+        'binds' => ['source_message' => ['v' => 'документ', 'type' => 'string'], 'result_message' => ['v' => '', 'type' => 'string'], 'result_length' => ['v' => '0', 'type' => 'integer']],
     ],
     'ora-clob' => [
         'driver' => 'oci8', 'title' => 'CLOB-бинд: длинный текст параметром',
         'sql' => 'SELECT length(:c) AS chars, substr(:c, 1, 11) AS head, dbms_lob.getlength(:c) AS bytes FROM dual',
-        'binds' => ['c' => ['v' => json_encode(str_repeat('Съешь ещё этих мягких французских булок, да выпей чаю. ', 40), JSON_UNESCAPED_UNICODE), 'type' => 'clob']],
+        'binds' => ['c' => ['v' => str_repeat('Съешь ещё этих мягких французских булок, да выпей чаю. ', 40), 'type' => 'clob']],
     ],
     'ora-blob' => [
         'driver' => 'oci8', 'title' => 'BLOB-бинд: сырые байты',
         'sql' => 'SELECT dbms_lob.getlength(:b) AS len, rawtohex(dbms_lob.substr(:b, 5, 1)) AS head FROM dual',
-        'binds' => ['b' => ['v' => '"hello"', 'type' => 'blob']],
+        'binds' => ['b' => ['v' => 'hello', 'type' => 'blob']],
     ],
     'ora-stream' => [
         'driver' => 'oci8', 'title' => 'executeStreaming(3): строки пачками',

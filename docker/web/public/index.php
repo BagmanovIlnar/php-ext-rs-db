@@ -270,13 +270,21 @@ header{display:flex;flex-wrap:wrap;gap:16px;align-items:baseline;margin:16px 0 4
 h1{font-size:20px;margin:0}h2{font-size:16px;margin:0 0 8px;color:#88c0d0}
 nav a{display:inline-block;margin:0 6px 6px 0;padding:3px 9px;border:1px solid #3b4252;border-radius:4px;color:#88c0d0;text-decoration:none}
 nav a.on{background:#3b4252;color:#eceff4;font-weight:600}
-section{background:#1b222b;border:1px solid #2e3440;border-radius:6px;padding:12px 16px;margin:14px 0}
+/* tabs: radio + label + panel are siblings; the panel is shown by `input:checked ~ #panel` */
+.tabs>input{position:absolute;opacity:0;pointer-events:none}
+.tabs>label{display:inline-block;margin:14px 4px -1px 0;padding:7px 16px;border:1px solid #2e3440;border-bottom:none;border-radius:6px 6px 0 0;background:#161c24;color:#88c0d0;cursor:pointer;user-select:none}
+.tabs>input:checked+label{background:#1b222b;color:#eceff4;font-weight:600}
+.tabs>input:focus-visible+label{outline:2px solid #88c0d0;outline-offset:-2px}
+.tabs>.panel{display:none;background:#1b222b;border:1px solid #2e3440;border-radius:6px;padding:4px 16px 12px;min-height:200px}
+.tabs>#tab-pg:checked~#panel-pg,.tabs>#tab-ora:checked~#panel-ora,.tabs>#tab-check-pg:checked~#panel-check-pg,
+.tabs>#tab-check-ora:checked~#panel-check-ora,.tabs>#tab-state:checked~#panel-state{display:block}
+section{margin:14px 0}
 table{border-collapse:collapse;margin:6px 0}
 td,th{border:1px solid #2e3440;padding:3px 10px;text-align:left;vertical-align:top;font-family:ui-monospace,Menlo,monospace;font-size:13px}
 th{color:#88c0d0;font-weight:600}
 code{color:#a3be8c}.err{color:#bf616a}.ok{color:#a3be8c}
 h3{font-size:14px;margin:18px 0 8px;color:#eceff4}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(560px,1fr));gap:12px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(620px,1fr));gap:12px}
 details.ex{background:#161c24;border:1px solid #2e3440;border-radius:6px;padding:0}
 details.ex>summary{cursor:pointer;padding:9px 14px;font-weight:600}
 details.ex .body{padding:0 14px 12px}
@@ -294,13 +302,17 @@ details.ex .body{padding:0 14px 12px}
 .ex button:disabled{opacity:.5;cursor:wait}
 .ex button.add,.ex button.del{background:transparent;font-weight:400;padding:2px 8px}
 .opts{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
-.opts label{display:flex;align-items:center;gap:4px;margin:0}
+.opts label{display:flex;align-items:center;gap:4px;margin:0;white-space:nowrap}
 .opts input[type=number]{width:64px}.opts input[name=opts]{width:170px}
 .out{margin-top:10px}
 .out .hd{color:#a3be8c;margin-bottom:6px}
 .out .hd.warn{color:#ebcb8b}
 .ex pre.code{background:#0f1419;border:1px solid #2e3440;border-radius:4px;padding:8px 10px;margin:8px 0;overflow:auto;font:12.5px ui-monospace,Menlo,monospace;color:#d8dee9;line-height:1.4}
 .out table{margin:4px 0 8px}
+details.php>summary{cursor:pointer;color:#88c0d0;font-size:13px;margin-top:12px;user-select:none}
+details.php>summary::before{content:'▸'}
+details.php[open]>summary::before{content:'▾'}
+details.php pre.code{white-space:pre-wrap;overflow-wrap:anywhere}
 </style>
 <script>
 // Examples runner: POST ?run=1 with the card's SQL and binds, render the JSON answer.
@@ -344,16 +356,74 @@ function card2body(card) {
     });
     return body;
 }
+// The PHP for a card: the same calls the runner makes (run_example() in index.php).
+const phpStr = s => "'" + s.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
+const phpArr = a => '[' + a.map(v => Array.isArray(v) ? phpArr(v) : typeof v === 'string' ? phpStr(v) : String(v)).join(', ') + ']';
+const phpVal = (type, raw) => {            // mirrors bind_value() in index.php
+    let j; try { j = JSON.parse(raw); } catch { j = undefined; }
+    switch (type) {
+        case 'integer': return String(Math.trunc(+raw) || 0);
+        case 'float': return String(+raw).includes('.') ? String(+raw) : (+raw).toFixed(1);
+        case 'boolean': return typeof j === 'boolean' ? String(j) : /^(true|1|yes|on)$/i.test(raw.trim()) ? 'true' : 'false';
+        case 'null': case 'cursor': return 'null';
+        case 'array': case 'collection': return Array.isArray(j) ? phpArr(j) : phpArr(raw.split(',').map(s => s.trim()));
+        case 'auto': return j === null ? 'null' : j !== undefined && typeof j !== 'object' ? (typeof j === 'string' ? phpStr(j) : String(j)) : phpStr(raw);
+        default: return phpStr(raw);      // string, clob, blob
+    }
+};
+function phpSnippet(card) {
+    const b = card2body(card);
+    const opts = b.opts.trim();
+    const dsn = card.dataset.dsn + (opts ? (card.dataset.dsn.includes('?') ? '&' : '?') + opts : '');
+    const first = b.sql.replace(/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '');
+    const plsql = /^(DECLARE|BEGIN)\b/i.test(first), into = /\sINTO\s*:/i.test(b.sql), returning = /\bRETURNING\b/i.test(b.sql);
+    const out = plsql || into;             // by reference where OUT values are possible
+    const outNames = new Set([...b.sql.matchAll(/:(\w+)\s*:=/g)].map(m => m[1]));
+    for (const m of b.sql.matchAll(/\bINTO\s+(:\w+\s*,?\s*)+/gi)) for (const n of m[1].matchAll(/:(\w+)/g)) outNames.add(n[1]);   // RETURNING … INTO :a, :b
+    const writes = /^(INSERT|UPDATE|DELETE|MERGE)\b/i.test(first), select = /^(SELECT|WITH)\b/i.test(first);
+    const L = [dsn.length > 40 ? `$db = RsDataBaseConnect::getInstance(\n    ${phpStr(dsn)}, true);` : `$db = RsDataBaseConnect::getInstance(${phpStr(dsn)}, true);`];
+    if (b.tx) L.push('$db->beginTransaction();');
+    L.push(b.sql.includes('\n') || b.sql.length > 64 ? `$st = $db->prepare(<<<'SQL'\n${b.sql.replace(/\s+$/, '')}\nSQL);` : `$st = $db->prepare(${phpStr(b.sql)});`);
+    // [code, comment] pairs; the comments of the block are aligned to one column
+    const B = [];
+    for (const [name, x] of Object.entries(b.binds)) {
+        const type = x.type === 'auto' ? '' : x.type;
+        if (type === 'cursor') B.push([`$${name} = null;`, ''], [`$st->bind('${name}', $${name}, -1, 'cursor');`, 'OUT: объект RsDataBaseCursor']);
+        else if (out) B.push([`$${name} = ${phpVal(x.type, x.v)};`, ''], [`$st->bind('${name}', $${name}${type ? `, -1, '${type}'` : ''});`, outNames.has(name) ? 'OUT: значение после execute()' : 'по ссылке (есть OUT)']);
+        else B.push([`$st->bindValue('${name}', ${phpVal(x.type, x.v)}${type ? `, -1, '${type}'` : ''}${type === 'collection' && x.tdo.trim() ? `, ${phpStr(x.tdo.trim())}` : ''});`, '']);
+    }
+    // a comment after the code, aligned; a long line gets the comment above it
+    const w = Math.max(0, ...B.filter(([c, cm]) => cm && c.length <= 50).map(([c]) => c.length));
+    L.push(...B.flatMap(([c, cm]) => !cm ? [c] : c.length > 50 ? ['// ' + cm, c] : [c.padEnd(w + 4) + '// ' + cm]));
+    const binds = Object.entries(b.binds);
+    const ex = b.stream > 0 ? `executeStreaming(${b.stream})` : 'execute()';
+    L.push(`if (!$st->${ex}) {                  // false + классификация, не исключение`,
+        `    $info = $st->getErrorInfo();  // kind, code, retryable, connection_lost…`,
+        `    throw new RuntimeException($st->getErrorMessage() ?? '${ex}');`,
+        `}`);
+    if (b.stream > 0) L.push(`while (($chunk = $st->fetchRows(${b.stream})) !== []) {    // пачки, не вся выборка`, '    // …', '}');
+    else if (writes && !returning) L.push(`$affected = $st->getAffectedRows();`);
+    else if (select) L.push('foreach ($st->fetchAllRows() as $row) {', '    // …', '}');
+    const outVars = binds.filter(([name, x]) => x.type !== 'cursor' && outNames.has(name)).map(([name]) => '$' + name);
+    if (out && outVars.length) L.push(`// OUT-значения после execute(): ${outVars.join(', ')}`);
+    for (const [name, x] of binds) if (x.type === 'cursor') L.push('// строки REF CURSOR', `foreach ($${name}->fetchAllRows() as $row) {`, '    // …', '}');
+    if (b.tx) L.push(`$db->rollBack();`);
+    else if (writes) L.push('// autocommit выключен: запись не подтверждена');
+    return L.join('\n');
+}
+const refreshPhp = card => { const pre = card.querySelector('details.php pre'); if (pre) pre.textContent = phpSnippet(card); };
+document.addEventListener('input', e => { const c = e.target.closest('.ex'); if (c) refreshPhp(c); });
 document.addEventListener('click', e => {
     const btn = e.target.closest('.ex button');
     if (!btn) return;
     const card = btn.closest('.ex');
-    if (btn.classList.contains('del')) { btn.closest('.bind').remove(); return; }
+    if (btn.classList.contains('del')) { btn.closest('.bind').remove(); refreshPhp(card); return; }
     if (btn.classList.contains('add')) {
         const row = card.querySelector('.bind.tpl').cloneNode(true);
         row.hidden = false;
         card.querySelector('button.add').before(row);
         row.querySelector('input').focus();
+        refreshPhp(card);
         return;
     }
     if (!btn.classList.contains('run')) return;
@@ -366,7 +436,14 @@ document.addEventListener('click', e => {
         .finally(() => { btn.disabled = false; });
 });
 document.addEventListener('change', e => {
+    const card = e.target.closest('.ex');
     if (e.target.matches('.ex select[name=btype]')) e.target.closest('.bind').querySelector('[name=btdo]').hidden = e.target.value !== 'collection';
+    if (card) refreshPhp(card);
+    if (e.target.matches('.tabs>input')) history.replaceState(null, '', '#' + e.target.id);
+});
+addEventListener('DOMContentLoaded', () => {
+    if (location.hash) { const t = document.getElementById(location.hash.slice(1)); if (t && t.matches('.tabs>input')) t.checked = true; }
+    document.querySelectorAll('details.ex').forEach(refreshPhp);
 });
 </script>
 </head>
@@ -388,6 +465,7 @@ document.addEventListener('change', e => {
 </body></html>
 <?php exit; endif; ?>
 
+<?php ob_start(); // rendered before the tests run, shown in the «Состояние» tab (the last panel) ?>
 <?php check('Расширение и INI', function () {
     table([
         'phpversion' => phpversion('rs_database_connect') ?: '(не задана)',
@@ -411,19 +489,24 @@ document.addEventListener('change', e => {
         rows($list);
     }
 }); ?>
+<?php $stateBefore = ob_get_clean(); ?>
 
 <?php $custom = ['sql' => '', 'binds' => [], 'title' => 'Свой запрос с биндами'];
-$catalogue = array_merge($examples, ['pg-custom' => ['driver' => 'pg'] + $custom, 'ora-custom' => ['driver' => 'oci8'] + $custom]); ?>
-<section id="examples">
-<h2>Примеры запросов</h2>
-<p class="note">Каждая карточка — запрос с биндами: SQL и значения можно править, кнопка «Выполнить» отправляет его в контейнер этой версии PHP (<code>POST ?run=1</code>) и показывает результат, классифицированную ошибку (<code>getErrorInfo()</code>) и OUT-значения биндов. Значение — JSON-скаляр (<code>1</code>, <code>1.5</code>, <code>true</code>, <code>null</code>, <code>"текст"</code>); всё остальное, включая JSON-текст, — строка как есть; тип <code>array</code> / <code>collection</code> принимает <code>[1,2,3]</code> или список через запятую. Запросы с записью выполняются в транзакции и откатываются. Демо-таблица <code>rsdb_web_demo</code> (5 строк) создаётся при загрузке страницы.</p>
+$catalogue = array_merge($examples, ['pg-custom' => ['driver' => 'pg'] + $custom, 'ora-custom' => ['driver' => 'oci8'] + $custom]);
+$tabs = ['tab-pg' => 'Примеры · PostgreSQL', 'tab-ora' => 'Примеры · Oracle', 'tab-check-pg' => 'Проверка PostgreSQL', 'tab-check-ora' => 'Проверка Oracle', 'tab-state' => 'Состояние (INI, пул)']; ?>
+<div class="tabs">
+<?php $i = 0; foreach ($tabs as $tab => $label): ?>
+<input type="radio" name="tab" id="<?= h($tab) ?>"<?= $i++ === 0 ? ' checked' : '' ?>><label for="<?= h($tab) ?>"><?= h($label) ?></label>
+<?php endforeach; ?>
+<?php $note = '<p class="note">Каждая карточка — запрос с биндами: SQL и значения можно править, кнопка «Выполнить» отправляет его в контейнер этой версии PHP (<code>POST ?run=1</code>) и показывает результат, классифицированную ошибку (<code>getErrorInfo()</code>) и OUT-значения биндов. Значение — JSON-скаляр (<code>1</code>, <code>1.5</code>, <code>true</code>, <code>null</code>, <code>"текст"</code>); всё остальное, включая JSON-текст, — строка как есть; тип <code>array</code> / <code>collection</code> принимает <code>[1,2,3]</code> или список через запятую. Запросы с записью выполняются в транзакции и откатываются. Демо-таблица <code>rsdb_web_demo</code> (5 строк) создаётся при загрузке страницы.</p>'; ?>
 <?php foreach (['pg' => 'PostgreSQL', 'oci8' => 'Oracle'] as $drv => $label): ?>
-<h3><?= h($label) ?></h3>
+<div class="panel" id="panel-<?= $drv === 'pg' ? 'pg' : 'ora' ?>">
+<?= $note ?>
 <div class="cards">
 <?php foreach ($catalogue as $id => $ex): if ($ex['driver'] !== $drv) {
     continue;
 } ?>
-<details class="ex" id="ex-<?= h($id) ?>" data-driver="<?= h($drv) ?>">
+<details class="ex" id="ex-<?= h($id) ?>" data-driver="<?= h($drv) ?>" data-dsn="<?= h($drv === 'pg' ? $pgDsn : $oraDsn) ?>">
 <summary><span class="chip"><?= h($label) ?></span><?= h($ex['title']) ?></summary>
 <div class="body">
 <?php if (!empty($ex['note'])): ?><p class="note"><?= h($ex['note']) ?></p><?php endif; ?>
@@ -454,15 +537,17 @@ $catalogue = array_merge($examples, ['pg-custom' => ['driver' => 'pg'] + $custom
 <label>DSN-опции <input name="opts" value="<?= h($ex['opts'] ?? '') ?>" placeholder="access_mode=ro" spellcheck="false"></label>
 <button class="run">▶ Выполнить</button>
 </div>
+<details class="php" open><summary>PHP-код — то же самое на PHP</summary><pre class="code"></pre></details>
 <?php endif; ?>
 <div class="out" hidden></div>
 </div>
 </details>
 <?php endforeach; ?>
 </div>
+</div>
 <?php endforeach; ?>
-</section>
 
+<div class="panel" id="panel-check-pg">
 <?php check('PostgreSQL · ' . $masked($pgDsn), function () use ($pgDsn, $first) {
     $db = RsDataBaseConnect::getInstance($pgDsn, true);
     demo_pg($db);
@@ -538,7 +623,9 @@ $catalogue = array_merge($examples, ['pg-custom' => ['driver' => 'pg'] + $custom
     $lob->close();
     $db->rollBack();
 }); ?>
+</div>
 
+<div class="panel" id="panel-check-ora">
 <?php check('Oracle · ' . $masked($oraDsn), function () use ($oraDsn, $first) {
     $db = RsDataBaseConnect::getInstance($oraDsn, true);
     demo_oracle($db);
@@ -604,7 +691,10 @@ $catalogue = array_merge($examples, ['pg-custom' => ['driver' => 'pg'] + $custom
     $lob->close();
     $db->rollBack();
 }); ?>
+</div>
 
+<div class="panel" id="panel-state">
+<?= $stateBefore ?>
 <section><h2>Соединения после тестов</h2>
 <?php $list = RsDataBaseConnect::getConnections();
 echo '<p>Слотов: ', count($list), ' (lease освобождается в RSHUTDOWN, соединение остаётся в пуле процесса)</p>';
@@ -612,5 +702,7 @@ if ($list) {
     rows($list);
 } ?>
 </section>
+</div>
+</div>
 </body>
 </html>
