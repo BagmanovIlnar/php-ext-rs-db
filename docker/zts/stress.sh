@@ -21,6 +21,7 @@ if getent hosts oracle >/dev/null; then # Oracle phase: LOB locators across thre
   RSDB_DSN=oci8://rsdb:rsdb@oracle:1521/FREEPDB1:dedicated php "${INI[@]}" tests/stress_zts.php
 fi
 echo '== PHPT suite on ZTS =='
+export RSDB_STUB="${RSDB_STUB:-/src/stubs/rs_database_connect.stub.php}"   # 007_stub_sync.phpt: skipped without it
 RT=/tmp/run-tests.php
 PHP_BRANCH="PHP-$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
 curl -fsSL --max-time 30 "https://raw.githubusercontent.com/php/php-src/${PHP_BRANCH}/run-tests.php" -o "$RT" \
