@@ -121,12 +121,14 @@ $arr->bindValue('ids', [10, 20, 30], -1, RsDataBasePrepare::COLLECTION);
 must_true($arr->execute(), $arr->getErrorMessage() ?? 'collection without TDO failed');
 must_true(array_values($arr->fetchRow()['IDS'] ?? []) === [10, 20, 30], 'collection without TDO result');
 
-// DO block: an all-int array is declared bigint[] (plan §7), anything else text[]
-$ids = [1, 2, 3]; $n = 0;
+// DO block: an all-int array is declared bigint[] (plan §7), anything else text[].
+// Only the row inserted above can match (0 / -1 never exist in a serial column), so the
+// test does not depend on what earlier runs left in the table.
+$ids = [$newId, 0, -1]; $n = 0;
 $blk = $db->prepare('BEGIN :n := (SELECT count(*) FROM smoke_org WHERE id = ANY(:ids)); END;');
 $blk->bindValue('ids', $ids, -1, RsDataBasePrepare::ARRAY)->bind('n', $n, -1, RsDataBasePrepare::INTEGER);
 must_true($blk->execute(), $blk->getErrorMessage() ?? 'block int array failed');
-must_true($n === 3, "block int array: expected 3 rows, got " . var_export($n, true));
+must_true($n === 1, "block int array: expected 1 row, got " . var_export($n, true));
 $codes = ['007', '8']; $joined = '';
 $blk = $db->prepare("BEGIN :s := array_to_string(:ids, '|'); END;");
 $blk->bindValue('ids', $codes, -1, RsDataBasePrepare::ARRAY)->bind('s', $joined, 4000, RsDataBasePrepare::STRING);
