@@ -79,7 +79,16 @@ must_true($blk->execute() && $db->getTransactionLevel() === 1, 'level after a bl
 for ($i = 0; $i < 25; $i++) {
     must_true((int) q1($db, "SELECT $i AS x") === $i, "statement cache churn at $i");
 }
-must_true(q1($db, 'SELECT 42 AS x') === 42, 'statement after DEALLOCATE ALL');
+must_true(q1($db, 'SELECT 42 AS x') === 42, 'statement after cache churn');
+// ...and an evicted statement is deallocated on the server when its last handle is dropped:
+// 30 distinct statements through a 20-entry cache leave at most the 20 cached ones (+ this count)
+$c = RsDataBaseConnect::getNewInstance($dsn, false);
+for ($i = 0; $i < 30; $i++) {
+    q1($c, "SELECT $i AS x");
+}
+$n = q1($c, 'SELECT count(*) FROM pg_prepared_statements');
+$c->close();
+must_true($n <= 21, 'evicted statements are deallocated on the server: ' . $n . ' left');
 
 $sel = $db->prepare('SELECT id, name, active FROM smoke_org WHERE id = :id');
 $sel->bindValue('id', $newId, -1, RsDataBasePrepare::INTEGER);

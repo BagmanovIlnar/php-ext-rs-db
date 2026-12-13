@@ -131,7 +131,7 @@ Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse 
 | `parse_cache_max_bytes` | `4194304` | Soft memory limit of the parse cache (4 MiB). |
 | `parse_cache_max_sql_bytes` | `65536` | SQL texts longer than this are parsed but never cached. |
 | `lob_max_bytes` | `16777216` | Max bytes when a `CLOB` / `BLOB` / large object is read **as a whole** into a string (16 MiB). Larger values need `fetchLobStream()` with chunked `read()`. Oracle CLOB / NCLOB / BLOB (columns and OUT binds) are checked by the locator **before** any data is read, so the limit also bounds the memory; legacy `LONG` / `LONG RAW` columns and PostgreSQL `bytea` are transferred with the row regardless. |
-| `stmt_cache_size` | `20` | Server-side statement cache entries per connection (Oracle ODPI-C / PostgreSQL prepared statements). `0` disables reuse (PostgreSQL: the server-side statements are still reclaimed with `DEALLOCATE ALL` every 64 preparations). |
+| `stmt_cache_size` | `20` | Server-side statement cache entries per connection (Oracle ODPI-C / PostgreSQL prepared statements). `0` disables reuse (nothing accumulates on the server: a statement no longer cached is deallocated at once). |
 
 Recommended production INI:
 

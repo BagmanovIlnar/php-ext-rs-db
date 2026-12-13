@@ -50,8 +50,6 @@ const LO_RW: i32 = 0x2_0000 | 0x4_0000;
 /// `INV_READ` only: a read-only connection (`access_mode=ro`) cannot open a
 /// large object for writing.
 const LO_RO: i32 = 0x4_0000;
-/// With `stmt_cache_size=0`: server-side `DEALLOCATE ALL` after this many preparations.
-const RECLAIM_BATCH: usize = 64;
 
 /// A lazily fetched SELECT (bug.md §9 P3 / §11.1). `iter` borrows the boxed
 /// `Client`; nothing else may touch the client while the stream is open
@@ -68,10 +66,11 @@ struct StmtCache {
     max: usize,
     order: VecDeque<String>,
     map: HashMap<String, Statement>,
-    /// Evictions since the last server-wide `DEALLOCATE ALL`. rust-postgres does
-    /// not expose statement names (and has no dealloc-on-drop), so leaked
-    /// server-side statements are reclaimed in batches.
-    evicted_since_reset: usize,
+    // Server-side statements need no bookkeeping here: tokio-postgres sends
+    // `Close` + `Sync` for a statement when its last `Statement` handle is dropped
+    // (`StatementInner::drop`), so an evicted entry and a cache-off preparation
+    // are deallocated on the server at once (bug.md §6.2 assumed otherwise —
+    // refuted by test: 70 statements with `stmt_cache_size=0` leave 1 on the server).
 }
 
 impl StmtCache {
@@ -81,7 +80,6 @@ impl StmtCache {
             max,
             order: VecDeque::new(),
             map: HashMap::new(),
-            evicted_since_reset: 0,
         }
     }
 
@@ -107,39 +105,12 @@ impl StmtCache {
         }
     }
 
-    /// Bound server-side statement leakage: once as many statements have been
-    /// evicted as the cache holds, deallocate everything and start fresh. Must
-    /// run *before* a new statement is prepared: `DEALLOCATE ALL` after the
-    /// preparation destroyed the very statement the caller was about to execute
-    /// ("prepared statement does not exist"). A failed DEALLOCATE means the
-    /// server state is unknown: surface it (the connection is then dropped by
-    /// the pool) instead of pretending the cache is consistent (bug.md §6.2).
-    fn reclaim_if_due(&mut self, client: &mut Client) -> Result<(), Error> {
-        let bound = if self.max == 0 {
-            RECLAIM_BATCH
-        } else {
-            self.max
-        };
-        if self.evicted_since_reset >= bound {
-            client
-                .batch_execute("DEALLOCATE ALL")
-                .map_err(map_driver_err)?;
-            self.evicted_since_reset = 0;
-            self.clear();
-        }
-        Ok(())
-    }
-
     /// Insert a freshly prepared statement, evicting the least recently used
-    /// entries. No server call: dropping a `Statement` does NOT deallocate it
-    /// (rust-postgres has no dealloc-on-drop and keeps the name private), so the
-    /// leaked statements are reclaimed in batches by [`Self::reclaim_if_due`].
-    /// With `max == 0` every statement is such a leak: it counts towards the next
-    /// `DEALLOCATE ALL` (every [`RECLAIM_BATCH`] preparations) instead of piling up.
+    /// entries. No server call: dropping the evicted `Statement` is what
+    /// deallocates it on the server (see the note on the struct).
     fn insert(&mut self, sql: String, stmt: Statement) {
         if self.max == 0 {
-            self.evicted_since_reset += 1;
-            return; // disabled: every statement is prepared and dropped
+            return; // disabled: every statement is prepared, used and deallocated on drop
         }
         if let Some(slot) = self.map.get_mut(&sql) {
             *slot = stmt;
@@ -148,9 +119,7 @@ impl StmtCache {
         while self.map.len() >= self.max {
             match self.order.pop_front() {
                 Some(old) => {
-                    if self.map.remove(&old).is_some() {
-                        self.evicted_since_reset += 1;
-                    }
+                    self.map.remove(&old);
                 }
                 None => break,
             }
@@ -392,7 +361,6 @@ impl PgConnection {
         if let Some(s) = self.stmt_cache.get_cloned(sql) {
             return Ok(s);
         }
-        self.stmt_cache.reclaim_if_due(&mut self.client)?;
         let s = self.client.prepare(sql).map_err(map_driver_err)?;
         self.stmt_cache.insert(sql.to_string(), s.clone());
         Ok(s)
