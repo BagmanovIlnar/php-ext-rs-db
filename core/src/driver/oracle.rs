@@ -641,13 +641,17 @@ impl OracleConnection {
         drop(stmt);
         drop(row);
         let size = lob.size()?;
-        self.tx.statement_executed();
+        // Writing needs the row lock: ORA-22920 otherwise. And only a locked row
+        // opens a transaction — a plain SELECT does not, here or in `execute()`.
+        let writable = has_for_update(sql);
+        if writable {
+            self.tx.statement_executed();
+        }
         self.lob = Some(OraLob { lob, pos: 0, size });
         Ok(LobInfo {
             size,
             binary,
-            // Writing needs the row lock: ORA-22920 otherwise.
-            writable: crate::sql::tokenizer::has_for_update(sql),
+            writable,
         })
     }
 

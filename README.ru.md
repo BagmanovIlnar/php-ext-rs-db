@@ -400,6 +400,7 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 - `fetchLobStream()` требует ровно одну строку: 0 или несколько строк — ошибка `bind` (неоднозначный запрос не должен писать в первый LOB).
 - Транзакцией управляет расширение: оператор управления транзакцией отдельным оператором отклоняется на `prepare()` в любой форме — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, с комментариями или без. Используйте `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Внутри анонимного блока `COMMIT`, `ROLLBACK` (кроме `ROLLBACK TO <savepoint>`) и `RELEASE [SAVEPOINT]` отклоняются в любой форме (`COMMIT WRITE IMMEDIATE`, комментарий между словами, …); `SAVEPOINT` и `ROLLBACK TO <savepoint>` допустимы.
 - Oracle: DDL внутри `transaction()` фиксирует транзакцию неявно (семантика Oracle) — колбэк не сможет отменить DML, выполненный до оператора DDL.
+- Управление транзакцией, собранное в рантайме (`EXECUTE IMMEDIATE 'COMMIT'`, `DBMS_SQL`), невидимо для проверки выше и рассинхронизирует `getTransactionLevel()` с сервером — не выполняйте его через расширение.
 - Массивы в биндах плоские: элемент-массив отклоняется до какого-либо преобразования (самоссылающийся массив — ошибка `bind`, не аварийное завершение).
 
 ## Лицензия

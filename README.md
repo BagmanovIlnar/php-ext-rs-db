@@ -398,6 +398,7 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - `fetchLobStream()` requires exactly one row: 0 or several rows is a `bind` error (an ambiguous query must not write the first LOB).
 - The transaction belongs to the extension: a transaction-control statement as such is refused at `prepare()` in every form — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, with or without comments. Use `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Inside an anonymous block `COMMIT`, `ROLLBACK` (other than `ROLLBACK TO <savepoint>`) and `RELEASE [SAVEPOINT]` are refused in any form (`COMMIT WRITE IMMEDIATE`, a comment between the words, …); `SAVEPOINT` and `ROLLBACK TO <savepoint>` are allowed.
 - Oracle: DDL inside `transaction()` commits implicitly (Oracle semantics): the callback cannot undo DML that ran before a DDL statement.
+- Transaction control assembled at runtime (`EXECUTE IMMEDIATE 'COMMIT'`, `DBMS_SQL`) is invisible to the check above and desynchronises `getTransactionLevel()` with the server — never run it through the extension.
 - Array binds are flat: an array element that is an array is rejected before any conversion (a self-referencing array is a `bind` error, not a crash).
 
 ## License

@@ -57,7 +57,8 @@ $db->rollBack();                               // всё отменено
   или без. Внутри блока отклоняются `COMMIT`, `ROLLBACK` (кроме `ROLLBACK TO <savepoint>`) и `RELEASE [SAVEPOINT]`
   в любой форме (`COMMIT WRITE IMMEDIATE`, комментарий между словами) — иначе `rollBack()` не смог бы отменить
   уже зафиксированное, а `rollBackTo()` ссылался бы на исчезнувший savepoint. `SAVEPOINT` и `ROLLBACK TO <savepoint>`
-  внутри блока — допустимы.
+  внутри блока — допустимы. Невидимо и потому запрещено соглашением: управление транзакцией в динамическом SQL
+  (`EXECUTE IMMEDIATE 'COMMIT'`, `DBMS_SQL`) — `getTransactionLevel()` разойдётся с сервером.
 - `savepoint($name)` не меняет уровень вложенности; `rollBackTo($name)` откатывает и оставляет сам savepoint
   (его можно использовать снова), `releaseSavepoint($name)` — освобождает.
 - PostgreSQL: `RELEASE SAVEPOINT` удаляет и **все savepoint, созданные после него** — в том числе savepoint

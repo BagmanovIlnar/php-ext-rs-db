@@ -53,16 +53,6 @@ use std::time::Instant;
 /// Savepoint wrapping a PostgreSQL anonymous block / `RETURNING INTO` execution.
 const BLOCK_SAVEPOINT: &str = "RSDB_BLK";
 
-/// Whether `$n` occurs in `sql` as a parameter reference (`$1` is not `$12`).
-fn has_param_ref(sql: &str, n: usize) -> bool {
-    let needle = format!("${n}");
-    sql.match_indices(&needle).any(|(i, _)| {
-        sql.as_bytes()
-            .get(i + needle.len())
-            .is_none_or(|b| !b.is_ascii_digit())
-    })
-}
-
 struct BindEntry {
     /// PHP object (`RsDataBaseBind`), returned by `getBinds()`.
     obj: Zval,
@@ -454,17 +444,18 @@ impl RsDataBasePrepare {
     ) -> Result<RunOutput, Error> {
         let into = &self.parsed.returning_into_names;
         // Parameters of the stripped SQL in the server's order (`$1..$k`): every
-        // placeholder still in it. A bind used both as input and as INTO target
-        // (`SET a = :a … RETURNING a INTO :a`) stays an input — its reference does
-        // not go away with the INTO list.
+        // placeholder outside the INTO clause, by position (the parser's lexer:
+        // a literal `'$2'` is not a reference). A bind used both as input and
+        // as INTO target (`SET a = :a … RETURNING a INTO :a`) stays an input.
         let sql_text = self.parsed.converted_sql.clone();
+        let inputs = &self.parsed.returning_into_inputs;
         let mut seen = std::collections::HashSet::new();
         let params: Vec<BindValue> = self
             .parsed
             .placeholders
             .iter()
             .filter(|ph| seen.insert(ph.pg_index))
-            .filter(|ph| has_param_ref(&sql_text, ph.pg_index))
+            .filter(|ph| inputs.contains(&ph.pg_index))
             .map(|ph| {
                 resolved
                     .iter()

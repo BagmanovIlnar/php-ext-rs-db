@@ -43,6 +43,9 @@ pub struct ParsedSql {
     pub rejection_reason: Option<String>,
     /// Bind names from `RETURNING ... INTO :a, :b` (without leading `:`).
     pub returning_into_names: Vec<String>,
+    /// PostgreSQL `RETURNING … INTO`: `$n` indices of the placeholders that
+    /// remain parameters of the stripped statement (INTO targets are not).
+    pub returning_into_inputs: Vec<usize>,
 }
 
 impl ParsedSql {
@@ -77,6 +80,21 @@ impl ParsedSql {
         } else {
             Vec::new()
         };
+        // `$n` indices of the placeholders the server still receives: every one
+        // outside the stripped INTO clause. By position, so a literal `'$2'`
+        // is not a reference and `:a` used as input *and* target stays an input.
+        let returning_into_inputs = if kind == QueryKind::ReturningInto {
+            let range = returning_into_range(&normalized).expect("RETURNING INTO without INTO");
+            placeholders
+                .iter()
+                .filter(|ph| !range.contains(&ph.start))
+                .map(|ph| ph.pg_index)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let converted_sql = if kind == QueryKind::Rejected {
             normalized.clone()
@@ -102,6 +120,7 @@ impl ParsedSql {
             converted_sql,
             rejection_reason: rejection,
             returning_into_names,
+            returning_into_inputs,
         }
     }
 
@@ -317,11 +336,42 @@ pub fn alters_session_state(sql: &str) -> bool {
 }
 
 /// Whether the SELECT locks its rows (`FOR UPDATE [OF …] [NOWAIT | WAIT n | SKIP
-/// LOCKED]`) — on Oracle only then are the row's LOBs writable (ORA-22920).
-/// ponytail: substring heuristic on the uppercased text; a literal mentioning
-/// `FOR UPDATE` costs a wrong `isWritable() === true` and the usual ORA-22920.
+/// LOCKED]`) — on Oracle only then are the row's LOBs writable (ORA-22920) and
+/// a transaction is open. Word-based: `FOR /* lock */ UPDATE` is the same
+/// statement, `'FOR UPDATE'` in a literal or a quoted identifier is not one.
 pub fn has_for_update(sql: &str) -> bool {
-    squashed_upper(sql).contains("FOR UPDATE")
+    let mut prev = String::new();
+    code_words(sql).map(|w| w.to_ascii_uppercase()).any(|w| {
+        let hit = prev == "FOR" && w == "UPDATE";
+        prev = w;
+        hit
+    })
+}
+
+/// Identifiers and keywords of `sql` outside comments, string literals and
+/// quoted identifiers (a `$n` parameter is a word too).
+fn code_words(sql: &str) -> impl Iterator<Item = &str> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if let Some(adv) = try_skip_non_code(sql, i) {
+                i += adv;
+                continue;
+            }
+            if !is_ident_start(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            return Some(&sql[start..i]);
+        }
+        None
+    })
 }
 
 fn has_returning_into(sql: &str) -> bool {
@@ -332,6 +382,45 @@ fn has_returning_into(sql: &str) -> bool {
     find_returning_into_start(sql).is_some()
 }
 
+/// The `INTO :a, :b` clause of a `RETURNING … INTO` statement: byte range of
+/// the whole clause (`INTO` up to the last target, comments included).
+fn returning_into_range(sql: &str) -> Option<std::ops::Range<usize>> {
+    let into_pos = find_returning_into_start(sql)?;
+    let mut end = into_pos + 4;
+    loop {
+        end = skip_blank(sql, end);
+        if end >= sql.len() {
+            break;
+        }
+        let b = sql.as_bytes()[end];
+        // Original `:name` or already-converted `$n` after placeholder rewrite.
+        if b == b':' || b == b'$' {
+            end += 1;
+            while end < sql.len() && is_ident_continue(sql.as_bytes()[end]) {
+                end += 1;
+            }
+            continue;
+        }
+        if b == b',' {
+            end += 1;
+            continue;
+        }
+        break;
+    }
+    Some(into_pos..end)
+}
+
+/// Whitespace and comments — what the lexer sees as "nothing" between two words.
+fn skip_blank(sql: &str, mut i: usize) -> usize {
+    loop {
+        i = skip_space(sql, i);
+        match try_skip_comment(sql, i) {
+            Some(0) | None => return i,
+            Some(adv) => i += adv,
+        }
+    }
+}
+
 fn extract_returning_into_names(sql: &str) -> Vec<String> {
     let mut names = Vec::new();
     let Some(mut i) = find_returning_into_start(sql) else {
@@ -339,7 +428,7 @@ fn extract_returning_into_names(sql: &str) -> Vec<String> {
     };
     i += 4; // INTO
     loop {
-        i = skip_space(sql, i);
+        i = skip_blank(sql, i);
         if i >= sql.len() {
             break;
         }
@@ -468,37 +557,10 @@ fn build_converted_sql(
 }
 
 fn strip_returning_into_clause(sql: &str) -> String {
-    let Some(into_pos) = find_returning_into_start(sql) else {
+    let Some(range) = returning_into_range(sql) else {
         return sql.to_string();
     };
-    let mut end = into_pos + 4;
-    loop {
-        end = skip_space(sql, end);
-        if end >= sql.len() {
-            break;
-        }
-        let b = sql.as_bytes()[end];
-        // Original `:name` or already-converted `$n` after placeholder rewrite.
-        if b == b':' {
-            end += 1;
-            while end < sql.len() && is_ident_continue(sql.as_bytes()[end]) {
-                end += 1;
-            }
-            continue;
-        }
-        if b == b'$' {
-            end += 1;
-            while end < sql.len() && sql.as_bytes()[end].is_ascii_digit() {
-                end += 1;
-            }
-            continue;
-        }
-        if b == b',' {
-            end += 1;
-            continue;
-        }
-        break;
-    }
+    let (into_pos, end) = (range.start, range.end);
     let mut out = String::new();
     out.push_str(&sql[..into_pos]);
     out.push_str(&sql[end..]);
@@ -1057,6 +1119,45 @@ mod tests {
             p.converted_sql
         );
         assert!(p.converted_sql.contains("$1") && p.converted_sql.contains("$2"));
+        assert_eq!(p.returning_into_inputs, vec![1, 2]);
+    }
+
+    #[test]
+    fn returning_into_clause_is_one_lexical_unit() {
+        // Comments anywhere in the INTO list used to leave the clause half-parsed
+        // (PostgreSQL: syntax error at or near "$2").
+        let p = ParsedSql::parse(
+            DriverKind::Pg,
+            "UPDATE t SET name = 'new' WHERE id = :id RETURNING name, id INTO /* out */ :result /* 2nd */, :id2",
+        );
+        assert_eq!(p.kind, QueryKind::ReturningInto);
+        assert_eq!(p.returning_into_names, vec!["result", "id2"]);
+        assert_eq!(p.returning_into_inputs, vec![1]);
+        assert_eq!(
+            p.converted_sql,
+            "UPDATE t SET name = 'new' WHERE id = $1 RETURNING name, id "
+        );
+
+        // A literal `'$2'` is not a parameter reference: the server gets one.
+        let p = ParsedSql::parse(
+            DriverKind::Pg,
+            "UPDATE t SET name = 'new' WHERE id = :id RETURNING name || '$2' AS v INTO :result",
+        );
+        assert_eq!(p.kind, QueryKind::ReturningInto);
+        assert_eq!(p.returning_into_names, vec!["result"]);
+        assert_eq!(p.returning_into_inputs, vec![1]);
+        assert_eq!(
+            p.converted_sql,
+            "UPDATE t SET name = 'new' WHERE id = $1 RETURNING name || '$2' AS v "
+        );
+
+        // Input and target with the same name: still a parameter.
+        let p = ParsedSql::parse(
+            DriverKind::Pg,
+            "UPDATE t SET a = :a WHERE id = :id RETURNING a INTO :a",
+        );
+        assert_eq!(p.returning_into_names, vec!["a"]);
+        assert_eq!(p.returning_into_inputs, vec![1, 2]);
     }
 
     #[test]
@@ -1187,6 +1288,19 @@ mod tests {
         ));
         assert!(!has_for_update(
             "SELECT doc FROM t WHERE note = 'FOR' AND x = 'UPDATE'"
+        ));
+        // A literal or a quoted identifier mentioning FOR UPDATE locks nothing
+        // (it used to report isWritable() === true and mark a transaction open).
+        for sql in [
+            "SELECT doc, CASE WHEN 1 = 1 THEN 'FOR UPDATE' END AS note FROM t WHERE id = :id",
+            "SELECT \"FOR UPDATE\" FROM t",
+            "SELECT q'[FOR UPDATE]' AS note FROM t",
+            "SELECT E'for\\' update' AS note FROM t",
+        ] {
+            assert!(!has_for_update(sql), "{sql}");
+        }
+        assert!(has_for_update(
+            "SELECT 'FOR UPDATE' AS note FROM t FOR UPDATE"
         ));
     }
 

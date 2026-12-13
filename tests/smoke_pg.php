@@ -513,6 +513,24 @@ $st = $db->prepare('UPDATE smoke_ret SET b = b + 1 WHERE id = 1 RETURNING id, a,
 $ok = $st->execute();
 $msg = (string) $st->getErrorMessage();
 must_true($ok === false && str_contains($msg, 'returned 3 column(s) for 1 INTO target') && q1($db, 'SELECT b FROM smoke_ret WHERE id = 1') === 100, 'column count mismatch is an error and the statement is undone: ' . var_export([$ok, $msg, q1($db, 'SELECT b FROM smoke_ret WHERE id = 1')], true));
+// a literal '$2' is not a parameter reference; comments anywhere in the INTO list are one clause
+$st = $db->prepare("UPDATE smoke_ret SET a = a + 1 WHERE id = 1 RETURNING a || '\$2' AS v INTO :result");
+$r = null;
+$st->bind('result', $r);
+$ok = $st->execute();
+must_true($ok === true && $r === '12$2', "RETURNING INTO with a literal '\\$2' in the list: " . var_export([$ok, $r, $st->getErrorMessage()], true));
+$st = $db->prepare('UPDATE smoke_ret SET b = b + 1 WHERE id = 1 RETURNING b INTO /* output value */ :result');
+$r = null;
+$st->bind('result', $r);
+$ok = $st->execute();
+must_true($ok === true && $r === 101, 'RETURNING INTO with a comment before the target: ' . var_export([$ok, $r, $st->getErrorMessage()], true));
+$st = $db->prepare('UPDATE smoke_ret SET a = a + 1, b = b + 1 WHERE id = 1 RETURNING a /* first */, b INTO :x /* second */, :y');
+$x = null;
+$y = null;
+$st->bind('x', $x);
+$st->bind('y', $y);
+$ok = $st->execute();
+must_true($ok === true && $x === 13 && $y === 102, 'RETURNING INTO with comments between the targets: ' . var_export([$ok, $x, $y, $st->getErrorMessage()], true));
 $db->rollBack();
 
 // ---- access_mode=ro: a LOB opens read-only (INV_READ), reads work, write() is refused before the server ----

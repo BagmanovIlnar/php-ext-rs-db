@@ -275,6 +275,28 @@ foreach (["FOR\n UPDATE", 'FOR /* lock */ UPDATE'] as $form) {
 ', $form) . "': " . var_export([$w, $n], true));
 }
 
+// ---- a literal mentioning FOR UPDATE locks nothing: read-only LOB, no transaction opened ----
+// (it used to report isWritable() === true and refuse execute(true) afterwards)
+$lob = $db->prepare("SELECT doc, CASE WHEN 1 = 1 THEN 'FOR UPDATE' END AS note FROM rsdb_smoke_lob WHERE id = 7")->fetchLobStream('doc');
+$w = $lob->isWritable();
+$lob->close();
+must_true($w === false, 'a literal mentioning FOR UPDATE does not make the LOB writable');
+// ...and neither does a plain SELECT LOB: the locator itself opens no transaction
+$lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = 7')->fetchLobStream('doc');
+$lob->close();
+must_true($db->prepare('SELECT 2 AS two FROM dual')->execute(true) === true, 'after a LOB from a plain SELECT execute(true) is allowed: ' . (string) $db->getErrorMessage());
+// control: the locked form does open one (level 0, nothing to roll back for the API)
+$lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = 7 FOR UPDATE')->fetchLobStream('doc');
+$lob->close();
+$refused = false;
+try {
+    $db->prepare('SELECT 2 AS two FROM dual')->execute(true);
+} catch (RsDataBaseException $e) {
+    $refused = str_contains($e->getMessage(), 'transaction is active');
+}
+must_true($refused, 'after a FOR UPDATE LOB execute(true) is refused: ' . var_export($refused, true));
+$db->rollBack(); // releases the row lock taken by the control
+
 // ---- a typed NULL keeps its type: PL/SQL picks the NUMBER overload for :n INTEGER ----
 $st = $db->prepare("DECLARE PROCEDURE p(x NUMBER) IS BEGIN :o := 'NUMBER'; END; PROCEDURE p(x VARCHAR2) IS BEGIN :o := 'VARCHAR2'; END; BEGIN p(:n); END;")->bindValue('n', null, -1, RsDataBasePrepare::INTEGER);
 $o = '';
