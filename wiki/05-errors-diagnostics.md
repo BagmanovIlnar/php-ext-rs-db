@@ -33,7 +33,7 @@ echo $q->getErrorCode(), ': ', $q->getErrorMessage(), PHP_EOL;
 
 | `kind` | PostgreSQL (класс SQLSTATE) | Oracle (ORA-) | Типичная реакция |
 | --- | --- | --- | --- |
-| `connection` | `08xxx` (кроме `08P01`), `57P01`, `57P02`, `57P04`, `57P05` (сервер ушёл, сессия убита / `idle_session_timeout`) | 3113, 3135, 27101, 27102, 12541, 1089, 1090, 1034, DPI-1080/1014 | `connection_lost = true` → повторить вне транзакции |
+| `connection` | `08xxx` (кроме `08P01`), `25P03`, `57P01`, `57P02`, `57P04`, `57P05` (сервер ушёл, сессия убита: `idle_in_transaction_session_timeout` / `idle_session_timeout` и т. п.) | 3113, 3135, 27101, 27102, 12541, 1089, 1090, 1034, DPI-1080/1014 | `connection_lost = true` → повторить вне транзакции |
 | `authentication` | `28xxx` | 1017, 28000–28099 | конфигурация, не повторять |
 | `timeout` | `57014` (`statement_timeout`) | 1013 (call timeout), 54 (NOWAIT), 3006 | можно повторить |
 | `transaction` | `25xxx`, `3Bxxx`, `40xxx` (serialization/deadlock), `55P03` (lock) | 60 (deadlock), 1456 (DML в READ ONLY), 1555 (snapshot too old), 8176/8177 (serialize) | `rollBack()` и повторить |

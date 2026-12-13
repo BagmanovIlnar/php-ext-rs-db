@@ -270,6 +270,25 @@ try { $ok = $q->execute(true); } catch (Throwable $e) { }
 must_true($ok === true && (int) $q->fetchRow()['ONE'] === 1, 'execute(true) reconnects a broken connection: ' . ($q->getErrorMessage() ?? 'ok'));
 $r->close();
 
+// ---- the server ends an idle session: 25P03 idle-in-transaction (the normal state between statements here) and 57P05 idle after commit() ----
+$i = RsDataBaseConnect::getNewInstance($dsn, false); // not pooled: DISCARD ALL would reset the settings
+$i->prepare("SET idle_in_transaction_session_timeout = '1s'")->execute();
+usleep(1500000);
+$q = $i->prepare('SELECT 1 AS one');
+$msg = 'no exception';
+try { $q->execute(); } catch (RsDataBaseConnectionException $e) { $msg = $e->getMessage(); }
+must_true(($i->getErrorInfo()['code'] ?? '') === '25P03', "idle_in_transaction_session_timeout → 25P03 connection_lost: $msg " . var_export($i->getErrorInfo(), true));
+must_true($q->execute(true) && (int) $q->fetchRow()['ONE'] === 1, 'reconnected after 25P03');
+$i->prepare("SET idle_session_timeout = '1s'")->execute(); // PG >= 14
+$i->commit(); // idle outside a transaction
+$q = $i->prepare('SELECT 1 AS one'); // prepared before the loss: prepare() refuses a broken connection
+usleep(1500000);
+$msg = 'no exception';
+try { $i->prepare('SELECT 1 AS one')->execute(); } catch (RsDataBaseConnectionException $e) { $msg = $e->getMessage(); }
+must_true(($i->getErrorInfo()['code'] ?? '') === '57P05', "idle_session_timeout → 57P05 connection_lost: $msg " . var_export($i->getErrorInfo(), true));
+must_true($q->execute(true) && (int) $q->fetchRow()['ONE'] === 1, 'reconnected after 57P05');
+$i->close();
+
 // ---- statement_timeout (call_timeout_ms) survives discard_session() on return to the pool ----
 $t = RsDataBaseConnect::getNewInstance($dsn, true);
 $show = $t->prepare('SHOW statement_timeout');

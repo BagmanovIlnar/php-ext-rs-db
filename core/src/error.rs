@@ -79,6 +79,7 @@ impl DbError {
             "08" if code != "08P01" => DbErrorKind::Connection,
             "08" => DbErrorKind::Bind, // protocol violation: bind count mismatch etc.
             "28" => DbErrorKind::Authentication,
+            "25" if code == "25P03" => DbErrorKind::Connection, // idle_in_transaction_session_timeout: FATAL, session gone
             "25" | "3B" => DbErrorKind::Transaction,
             "40" => DbErrorKind::Transaction, // serialization, deadlock
             "55" if code == "55P03" => DbErrorKind::Transaction, // lock not available
@@ -95,8 +96,11 @@ impl DbError {
             code.as_str(),
             "40001" | "40P01" | "55P03" | "53000" | "53100" | "53200" | "57P03"
         );
-        let connection_lost =
-            class == "08" || matches!(code.as_str(), "57P01" | "57P02" | "57P04" | "57P05");
+        let connection_lost = class == "08"
+            || matches!(
+                code.as_str(),
+                "25P03" | "57P01" | "57P02" | "57P04" | "57P05"
+            );
         let transaction_aborted = code == "25P02";
         Self {
             kind,
@@ -313,6 +317,12 @@ mod tests {
         let e = Error::Db(DbError::pg(
             "57P05",
             "terminating connection due to idle-session timeout",
+        ));
+        assert!(e.is_connection_lost() && e.kind() == DbErrorKind::Connection);
+        // The extension keeps a session "idle in transaction" between statements: this is the common one.
+        let e = Error::Db(DbError::pg(
+            "25P03",
+            "terminating connection due to idle-in-transaction timeout",
         ));
         assert!(e.is_connection_lost() && e.kind() == DbErrorKind::Connection);
         let e = Error::Db(DbError::pg("23505", "duplicate key"));
