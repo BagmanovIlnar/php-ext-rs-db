@@ -14,9 +14,6 @@ pub enum SessionResetMode {
     /// application context or roles.
     Full = 1,
     Soft = 2,
-    /// Strict isolation (bug.md §5.1): never return a used connection to the
-    /// pool — close it instead of pretending the session is clean.
-    Close = 3,
 }
 
 impl SessionResetMode {
@@ -25,7 +22,6 @@ impl SessionResetMode {
             0 => Ok(SessionResetMode::Off),
             1 => Ok(SessionResetMode::Full),
             2 => Ok(SessionResetMode::Soft),
-            3 => Ok(SessionResetMode::Close),
             other => Err(Error::Internal(format!(
                 "invalid session_reset value {}",
                 other
@@ -240,6 +236,6 @@ mod tests {
 
     #[test]
     fn session_reset_bounds() {
-        assert!(SessionResetMode::from_u8(4).is_err());
+        assert!(SessionResetMode::from_u8(3).is_err());
     }
 }

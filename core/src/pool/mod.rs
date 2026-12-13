@@ -766,13 +766,9 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
     // "why do connections keep getting recreated" is answerable from stats.
     let cfg = GlobalConfig::get();
     let m = metrics();
-    let healthy = if cfg.session_reset == SessionResetMode::Close {
-        // Strict isolation: the session state is not restorable, so the
-        // connection is not reused (bug.md §5.1). Rollback still runs so the
-        // server releases its locks at once.
-        let _ = conn.rollback();
-        false
-    } else if conn.rollback().is_ok() {
+    // Reuse or close is the code's decision (`getInstance($dsn, $persistent)`):
+    // here a reused connection is only cleaned, never second-guessed.
+    let healthy = if conn.rollback().is_ok() {
         if cfg.session_reset != SessionResetMode::Off && !conn.session_reusable() {
             // The application altered Oracle session state RESET_PACKAGE cannot
             // undo (ALTER SESSION, SET ROLE): only this connection is closed,

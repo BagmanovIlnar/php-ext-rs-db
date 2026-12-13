@@ -60,8 +60,10 @@ $audit->close();   // вернуть слот в пул (сделает rollback
 - NTS: все слоты заняты → сразу `RsDataBasePoolExhaustedException` (worker выполняет один запрос, ждать некому).
   ZTS: потоки ждут в FIFO до `pool_wait_timeout_ms` (30 с), затем `RsDataBasePoolTimeoutException`.
 - При возврате в пул слот проходит `session_reset` (PostgreSQL `DISCARD ALL`, Oracle `DBMS_SESSION.RESET_PACKAGE`).
-  Oracle не отменяет `ALTER SESSION` / NLS / `CURRENT_SCHEMA` — для строгой изоляции `session_reset=3`
-  (закрывать соединение вместо возврата в пул).
+  Само переиспользование выбирает код — `getInstance($dsn, true)`; `session_reset` отвечает только за чистку сессии
+  (`0` — не чистить, `1` — чистить, `2` — чистить без `DEALLOCATE ALL`).
+- Oracle не отменяет `ALTER SESSION` / NLS / `CURRENT_SCHEMA`, поэтому соединение после такого оператора
+  закрывается, а не переиспользуется ([Oracle](07-oracle)).
 
 ## Диагностика соединений
 

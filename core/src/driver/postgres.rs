@@ -751,7 +751,7 @@ impl PgConnection {
                     .batch_execute("DISCARD ALL")
                     .map_err(map_driver_err)
             }
-            SessionResetMode::Close | SessionResetMode::Soft => {
+            SessionResetMode::Soft => {
                 // Soft keeps prepared statements; clear only our client-side LRU names
                 // that DISCARD would otherwise remove — Soft intentionally skips DEALLOCATE ALL.
                 self.client

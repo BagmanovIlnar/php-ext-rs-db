@@ -296,7 +296,7 @@ fn classify_kind(
 /// block (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`).
 /// ponytail: substring heuristic on the uppercased text — a comment mentioning
 /// `ALTER SESSION` costs one reconnect, a dynamic statement assembled from
-/// pieces is invisible (`session_reset=3` for that).
+/// pieces is invisible — set such state at the start of every request.
 pub fn alters_session_state(sql: &str) -> bool {
     let up = sql.trim_start().to_ascii_uppercase();
     if up.starts_with("ALTER SESSION")

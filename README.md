@@ -150,14 +150,13 @@ Sizing: a php-fpm pool with `pm.max_children=20` and `max_connections_per_proces
 40 connections per DSN; in practice about 20, because a worker runs one request at a time. Size the
 database `max_connections` (Oracle `PROCESSES`/`SESSIONS`, PostgreSQL `max_connections`) accordingly.
 
-`session_reset` modes:
+`session_reset` modes — reuse itself is chosen in code (`getInstance($dsn, true)`), the INI only says whether the session is cleaned before reuse:
 
 | Value | PostgreSQL | Oracle |
 | --- | --- | --- |
 | `0` | nothing | nothing — for PgBouncer in transaction mode, or when every request sets its state |
 | `1` (default) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — clears PL/SQL package state but **not** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS parameters, roles. A connection on which the application ran `ALTER SESSION` / `SET ROLE` (also inside a block) is **closed instead of pooled** (`dirty_sessions_closed` in `getPoolStats()`); other state (`DBMS_APPLICATION_INFO`, context) is left as is |
 | `2` | soft: without `DEALLOCATE ALL`, prepared statements survive | same as `1` |
-| `3` | the connection is **closed** instead of pooled | the same — strict isolation, every request gets a fresh session (costs a connect per request) |
 
 If your code changes session state (`SET`, `ALTER SESSION`, `SET_ROLE`, `DBMS_SESSION.SET_CONTEXT`) and must
 not leak it to the next request, use `3` or set the state at the start of every request.
@@ -357,7 +356,7 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - `sslmode=verify-ca` / `verify-full` need a CA (`sslrootcert` or the system store).
 - `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
-- `session_reset=1` does not undo Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA` changes; instead a connection that ran `ALTER SESSION` / `SET ROLE` is closed at release (`dirty_sessions_closed`), so the pool never leaks them. `session_reset=3` only for state the extension cannot see.
+- `session_reset=1` does not undo Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA` changes; instead a connection that ran `ALTER SESSION` / `SET ROLE` is closed at release (`dirty_sessions_closed`), so the pool never leaks them. State the extension cannot see must be set at the start of every request.
 - While a stream or LOB is open, any other statement on the same connection ends it first.
 
 ## License
