@@ -312,27 +312,90 @@ fn classify_kind(
 
 /// Whether `sql` changes Oracle session state that `DBMS_SESSION.RESET_PACKAGE`
 /// cannot undo, so the connection must not be reused: `ALTER SESSION …`,
-/// `SET ROLE …`, `SET CONSTRAINT[S] …`, or any text doing it inside a PL/SQL
-/// block (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`).
-/// ponytail: substring heuristic on the uppercased text — a comment mentioning
-/// `ALTER SESSION` costs one reconnect, a dynamic statement assembled from
-/// pieces is invisible — set such state at the start of every request.
+/// `SET ROLE …`, `SET CONSTRAINT[S] …`, `DBMS_SESSION.SET_*` — as a statement
+/// or inside a PL/SQL block. Judged by words outside comments, string literals
+/// and quoted identifiers: `:result := 'ALTER SESSION'` assigns a value and
+/// keeps the connection reusable.
+///
+/// Dynamic SQL (`EXECUTE IMMEDIATE`, `DBMS_SQL`): the text is known only when
+/// it is one string literal — then its words decide. Anything else (a variable,
+/// a bind, `'ALTER ' || 'SESSION …'`) may change the session and is dirty.
+/// Still invisible, and forbidden by the contract: a nested `EXECUTE IMMEDIATE`
+/// running a variable inside a clean-looking literal.
 pub fn alters_session_state(sql: &str) -> bool {
-    // Leading comments and any whitespace between the words do not hide the command.
-    let up = squashed_upper(sql);
-    if up.starts_with("ALTER SESSION")
-        || up.starts_with("SET ROLE")
-        || up.starts_with("SET CONSTRAINT")
-    {
+    let bytes = sql.as_bytes();
+    let mut prev = String::new();
+    let mut prev_is_first = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(adv) = try_skip_non_code(sql, i) {
+            i += adv;
+            continue;
+        }
+        if !is_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_ident_continue(bytes[i]) {
+            i += 1;
+        }
+        let word = sql[start..i].to_ascii_uppercase();
+        if state_word_pair(&prev, &word, prev_is_first) || word == "DBMS_SQL" {
+            return true;
+        }
+        if prev == "EXECUTE" && word == "IMMEDIATE" && dynamic_sql_is_dirty(sql, i) {
+            return true;
+        }
+        // the word just read starts a statement iff nothing or EXECUTE IMMEDIATE preceded it
+        prev_is_first = prev.is_empty() || prev == "IMMEDIATE";
+        prev = word;
+    }
+    false
+}
+
+/// Two consecutive words that change the session: `ALTER SESSION`,
+/// `DBMS_SESSION` followed by one of its `SET_*` calls — anywhere; `SET ROLE`,
+/// `SET CONSTRAINT[S]` — only at a statement start (`at_start`).
+fn state_word_pair(prev: &str, word: &str, at_start: bool) -> bool {
+    match (prev, word) {
+        ("ALTER", "SESSION") => true,
+        ("SET", "ROLE" | "CONSTRAINT" | "CONSTRAINTS") => at_start,
+        ("DBMS_SESSION", w) => w.starts_with("SET_"),
+        _ => false,
+    }
+}
+
+/// `EXECUTE IMMEDIATE <text>` starting at `from`: dirty unless `<text>` is one
+/// string literal (not concatenated) whose words are clean.
+fn dynamic_sql_is_dirty(sql: &str, from: usize) -> bool {
+    let i = skip_blank(sql, from);
+    let Some(adv) = try_skip_non_code(sql, i).filter(|adv| *adv > 0) else {
+        return true;
+    };
+    let text = &sql[i..i + adv];
+    if sql[skip_blank(sql, i + adv)..].starts_with("||") {
         return true;
     }
-    // Blocks only: a literal in plain SQL is not a statement.
-    matches!(
-        first_significant_word(sql).as_deref(),
-        Some("BEGIN") | Some("DECLARE")
-    ) && (up.contains("ALTER SESSION")
-        || up.contains("DBMS_SESSION.SET_")
-        || up.contains("SET ROLE"))
+    // Statement starts in the dynamic text: its beginning and every nested
+    // `EXECUTE IMMEDIATE`.
+    // `q'[…]'`: the leading q is the quote, not the first word of the statement
+    let text = text
+        .strip_prefix("q'")
+        .or_else(|| text.strip_prefix("Q'"))
+        .unwrap_or(text);
+    let mut prev = String::new();
+    let mut prev_is_first = false;
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .any(|w| {
+            let hit = state_word_pair(&prev, &w, prev_is_first) || w == "DBMS_SQL";
+            prev_is_first = prev.is_empty() || prev == "IMMEDIATE";
+            prev = w;
+            hit
+        })
 }
 
 /// Whether the SELECT locks its rows (`FOR UPDATE [OF …] [NOWAIT | WAIT n | SKIP
@@ -823,46 +886,6 @@ fn try_skip_comment(sql: &str, i: usize) -> Option<usize> {
     None
 }
 
-/// Uppercased `sql` without comments, every run of whitespace collapsed to one
-/// space (string literals and quoted identifiers kept verbatim): the text the
-/// word-based heuristics look at, so `FOR\nUPDATE` and `FOR /* lock */ UPDATE`
-/// are the same statement.
-fn squashed_upper(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let mut in_space = false;
-    while i < sql.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            if adv == 0 {
-                break;
-            }
-            if sql.as_bytes()[i] == b'-' || sql.as_bytes()[i] == b'/' {
-                // a comment: whitespace
-                if !out.is_empty() && !in_space {
-                    out.push(' ');
-                }
-                in_space = true;
-            } else {
-                out.push_str(&sql[i..i + adv].to_ascii_uppercase());
-                in_space = false;
-            }
-            i += adv;
-            continue;
-        }
-        if sql.as_bytes()[i].is_ascii_whitespace() {
-            if !out.is_empty() && !in_space {
-                out.push(' ');
-            }
-            in_space = true;
-        } else {
-            out.push(sql.as_bytes()[i].to_ascii_uppercase() as char);
-            in_space = false;
-        }
-        i += 1;
-    }
-    out.trim().to_string()
-}
-
 /// Length of a PostgreSQL escape string `E'...'` starting at `i`: a backslash
 /// makes the next byte literal (`\'` does not end the string), `''` is a quote.
 fn skip_escape_string_literal(sql: &str, i: usize) -> usize {
@@ -1273,6 +1296,42 @@ mod tests {
             "alter   session set nls_date_format = 'YYYY-MM-DD'",
             "-- switch role\nSET   ROLE APP_ROLE",
             "SET   CONSTRAINT ALL DEFERRED",
+        ] {
+            assert!(alters_session_state(sql), "{sql}");
+        }
+        // A literal that merely mentions the command is a value, not a command
+        // (it used to cost one reconnect per execution of such a block).
+        for sql in [
+            "BEGIN :result := 'ALTER SESSION'; END;",
+            "BEGIN :r := q'[SET ROLE DBA]'; END;",
+            "DECLARE v VARCHAR2(10) := 'SET CONSTRAINT'; BEGIN NULL; END;",
+            "BEGIN EXECUTE IMMEDIATE 'BEGIN p(); END'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE t (id NUMBER)'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'ALTER TABLE t ADD (x NUMBER)'; END;",
+            "SELECT 'ALTER SESSION SET CURRENT_SCHEMA = SYSTEM' AS s FROM dual",
+            "SELECT \"SET ROLE\" FROM t",
+            // a column named `role`: not the statement
+            "UPDATE users SET role = :role WHERE id = :id",
+            "BEGIN UPDATE users SET role = :role WHERE id = :id; END;",
+            "BEGIN EXECUTE IMMEDIATE 'UPDATE users SET role = :r WHERE id = :id' USING :r, :id; END;",
+        ] {
+            assert!(!alters_session_state(sql), "{sql}");
+        }
+        // Dynamic SQL: known only when it is one literal — then by its words.
+        for sql in [
+            "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET NLS_DATE_FORMAT = ''YYYY'''; END;",
+            "BEGIN EXECUTE IMMEDIATE 'BEGIN DBMS_SESSION.SET_ROLE(''DBA''); END;'; END;",
+            "BEGIN EXECUTE IMMEDIATE q'[SET ROLE DBA]'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'ALTER ' || 'SESSION SET CURRENT_SCHEMA = SYSTEM'; END;",
+            "BEGIN EXECUTE IMMEDIATE v_sql; END;",
+            "BEGIN EXECUTE IMMEDIATE :sql; END;",
+            "BEGIN EXECUTE IMMEDIATE (v_sql); END;",
+            "DECLARE c NUMBER; BEGIN c := DBMS_SQL.OPEN_CURSOR; END;",
+            "BEGIN DBMS_SESSION.SET_IDENTIFIER('x'); END;",
+            "CALL DBMS_SESSION.SET_IDENTIFIER('x')",
+            "BEGIN EXECUTE IMMEDIATE 'SET ROLE DBA'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''SET ROLE DBA''; END;'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''ALTER SESSION SET NLS_LANGUAGE = ''''ENGLISH''''; END;'; END;",
         ] {
             assert!(alters_session_state(sql), "{sql}");
         }

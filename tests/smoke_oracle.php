@@ -432,6 +432,20 @@ must_true(
     $dirty === 0 && $dirty2 === 1 && $dirty3 === 2 && $freshSchema === $clean,
     "dirty sessions: literal=$dirty alter=$dirty2 block=$dirty3, schema '$freshSchema' vs clean '$clean'"
 );
+// a literal that merely mentions the command is a value: the session is reused
+// (it used to cost one reconnect per execution); assembled dynamic SQL is still dirty
+$one = RsDataBaseConnect::getNewInstance($dsn, true);
+$one->prepare("DECLARE v VARCHAR2(30); BEGIN v := 'ALTER SESSION'; END;")->execute();
+$one->close();
+$dirty4 = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'] ?? -1;
+$one = RsDataBaseConnect::getNewInstance($dsn, true);
+$one->prepare("BEGIN EXECUTE IMMEDIATE 'ALTER ' || 'SESSION SET CURRENT_SCHEMA = SYSTEM'; END;")->execute();
+$one->close();
+$dirty5 = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'] ?? -1;
+$fresh = RsDataBaseConnect::getNewInstance($dsn, true);
+$freshSchema2 = $scalar($fresh, $schemaSql);
+$fresh->close();
+must_true($dirty4 === 2 && $dirty5 === 3 && $freshSchema2 === $clean, "dirty sessions: value literal=$dirty4 assembled=$dirty5, schema '$freshSchema2' vs clean '$clean'");
 
 $db->beginTransaction();
 $q = $db->prepare('SELECT :n + 1 AS n FROM dual');

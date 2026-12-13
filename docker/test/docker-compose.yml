@@ -85,6 +85,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      oracle:
+        condition: service_healthy
     environment:
       RSDB_DSN: pg://rsdb:rsdb@postgres:5432/rsdb_test
     volumes:

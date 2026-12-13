@@ -9,7 +9,7 @@ against both databases. The only host requirement is Docker (with the compose pl
 ```bash
 cd docker/test
 
-./run.sh          # build image, start DBs, run: unit tests + smoke (pg, oci8) + PHPT
+./run.sh          # build image, start DBs, run: unit tests + smoke (pg, oci8) + PHPT + valgrind + ZTS stress
 ./run.sh --shell  # start DBs and drop into a shell in the test image
 ./run.sh --down   # stop everything and remove volumes
 ```

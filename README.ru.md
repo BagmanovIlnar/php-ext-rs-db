@@ -363,7 +363,7 @@ cargo test --workspace --all-features        # unit + устойчивость (
   (`docker/web/up.sh` → http://localhost:8085/php8_3/, ZTS: `/php8_3_zts/`)
 - `docker/zts/` — тестовый образ ZTS (`Dockerfile` + `stress.sh`)
 - `scripts/build.sh` — единый скрипт сборки/упаковки для CI и релизов (`PHP_VERSION`, `PHP_TS`, `TARGET_OS`, `TARGET_ARCH`, `DATABASE_FEATURES`): сборка → проверка загрузки в PHP → список зависимостей через `ldd`/`otool -L` (`DEPS.txt`) → архив + SHA-256
-- `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, комбинации features (postgres / oracle / оба / без); сборка под PHP 8.2+8.6 × NTS/ZTS × Linux/macOS/Windows; smoke PostgreSQL; **docker-стек Oracle + PostgreSQL** (как `run.sh`)
+- `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, комбинации features (postgres / oracle / оба / без); сборка под PHP 8.2+8.6 × NTS/ZTS × Linux/macOS/Windows; smoke PostgreSQL; **docker-стек Oracle + PostgreSQL** (как `run.sh`) с проверкой утечек под valgrind; **ZTS-стресс** (PHP ZTS из исходников, 30 потоков, PHPT под ZTS)
 - `.github/workflows/nightly.yml` — полный docker-стек, ZTS-стресс и проверка утечек под valgrind (`docker/test/leak-check.sh`) по расписанию
 - `.github/workflows/release.yml` — полная матрица 8.2–8.6 через `scripts/build.sh`
 

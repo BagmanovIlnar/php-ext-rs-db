@@ -44,3 +44,10 @@ done
 
 echo '== running tests =='
 docker compose run --rm test
+
+echo '== valgrind: PostgreSQL smoke under valgrind =='
+docker compose run --rm test bash docker/test/leak-check.sh
+
+echo '== ZTS stress (PHP ZTS built from source) + PHPT on ZTS =='
+docker compose build test-zts
+docker compose run --rm -T test-zts bash docker/zts/stress.sh

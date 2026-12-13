@@ -151,6 +151,27 @@ jobs:
       - name: Start PostgreSQL + Oracle Free and run the suite
         working-directory: docker/test
         run: docker compose run --rm -T test
+      - name: Valgrind (PostgreSQL smoke under valgrind, same target cache)
+        working-directory: docker/test
+        run: docker compose run --rm -T test bash docker/test/leak-check.sh
+      - name: Stop databases
+        if: always()
+        working-directory: docker/test
+        run: docker compose down -v
+
+  zts-stress:
+    # ZTS PHP is built from source (docker/zts/Dockerfile): 30 threads contending
+    # for the pool, LOB locators across threads (Oracle), PHPT suite on ZTS.
+    name: ZTS stress (docker stack)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build ZTS image, run the stress
+        working-directory: docker/test
+        run: |
+          docker compose build test-zts
+          docker compose run --rm -T test-zts bash docker/zts/stress.sh
       - name: Stop databases
         if: always()
         working-directory: docker/test
