@@ -336,6 +336,22 @@ cargo test --workspace --all-features        # unit + robustness (fuzz-like DSN/
 
 Details: [`docker/test/README.md`](docker/test/README.md).
 
+### Rules for every change
+
+1. Every change — a fix, a feature, a refactor — runs the whole set, not only the tests of the
+   files it touched: `fmt`, `clippy -D warnings`, unit tests, `smoke_pg`, `smoke_oracle`, PHPT;
+   ZTS stress and the valgrind check on top of it when the pool, LOB/stream lifetimes or the
+   request shutdown are involved (`cd docker/test && ./run.sh` is the minimum).
+2. Every fixed defect gets a regression test that fails on the old code and passes on the new one;
+   the commit body names the test.
+3. Every new behaviour, method, INI key or DSN option ships with its tests in the same commit:
+   the happy path, the refusal path and the edge of the range (0, max, past the end).
+4. Tests are deterministic: no random sleeps, no reliance on rows or settings left by an earlier
+   run — they must pass on a freshly created database (`RSDB_DSN=…/rsdb_fresh`).
+5. A test is never deleted or weakened because it is in the way of a change. A change of the
+   public contract updates the test, the stub (`007_stub_sync.phpt` guards it) and the docs
+   together, and says so in the commit.
+
 ## Docker / CI
 
 - `docker/test/` — one-command test environment: PostgreSQL + Oracle containers and a test image
