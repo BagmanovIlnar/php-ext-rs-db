@@ -155,7 +155,7 @@ database `max_connections` (Oracle `PROCESSES`/`SESSIONS`, PostgreSQL `max_conne
 | Value | PostgreSQL | Oracle |
 | --- | --- | --- |
 | `0` | nothing | nothing — for PgBouncer in transaction mode, or when every request sets its state |
-| `1` (default) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — clears PL/SQL package state but **not** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS parameters, roles, application context |
+| `1` (default) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — clears PL/SQL package state but **not** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS parameters, roles. A connection on which the application ran `ALTER SESSION` / `SET ROLE` (also inside a block) is **closed instead of pooled** (`dirty_sessions_closed` in `getPoolStats()`); other state (`DBMS_APPLICATION_INFO`, context) is left as is |
 | `2` | soft: without `DEALLOCATE ALL`, prepared statements survive | same as `1` |
 | `3` | the connection is **closed** instead of pooled | the same — strict isolation, every request gets a fresh session (costs a connect per request) |
 
@@ -357,7 +357,7 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - `sslmode=verify-ca` / `verify-full` need a CA (`sslrootcert` or the system store).
 - `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
-- `session_reset=1` does not undo Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA` changes — use `session_reset=3` for strict isolation.
+- `session_reset=1` does not undo Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA` changes; instead a connection that ran `ALTER SESSION` / `SET ROLE` is closed at release (`dirty_sessions_closed`), so the pool never leaks them. `session_reset=3` only for state the extension cannot see.
 - While a stream or LOB is open, any other statement on the same connection ends it first.
 
 ## License

@@ -877,7 +877,7 @@ impl RsDataBaseConnect {
 
     /// Process-wide pool and query counters: `connects`, `connect_errors`,
     /// `reconnects`, `validation_failures`, `rollbacks_failed`, `resets_failed`,
-    /// `removed_broken`, `removed_expired`, `panics`, `pool_exhausted`,
+    /// `dirty_sessions_closed`, `removed_broken`, `removed_expired`, `panics`, `pool_exhausted`,
     /// `pool_timeouts`, `waits`, `wait_ms_total`, `queries`, `query_errors`,
     /// `rows_returned`, `query_ms_total`, `query_ms_max`, `last_broken_reason`
     /// (why the last connection was discarded), plus the live `open` / `busy` /
@@ -902,6 +902,10 @@ impl RsDataBaseConnect {
                     long_zval(m.rollbacks_failed as i64),
                 ),
                 ("resets_failed".into(), long_zval(m.resets_failed as i64)),
+                (
+                    "dirty_sessions_closed".into(),
+                    long_zval(m.dirty_sessions_closed as i64),
+                ),
                 ("removed_broken".into(), long_zval(m.removed_broken as i64)),
                 (
                     "removed_expired".into(),

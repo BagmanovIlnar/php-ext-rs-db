@@ -175,6 +175,39 @@ must_true(is_array($info) && $info['kind'] === 'syntax' && $info['code'] === 'OR
 $stats = RsDataBaseConnect::getPoolStats();
 must_true($stats['queries'] >= 10 && $stats['connects'] >= 1 && $stats['panics'] === 0, var_export($stats, true));
 
+// ---- session_reset=1 (bug.md §5.1): a connection that ran ALTER SESSION is closed at release,
+// never reused; a literal mentioning it is not a statement
+$schemaSql = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS s FROM dual";
+$scalar = function (RsDataBaseConnect $c, string $sql): string {
+    $q = $c->prepare($sql);
+    must_true($q->execute(), $q->getErrorMessage() ?? $sql);
+    return strtolower((string) (array_change_key_case($q->fetchRow() ?? [], CASE_LOWER)['s'] ?? ''));
+};
+$one = RsDataBaseConnect::getNewInstance($dsn, true);
+$clean = $scalar($one, $schemaSql);
+$one->close();
+RsDataBaseConnect::resetPoolStats();
+$one = RsDataBaseConnect::getNewInstance($dsn, true);
+$scalar($one, "SELECT 'ALTER SESSION SET CURRENT_SCHEMA = SYSTEM' AS s FROM dual");
+$one->close();
+$dirty = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'] ?? -1;
+$one = RsDataBaseConnect::getNewInstance($dsn, true);
+$one->prepare('ALTER SESSION SET CURRENT_SCHEMA = SYSTEM')->execute();
+must_true($scalar($one, $schemaSql) === 'system', 'ALTER SESSION must take effect');
+$one->close();
+$dirty2 = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'] ?? -1;
+$one = RsDataBaseConnect::getNewInstance($dsn, true);
+$one->prepare("BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET NLS_DATE_FORMAT = ''YYYY-MM-DD'''; END;")->execute();
+$one->close();
+$dirty3 = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'] ?? -1;
+$fresh = RsDataBaseConnect::getNewInstance($dsn, true);
+$freshSchema = $scalar($fresh, $schemaSql);
+$fresh->close();
+must_true(
+    $dirty === 0 && $dirty2 === 1 && $dirty3 === 2 && $freshSchema === $clean,
+    "dirty sessions: literal=$dirty alter=$dirty2 block=$dirty3, schema '$freshSchema' vs clean '$clean'"
+);
+
 $db->beginTransaction();
 $q = $db->prepare('SELECT :n + 1 AS n FROM dual');
 $q->bindValue('n', 41, -1, RsDataBasePrepare::INTEGER);

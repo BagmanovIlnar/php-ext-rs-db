@@ -139,7 +139,11 @@ $q->bindValue('from_id', 1)->bindValue('is_active', 1)->bindValue('lim', 10);
   `ORA-01456`, `kind = transaction`.
 - Ошибка оператора откатывает только этот оператор — транзакцию можно продолжать (как `statement_rollback`
   в PostgreSQL).
-- `session_reset=1` (RESET_PACKAGE) не отменяет `ALTER SESSION`, NLS, `CURRENT_SCHEMA`, роли, контекст
-  приложения. Меняете сессию — ставьте состояние в начале каждого запроса или `session_reset=3`.
+- `session_reset=1` (RESET_PACKAGE) сбрасывает состояние PL/SQL-пакетов, но не `ALTER SESSION`, NLS,
+  `CURRENT_SCHEMA`, роли. Поэтому соединение, на котором приложение выполнило `ALTER SESSION …`, `SET ROLE …`,
+  `SET CONSTRAINT …` (в том числе внутри блока — `EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`),
+  **закрывается при возврате в пул, а не переиспользуется** — считать по `getPoolStats()['dirty_sessions_closed']`.
+  Остальные соединения пула переиспользуются как обычно. Контекст приложения и `DBMS_APPLICATION_INFO` не
+  отслеживаются: задаёте их — устанавливайте в начале каждого запроса или ставьте `session_reset=3`.
 - Перебой соединения (3113, 3135, …) → `connection_lost = true`, следующая операция вне транзакции
   выполняется на переподключённом соединении.

@@ -199,7 +199,7 @@ final class RsDataBaseConnect
 
     /**
      * Process-wide pool and query counters (bug.md §4/§11): connects, connect_errors,
-     * reconnects, validation_failures, rollbacks_failed, resets_failed, removed_broken,
+     * reconnects, validation_failures, rollbacks_failed, resets_failed, dirty_sessions_closed, removed_broken,
      * removed_expired, panics, pool_exhausted, pool_timeouts, waits, wait_ms_total,
      * queries, query_errors, rows_returned, query_ms_total, query_ms_max, last_broken_reason (string|null), open, busy, free.
      *

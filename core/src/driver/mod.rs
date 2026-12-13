@@ -126,6 +126,11 @@ pub trait DatabaseDriver: Send {
     }
     /// Drop the open stream (if any).
     fn close_stream(&mut self) {}
+    /// Whether the pool may hand this connection to the next lease after the
+    /// session reset (false: the application changed state the reset undoes not).
+    fn session_reusable(&self) -> bool {
+        true
+    }
 
     /// Run the one-row `sql` and keep the LOB of column `column` (first column
     /// when empty) open for chunked access. PostgreSQL: the column is a
@@ -387,6 +392,9 @@ impl DatabaseDriver for oracle::OracleConnection {
     }
     fn discard_session(&mut self, mode: SessionResetMode) -> Result<(), Error> {
         oracle::OracleConnection::discard_session(self, mode)
+    }
+    fn session_reusable(&self) -> bool {
+        oracle::OracleConnection::session_reusable(self)
     }
     fn close(self: Box<Self>) {
         oracle::OracleConnection::close(*self)

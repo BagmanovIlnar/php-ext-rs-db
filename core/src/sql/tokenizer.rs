@@ -290,6 +290,30 @@ fn classify_kind(
     }
 }
 
+/// Whether `sql` changes Oracle session state that `DBMS_SESSION.RESET_PACKAGE`
+/// cannot undo, so the connection must not be reused: `ALTER SESSION …`,
+/// `SET ROLE …`, `SET CONSTRAINT[S] …`, or any text doing it inside a PL/SQL
+/// block (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`).
+/// ponytail: substring heuristic on the uppercased text — a comment mentioning
+/// `ALTER SESSION` costs one reconnect, a dynamic statement assembled from
+/// pieces is invisible (`session_reset=3` for that).
+pub fn alters_session_state(sql: &str) -> bool {
+    let up = sql.trim_start().to_ascii_uppercase();
+    if up.starts_with("ALTER SESSION")
+        || up.starts_with("SET ROLE")
+        || up.starts_with("SET CONSTRAINT")
+    {
+        return true;
+    }
+    // Blocks only: a literal in plain SQL is not a statement.
+    matches!(
+        first_significant_word(sql).as_deref(),
+        Some("BEGIN") | Some("DECLARE")
+    ) && (up.contains("ALTER SESSION")
+        || up.contains("DBMS_SESSION.SET_")
+        || up.contains("SET ROLE "))
+}
+
 fn has_returning_into(sql: &str) -> bool {
     let upper = sql.to_ascii_uppercase();
     if !upper.contains("RETURNING") {
@@ -943,6 +967,31 @@ mod tests {
         let p = ParsedSql::parse(DriverKind::Pg, sql);
         assert_eq!(p.placeholders.len(), 1);
         assert_eq!(p.placeholders[0].name, "real_bind");
+    }
+
+    #[test]
+    fn session_state_detection() {
+        for sql in [
+            "ALTER SESSION SET CURRENT_SCHEMA = SYSTEM",
+            "alter session set nls_date_format = 'YYYY-MM-DD'",
+            "  SET ROLE APP_ROLE",
+            "SET CONSTRAINT ALL DEFERRED",
+            "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET SQL_TRACE = TRUE'; END;",
+            "BEGIN dbms_session.set_nls('NLS_DATE_FORMAT', '''DD-MM-YYYY'''); END;",
+            "DECLARE r VARCHAR2(30); BEGIN EXECUTE IMMEDIATE 'SET ROLE ' || r; END;",
+        ] {
+            assert!(alters_session_state(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t WHERE name = 'ALTER SESSION'",
+            "UPDATE t SET role = 1",
+            "INSERT INTO t (a) VALUES (:a)",
+            "BEGIN DBMS_APPLICATION_INFO.SET_MODULE('m', 'a'); END;",
+            "BEGIN EXECUTE IMMEDIATE 'TRUNCATE TABLE t'; END;",
+            "SET TRANSACTION READ ONLY",
+        ] {
+            assert!(!alters_session_state(sql), "{sql}");
+        }
     }
 
     #[test]

@@ -98,6 +98,7 @@ print_r(RsDataBaseConnect::getPoolStats());
 | --- | --- |
 | `connects`, `connect_errors`, `reconnects`, `validation_failures` | подключения к серверу, неудачные подключения, прозрачные переподключения, провалы проверки простаивающих |
 | `rollbacks_failed`, `resets_failed` | не удалось откатить / сбросить сессию при возврате слота |
+| `dirty_sessions_closed` | Oracle: соединения, закрытые при возврате, потому что приложение выполняло на них `ALTER SESSION` / `SET ROLE` (см. [Oracle](07-oracle)) |
 | `removed_broken`, `removed_expired`, `last_broken_reason` | слоты, выброшенные из пула (сломанные / по `persistent_timeout_s`), причина последней поломки |
 | `pool_exhausted`, `pool_timeouts`, `waits`, `wait_ms_total` | исчерпание пула (NTS), таймауты ожидания (ZTS), сколько ждали |
 | `queries`, `query_errors`, `rows_returned`, `query_ms_total`, `query_ms_max` | запросы, ошибки, строки, время |

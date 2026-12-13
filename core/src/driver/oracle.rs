@@ -8,6 +8,7 @@ use crate::config::{GlobalConfig, SessionResetMode};
 use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
 use crate::dsn::{AccessMode, ColumnCase, Dsn, OracleMode, OracleProtocol};
 use crate::error::{DbError, Error};
+use crate::sql::tokenizer::alters_session_state;
 use crate::tx::{TransactionState, TxSnapshot};
 use oracle::sql_type::Lob;
 use oracle::sql_type::{OracleType, RefCursor, ToSql};
@@ -25,6 +26,10 @@ pub struct OracleConnection {
     /// Open LOB (bug.md §5.3 / §11.5): ODPI-C locators are ref-counted handles
     /// independent of the statement, so they are plain owned values here.
     lob: Option<OraLob>,
+    /// The application ran something `DBMS_SESSION.RESET_PACKAGE` cannot undo
+    /// (`ALTER SESSION`, `SET ROLE`, …): the pool closes this connection at
+    /// release instead of leaking its state to the next lease.
+    session_dirty: bool,
 }
 
 enum OracleKindChoice {
@@ -153,6 +158,7 @@ impl OracleConnection {
             access_mode: dsn.access_mode,
             stream: None,
             lob: None,
+            session_dirty: false,
         })
     }
 
@@ -221,11 +227,19 @@ impl OracleConnection {
     ) -> Result<ExecuteOutcome, Error> {
         self.close_stream();
         self.close_lob();
+        // Flagged even if the statement then fails: the session may be half-altered.
+        if alters_session_state(sql) {
+            self.session_dirty = true;
+        }
         let r = self.prepare_execute_specs_inner(sql, binds, column_case);
         if r.is_ok() {
             self.tx.statement_executed();
         }
         r
+    }
+
+    pub fn session_reusable(&self) -> bool {
+        !self.session_dirty
     }
 
     fn prepare_execute_specs_inner(

@@ -155,7 +155,7 @@ rs_database_connect.stmt_cache_size=20
 | Значение | PostgreSQL | Oracle |
 | --- | --- | --- |
 | `0` | ничего | ничего — для PgBouncer в transaction-режиме или когда каждый запрос сам задаёт своё состояние |
-| `1` (по умолчанию) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — сбрасывает состояние PL/SQL-пакетов, но **не** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS-параметры, роли, контекст приложения |
+| `1` (по умолчанию) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — сбрасывает состояние PL/SQL-пакетов, но **не** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS-параметры, роли. Соединение, на котором приложение выполняло `ALTER SESSION` / `SET ROLE` (в том числе внутри блока), **закрывается вместо возврата в пул** (`dirty_sessions_closed` в `getPoolStats()`); прочее (`DBMS_APPLICATION_INFO`, контексты) не трогается |
 | `2` | мягкий: без `DEALLOCATE ALL`, prepared statements остаются | как `1` |
 | `3` | соединение **закрывается**, а не возвращается в пул | то же — строгая изоляция, каждый запрос получает свежую сессию (цена — подключение на запрос) |
 
@@ -359,7 +359,7 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 - `sslmode=verify-ca` / `verify-full` требуют CA (`sslrootcert` или системное хранилище).
 - `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` — мягкий лимит (размер записи оценивается: строки SQL + плоская цена на элемент).
-- `session_reset=1` не отменяет Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA` — для строгой изоляции используйте `session_reset=3`.
+- `session_reset=1` не отменяет Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA`; вместо этого соединение, выполнявшее `ALTER SESSION` / `SET ROLE`, закрывается при возврате (`dirty_sessions_closed`) — такое состояние не утекает в следующий запрос. `session_reset=3` — только для состояния, которое расширение не видит.
 - Пока открыт поток или LOB, любой другой оператор на том же соединении завершает его.
 
 ## Лицензия

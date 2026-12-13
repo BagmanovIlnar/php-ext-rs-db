@@ -773,7 +773,13 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
         let _ = conn.rollback();
         false
     } else if conn.rollback().is_ok() {
-        if cfg.session_reset == SessionResetMode::Off
+        if cfg.session_reset != SessionResetMode::Off && !conn.session_reusable() {
+            // The application altered Oracle session state RESET_PACKAGE cannot
+            // undo (ALTER SESSION, SET ROLE): only this connection is closed,
+            // the rest of the pool keeps reusing (bug.md §5.1).
+            m.dirty_sessions_closed.fetch_add(1, Ordering::Relaxed);
+            false
+        } else if cfg.session_reset == SessionResetMode::Off
             || conn.discard_session(cfg.session_reset).is_ok()
         {
             true
