@@ -32,6 +32,7 @@ pub struct OracleConnection {
     session_dirty: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OracleKindChoice {
     Clob,
     Nclob,
@@ -196,12 +197,18 @@ impl OracleConnection {
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
+        // A LOB write needs the row lock and the stream's cursor the transaction:
+        // both end with it (the PHP objects get "no longer active" on the next call).
+        self.close_stream();
+        self.close_lob();
         self.conn.commit().map_err(map_err)?;
         self.tx.ended();
         Ok(())
     }
 
     pub fn rollback(&mut self) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         self.conn.rollback().map_err(map_err)?;
         self.tx.ended();
         Ok(())
@@ -365,27 +372,19 @@ impl OracleConnection {
 
     /// Build the statement and apply named binds (the loop shared by the
     /// materialized and the streaming SELECT paths).
+    /// Build the statement and apply named binds (the loop shared by the
+    /// materialized and the streaming SELECT paths).
     fn build_bound_statement(&mut self, sql: &str, binds: &[BindSpec]) -> Result<Statement, Error> {
-        self.build_statement(sql, binds, false)
+        self.build_statement(sql, binds)
     }
 
-    /// `lob_locator`: LOB columns are fetched as locators (`Clob` / `Blob`)
-    /// instead of being copied into strings.
-    fn build_statement(
-        &mut self,
-        sql: &str,
-        binds: &[BindSpec],
-        lob_locator: bool,
-    ) -> Result<Statement, Error> {
+    /// LOB columns are defined as **locators** in every statement (one define
+    /// mode for all: the statement cache, keyed by SQL text, would otherwise hand
+    /// out a statement with the other define — ORA-03106). Nothing is transferred
+    /// at fetch time; `cell_from_row` reads the data after the size check.
+    fn build_statement(&mut self, sql: &str, binds: &[BindSpec]) -> Result<Statement, Error> {
         let mut builder = self.conn.statement(sql);
-        if lob_locator {
-            builder.lob_locator();
-            // The statement cache is keyed by SQL text. A regular execute of the
-            // same SELECT (CLOB defined as string) cached under that text used to be
-            // handed out here with the locator define and fail with ORA-03106; a
-            // per-SQL tag keeps both variants apart (see tests/smoke_oracle.php).
-            builder.tag(format!("rsdb:lob:{sql}"));
-        }
+        builder.lob_locator();
         let mut stmt = builder.build().map_err(map_err)?;
         for b in binds {
             let bind_name = b.name.trim_start_matches(':');
@@ -581,7 +580,7 @@ impl OracleConnection {
             b.check_lob_limit()?;
         }
         self.begin_readonly_if_needed()?;
-        let mut stmt = self.build_statement(sql, binds, true)?;
+        let mut stmt = self.build_statement(sql, binds)?;
         let row = stmt.query_row(&[]).map_err(map_err)?;
         let info = row.column_info();
         let idx = if column.is_empty() {
@@ -725,7 +724,8 @@ fn sanitize_ident(name: &str) -> String {
 /// OUT VARCHAR2 buffer size from `setSize()` (default 4000, capped at 32767).
 fn out_varchar2_size(size: i64) -> u32 {
     if size > 0 {
-        (size as u32).min(32_767)
+        // clamp in i64: `size as u32` would wrap for sizes above u32::MAX
+        size.min(32_767) as u32
     } else {
         4_000
     }
@@ -903,11 +903,15 @@ fn read_out_bind(
 /// before any data is read (characters for CLOB/NCLOB — a lower bound of the
 /// bytes), then the data comes in chunks of at most 1 MiB and the limit is
 /// re-checked while it grows. Memory stays ≤ limit + chunk.
-fn read_whole_lob(mut lob: OracleLobKind, max: usize, name: &str) -> Result<Vec<u8>, Error> {
+/// Read a whole LOB through its locator: the size is checked **before** any data
+/// transfer, then the data is read in chunks with the limit re-checked, so the
+/// peak memory is bounded by `max` whatever the LOB size is. `what` names the
+/// value in the error (`OUT bind 'x'` / `column 'doc'`).
+fn read_whole_lob(mut lob: OracleLobKind, max: usize, what: &str) -> Result<Vec<u8>, Error> {
     let size = lob.size()?;
     if size > max as u64 {
         return Err(Error::Bind(format!(
-            "OUT bind '{name}' is {size} characters/bytes and exceeds lob_max_bytes={max}; use fetchLobStream()"
+            "{what} is {size} characters/bytes and exceeds lob_max_bytes={max}; use fetchLobStream()"
         )));
     }
     let mut out = Vec::new();
@@ -922,7 +926,7 @@ fn read_whole_lob(mut lob: OracleLobKind, max: usize, name: &str) -> Result<Vec<
         out.extend_from_slice(&buf[..n]);
         if out.len() > max {
             return Err(Error::Bind(format!(
-                "OUT bind '{name}' exceeds lob_max_bytes={max}; use fetchLobStream()"
+                "{what} exceeds lob_max_bytes={max}; use fetchLobStream()"
             )));
         }
     }
@@ -933,6 +937,8 @@ fn read_whole_lob(mut lob: OracleLobKind, max: usize, name: &str) -> Result<Vec<
 enum ColKind {
     /// NUMBER / BINARY_FLOAT / BINARY_DOUBLE: canonical numeric text.
     Number,
+    /// CLOB / NCLOB / BLOB: fetched as a locator, size checked before any data is read.
+    Lob(OracleKindChoice),
     /// Character-ish types: never converted to numbers (keeps `'007'` intact).
     Text,
     /// Binary types.
@@ -948,9 +954,10 @@ fn col_kind(t: &OracleType) -> ColKind {
         | OracleType::BinaryFloat
         | OracleType::BinaryDouble
         | OracleType::Int64 => ColKind::Number,
-        OracleType::Raw(_) | OracleType::LongRaw | OracleType::BLOB | OracleType::BFILE => {
-            ColKind::Bytes
-        }
+        OracleType::Raw(_) | OracleType::LongRaw | OracleType::BFILE => ColKind::Bytes,
+        OracleType::CLOB => ColKind::Lob(OracleKindChoice::Clob),
+        OracleType::NCLOB => ColKind::Lob(OracleKindChoice::Nclob),
+        OracleType::BLOB => ColKind::Lob(OracleKindChoice::Blob),
         OracleType::Object(_) | OracleType::RefCursor | OracleType::Boolean => ColKind::Other,
         _ => ColKind::Text,
     }
@@ -1040,7 +1047,56 @@ fn cell_from_row(row: &Row, idx: usize, kind: ColKind) -> Result<DbValue, Error>
             Err(e) => Err(map_err(e)),
         }
     };
+    let lob = |row: &Row, choice: OracleKindChoice| -> Result<DbValue, Error> {
+        // The locator is already in the row (ODPI-C fetches LOB columns as
+        // locators); nothing is transferred until `read_whole_lob` reads it.
+        let name = format!("column '{}'", row.column_info()[idx].name());
+        match choice {
+            OracleKindChoice::Clob => match row.get::<_, Option<oracle::sql_type::Clob>>(idx) {
+                Ok(Some(l)) => {
+                    let b = read_whole_lob(
+                        OracleLobKind::Clob(l),
+                        GlobalConfig::get().lob_max_bytes,
+                        &name,
+                    )?;
+                    String::from_utf8(b).map(DbValue::String).map_err(|_| {
+                        Error::Driver(format!(
+                            "{name}: CLOB is not valid UTF-8 (check the client character set)"
+                        ))
+                    })
+                }
+                Ok(None) => Ok(DbValue::Null),
+                Err(e) => Err(map_err(e)),
+            },
+            OracleKindChoice::Nclob => match row.get::<_, Option<oracle::sql_type::Nclob>>(idx) {
+                Ok(Some(l)) => {
+                    let b = read_whole_lob(
+                        OracleLobKind::Nclob(l),
+                        GlobalConfig::get().lob_max_bytes,
+                        &name,
+                    )?;
+                    String::from_utf8(b).map(DbValue::String).map_err(|_| {
+                        Error::Driver(format!(
+                            "{name}: NCLOB is not valid UTF-8 (check the client character set)"
+                        ))
+                    })
+                }
+                Ok(None) => Ok(DbValue::Null),
+                Err(e) => Err(map_err(e)),
+            },
+            OracleKindChoice::Blob => match row.get::<_, Option<oracle::sql_type::Blob>>(idx) {
+                Ok(Some(l)) => Ok(DbValue::Bytes(read_whole_lob(
+                    OracleLobKind::Blob(l),
+                    GlobalConfig::get().lob_max_bytes,
+                    &name,
+                )?)),
+                Ok(None) => Ok(DbValue::Null),
+                Err(e) => Err(map_err(e)),
+            },
+        }
+    };
     match kind {
+        ColKind::Lob(choice) => lob(row, choice),
         ColKind::Number => match row.get::<_, Option<String>>(idx) {
             Ok(Some(s)) => Ok(parse_oracle_number(&s)),
             Ok(None) => Ok(DbValue::Null),
@@ -1088,5 +1144,6 @@ mod tests {
         assert_eq!(out_varchar2_size(0), 4_000);
         assert_eq!(out_varchar2_size(100), 100);
         assert_eq!(out_varchar2_size(400_000), 32_767);
+        assert_eq!(out_varchar2_size(1 << 40), 32_767);
     }
 }

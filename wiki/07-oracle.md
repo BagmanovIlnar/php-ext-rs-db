@@ -8,7 +8,7 @@
 | `BINARY_FLOAT` / `BINARY_DOUBLE` | `float` |
 | `VARCHAR2` / `NVARCHAR2` / `CHAR` | `string` |
 | `DATE` / `TIMESTAMP` | `string` в формате NLS сессии (по умолчанию `DD-MON-YY`, `DD-MON-RR HH.MI.SSXFF AM`) — форматируйте в SQL: `TO_CHAR(d, 'YYYY-MM-DD')` |
-| `CLOB` / `NCLOB` / `BLOB` | `string` целиком, но не больше `lob_max_bytes` (16 МиБ); длиннее — ошибка `bind` «exceeds lob_max_bytes», читайте `fetchLobStream()` |
+| `CLOB` / `NCLOB` / `BLOB` | `string` целиком, но не больше `lob_max_bytes` (16 МиБ): локатор, размер проверен до чтения; длиннее — ошибка `bind` «exceeds lob_max_bytes», читайте `fetchLobStream()` |
 | `REF CURSOR` OUT | объект `RsDataBaseCursor` |
 | collections | IN — нативно при TDO; OUT / IN OUT не поддерживаются |
 

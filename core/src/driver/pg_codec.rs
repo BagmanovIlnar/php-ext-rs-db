@@ -315,8 +315,12 @@ fn decode_numeric(col: &str, ty: &Type, raw: &[u8]) -> Result<String, Error> {
     let weight = i16::from_be_bytes([raw[2], raw[3]]) as i32;
     let sign = u16::from_be_bytes([raw[4], raw[5]]);
     let dscale = u16::from_be_bytes([raw[6], raw[7]]) as usize;
-    if sign == 0xC000 {
-        return Ok("NaN".into());
+    match sign {
+        0x0000 | 0x4000 => {} // positive / negative
+        0xC000 => return Ok("NaN".into()),
+        0xD000 => return Ok("Infinity".into()), // PostgreSQL 14+
+        0xF000 => return Ok("-Infinity".into()),
+        _ => return Err(bad(col, ty, "bad numeric sign code")),
     }
     if raw.len() < 8 + ndigits * 2 {
         return Err(bad(col, ty, "truncated numeric"));
@@ -466,6 +470,30 @@ mod tests {
             raw.extend_from_slice(&v.to_be_bytes());
         }
         assert_eq!(decode_numeric("n", &Type::NUMERIC, &raw).unwrap(), "0.05");
+    }
+
+    #[test]
+    fn numeric_special_values() {
+        // ndigits=0 weight=0 dscale=0 + the sign code
+        let raw = |sign: u16| -> Vec<u8> {
+            [0u16, 0, sign, 0]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect()
+        };
+        assert_eq!(
+            decode_numeric("n", &Type::NUMERIC, &raw(0xC000)).unwrap(),
+            "NaN"
+        );
+        assert_eq!(
+            decode_numeric("n", &Type::NUMERIC, &raw(0xD000)).unwrap(),
+            "Infinity"
+        );
+        assert_eq!(
+            decode_numeric("n", &Type::NUMERIC, &raw(0xF000)).unwrap(),
+            "-Infinity"
+        );
+        assert!(decode_numeric("n", &Type::NUMERIC, &raw(0xE000)).is_err());
     }
 
     #[test]

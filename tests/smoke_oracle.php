@@ -131,10 +131,51 @@ $db->rollBack();
 // ---- isWritable() reflects the row lock: only SELECT ... FOR UPDATE makes the LOB writable ----
 $lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = :id')->bindValue('id', 7)->fetchLobStream('doc');
 must_true($lob instanceof RsDataBaseLob && !$lob->isWritable(), 'isWritable() is false without FOR UPDATE');
+$roErr = false;
+try {
+    $lob->write('x');
+} catch (RsDataBaseException $e) {
+    $roErr = str_contains($e->getMessage(), 'read-only');
+}
+must_true($roErr, 'write() without FOR UPDATE is refused before the driver is called');
 $lob->close();
 $lob = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
 must_true($lob instanceof RsDataBaseLob && $lob->isWritable(), 'isWritable() is true with FOR UPDATE');
 $lob->close();
+// an older LOB object must not address the newer LOB of the same connection
+$lobA = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
+$lobB = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
+$staleErr = false;
+try {
+    $lobA->read(10);
+} catch (RsDataBaseException $e) {
+    $staleErr = str_contains($e->getMessage(), 'no longer active');
+}
+must_true($staleErr && $lobB->getSize() > 0, 'older LOB object is inactive after a newer fetchLobStream()');
+$lobB->close();
+$lobA->close();
+
+// ---- commit()/rollBack() end the open LOB and stream too (the row lock and the cursor need the transaction) ----
+$db->beginTransaction();
+$lob = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
+$db->commit();
+$afterCommit = false;
+try {
+    $lob->read(10);
+} catch (RsDataBaseException $e) {
+    $afterCommit = true;
+}
+must_true($afterCommit && $db->getTransactionLevel() === 0, 'LOB is inactive after commit()');
+$db->beginTransaction();
+$st = $db->prepare('SELECT level AS n FROM dual CONNECT BY level <= 5');
+$st->executeStreaming(2);
+$st->fetchRow();
+$db->rollBack();
+$rest = 0;
+while ($st->fetchRow() !== null) {
+    $rest++;
+}
+must_true($rest <= 1 && $db->getTransactionLevel() === 0, "stream ends after rollBack(): $rest rows left");
 
 // ---- lob_max_bytes: a CLOB fetched as a whole (regular SELECT, OUT bind) is refused beyond the limit; it still streams ----
 $db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 8')->execute();

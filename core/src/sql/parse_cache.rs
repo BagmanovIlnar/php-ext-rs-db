@@ -93,11 +93,16 @@ impl ParseCacheInner {
     /// per-item estimate for the placeholder / segment vectors (bug.md §8).
     fn entry_bytes(sql: &str, parsed: &ParsedSql) -> usize {
         sql.len()
+            + parsed.original_sql.len()
             + parsed.normalized_sql.len()
             + parsed.converted_sql.len()
             + 64
-            + parsed.placeholders.len() * 64
-            + parsed.segments.len() * 48
+            + parsed
+                .placeholders
+                .iter()
+                .map(|p| std::mem::size_of::<crate::sql::tokenizer::Placeholder>() + p.name.len())
+                .sum::<usize>()
+            + parsed.segments.len() * std::mem::size_of::<crate::sql::tokenizer::SqlSegment>()
     }
 
     fn get_or_parse(&mut self, driver: DriverKind, sql: &str) -> ParsedSql {

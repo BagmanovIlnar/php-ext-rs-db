@@ -791,21 +791,55 @@ impl RsDataBaseConnect {
         let state = self_.state.clone();
         let callable = ZendCallable::new(callback)
             .map_err(|_| usage_error("transaction() expects a callable"))?;
+        let outer = state.borrow().tx.level;
         begin_tx(&state).map_err(php_exception)?;
+        let mine = outer + 1;
+        // Unwind every level the callback left open on top of `outer` (its own
+        // `beginTransaction()` calls too), so the guard's transaction always ends.
+        let unwind = |commit: bool, warn: bool| -> Result<(), Error> {
+            loop {
+                let level = state.borrow().tx.level;
+                if level < mine {
+                    // The callback closed the guard's level itself (commit()/rollBack()).
+                    return Ok(());
+                }
+                let r = if commit {
+                    commit_tx(&state)
+                } else {
+                    rollback_tx(&state)
+                };
+                if let Err(e) = r {
+                    if warn {
+                        php_warning(&format!(
+                            "RsDataBaseConnect::transaction(): {} of the callback's transaction failed: {}",
+                            if commit { "commit" } else { "rollback" },
+                            e
+                        ));
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+                if level == mine {
+                    return Ok(());
+                }
+            }
+        };
         match callable.try_call(vec![]) {
             Ok(rv) => {
                 let is_false = matches!(rv.bool(), Some(false));
-                if is_false {
-                    rollback_tx(&state).map_err(php_exception)?;
+                // A failed transaction (25P02) cannot be committed: roll it back.
+                let failed = state.borrow().tx.failed;
+                if is_false || failed {
+                    unwind(false, false).map_err(php_exception)?;
                     return Ok(bool_zval(false));
                 }
-                commit_tx(&state).map_err(php_exception)?;
+                unwind(true, false).map_err(php_exception)?;
                 Ok(rv)
             }
             Err(e) => {
                 // Roll back what the callback started; the exception the callback
                 // threw is re-thrown as-is (`try_call` took it out of EG(exception)).
-                let _ = rollback_tx(&state);
+                let _ = unwind(false, true);
                 // The user's exception stays pending in EG(exception) and is
                 // re-thrown as-is (`PhpException::throw` never replaces it).
                 Err(PhpException::from(e))

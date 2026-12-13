@@ -130,7 +130,7 @@ cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + весь на�
 | `parse_cache_entries` | `512` | Кеш разбора: максимум закешированных SQL; `0` выключает кеш (каждый оператор разбирается заново). |
 | `parse_cache_max_bytes` | `4194304` | Мягкий лимит памяти кеша разбора (4 МиБ). |
 | `parse_cache_max_sql_bytes` | `65536` | SQL длиннее этого разбирается, но не кешируется. |
-| `lob_max_bytes` | `16777216` | Максимум байт при чтении `CLOB` / `BLOB` / большого объекта **целиком** в строку (16 МиБ). Для больших значений — `fetchLobStream()` и `read()` кусками. |
+| `lob_max_bytes` | `16777216` | Максимум байт при чтении `CLOB` / `BLOB` / большого объекта **целиком** в строку (16 МиБ). Для больших значений — `fetchLobStream()` и `read()` кусками. Oracle CLOB / NCLOB / BLOB (колонки и OUT-биныды) проверяются по локатору **до** чтения данных — лимит ограничивает и память; устаревшие `LONG` / `LONG RAW` и PostgreSQL `bytea` передаются вместе со строкой независимо от лимита. |
 | `stmt_cache_size` | `20` | Записи серверного кеша операторов на соединение (ODPI-C для Oracle, prepared statements для PostgreSQL). `0` выключает. |
 
 Рекомендуемый INI для продакшена:
@@ -270,7 +270,8 @@ PHPStan / Psalm: `stubFiles: - vendor/bagmanovilnar/php-ext-rs-db/stubs/rs_datab
 ```php
 $db = RsDataBaseConnect::getInstance('pg://u:p@127.0.0.1:5432/db');
 
-// guard-транзакция: commit при нормальном выходе, rollBack() при исключении (оно пробрасывается дальше) или при `false`
+// guard-транзакция: commit при нормальном выходе, rollBack() при исключении (оно пробрасывается дальше) или при `false`;
+// все уровни, оставленные открытыми внутри callback (beginTransaction() без commit()), закрываются вместе с ним
 $db->transaction(function () use ($db) { $db->prepare('UPDATE t SET a = 1')->execute(); });
 
 // именованные savepoint'ы (не зависят от уровня вложенности beginTransaction())
@@ -378,7 +379,8 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 - `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` — мягкий лимит (размер записи оценивается: строки SQL + плоская цена на элемент).
 - Oracle `ALTER SESSION` / `SET ROLE` (в том числе внутри блока): соединение закрывается при возврате, следующий запрос подключается заново — см. раздел про `session_reset` выше.
-- Пока открыт поток или LOB, любой другой оператор или транзакционная операция на том же соединении (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) завершает его; следующий `fetchRow()` вернёт `null`.
+- Пока открыт поток или LOB, любой другой оператор или транзакционная операция на том же соединении (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) завершает его; следующий `fetchRow()` вернёт `null`, а старый объект `RsDataBaseLob` отвечает «no longer active» вместо доступа к новому LOB.
+- `RsDataBaseLob::write()` в LOB, открытый без права записи (`isWritable() === false`), отклоняется до вызова драйвера.
 
 ## Лицензия
 

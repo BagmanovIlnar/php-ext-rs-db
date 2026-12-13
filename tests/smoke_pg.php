@@ -222,6 +222,19 @@ $cnt = $db->prepare("SELECT count(*) AS n FROM smoke_stream WHERE v = 'rolled ba
 $cnt->execute();
 must_true((int) $cnt->fetchRow()['N'] === 0, 'guard rolled the insert back');
 must_true($db->transaction(function () { return false; }) === false && $db->getTransactionLevel() === $lvl, 'guard on false');
+// the guard owns its level: a callback that leaves beginTransaction() open does not leak it
+$r = $db->transaction(function () use ($db) {
+    $db->beginTransaction();
+    return 'left open';
+});
+must_true($r === 'left open' && $db->getTransactionLevel() === $lvl, 'guard closes the level the callback left open: level=' . $db->getTransactionLevel());
+$r = $db->transaction(function () use ($db) {
+    $db->beginTransaction();
+    $db->prepare("INSERT INTO smoke_stream (v) VALUES ('guard-unbalanced')")->execute();
+    return false;
+});
+$cnt->execute();
+must_true($r === false && (int) $cnt->fetchRow()['N'] === 0 && $db->getTransactionLevel() === $lvl, 'guard rolls back the unbalanced level on false');
 $db->beginTransaction();
 $db->savepoint('sp1');
 $db->prepare("INSERT INTO smoke_stream (v) VALUES ('after sp')")->execute();
@@ -369,6 +382,12 @@ $u = $db->prepare("INSERT INTO smoke_uniq VALUES ('a')");
 must_true($u->execute() === false && $u->getErrorInfo()['kind'] === 'constraint' && $u->getErrorInfo()['code'] === '23505', 'unique violation classified: ' . var_export($u->getErrorInfo(), true));
 must_true($db->prepare('SELECT 1 AS x')->execute(), 'statement_rollback keeps the transaction usable');
 
+// ---- numeric special values (PostgreSQL 14+): Infinity / -Infinity / NaN must not decode as numbers ----
+$q = $db->prepare("SELECT 'Infinity'::numeric AS a, '-Infinity'::numeric AS b, 'NaN'::numeric AS c");
+$q->execute();
+$row = $q->fetchRow();
+must_true($row['A'] === 'Infinity' && $row['B'] === '-Infinity' && $row['C'] === 'NaN', 'numeric special values: ' . var_export($row, true));
+
 // ---- LOB streaming (bug.md §5.3 / §11.5): large object read/write in chunks ----
 $db->prepare('CREATE TABLE IF NOT EXISTS smoke_lob (id int PRIMARY KEY, doc oid)')->execute();
 $loidQ = $db->prepare('SELECT lo_create(0) AS loid');
@@ -404,6 +423,16 @@ $lob->seek(300010);
 must_true($lob->eof() && $lob->read(1) === null && $lob->write('X') === 1 && $lob->getSize() === 300011, 'seek past EOF then write: size ' . $lob->getSize());
 $lob->seek(300005);
 must_true($lob->read(6) === "\0\0\0\0\0X" && $lob->getSize() === 300011, 'zero-filled gap: ' . $lob->getSize());
+// an older LOB object must not address the newer LOB of the same connection
+$lob2 = $db->prepare('SELECT doc FROM smoke_lob WHERE id = :id')->bindValue('id', 1)->fetchLobStream('doc');
+$staleErr = false;
+try {
+    $lob->read(10);
+} catch (RsDataBaseException $e) {
+    $staleErr = str_contains($e->getMessage(), 'no longer active');
+}
+must_true($staleErr && $lob2->getSize() === 300011, 'older LOB object is inactive after a newer fetchLobStream()');
+$lob2->close();
 $lob->close();
 $closedErr = false;
 try {

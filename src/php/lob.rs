@@ -66,6 +66,13 @@ impl RsDataBaseLob {
                 "the connection was reconnected or closed; the LOB is no longer valid",
             ));
         }
+        // Only the newest LOB object addresses the connection's LOB: an older
+        // object would otherwise read or write somebody else's data.
+        if s.open_lob != self.id {
+            return Err(usage_error(
+                "the LOB is no longer active: another fetchLobStream() or statement replaced it",
+            ));
+        }
         Ok(())
     }
 
@@ -164,6 +171,11 @@ impl RsDataBaseLob {
                 .dereference()
                 .binary::<u8>()
                 .ok_or_else(|| usage_error("write(): string expected"))?;
+            if !self.writable {
+                return Err(usage_error(
+                    "write(): the LOB is read-only (PostgreSQL: open inside a transaction; Oracle: SELECT ... FOR UPDATE)",
+                ));
+            }
             let n = self.with_conn(|c| c.write_lob(&bytes))?;
             Ok(n as i64)
         })

@@ -337,6 +337,7 @@ final class RsDataBaseConnect
     /**
      * Transaction guard: beginTransaction(), run $fn, commit() on return; rollBack()
      * when $fn throws (re-thrown) or returns false (returned as false). Nestable (savepoints).
+     * Levels $fn left open (beginTransaction() without commit()) are closed with the guard's one.
      *
      * @param callable $fn
      * @return mixed
@@ -815,7 +816,7 @@ final class RsDataBaseLob
     {
     }
 
-    /** Write at the current position (Oracle: row must be locked with SELECT ... FOR UPDATE). @return int */
+    /** Write at the current position; refused with an exception when `isWritable()` is false (Oracle: row must be locked with SELECT ... FOR UPDATE). @return int */
     public function write(string $data): int
     {
     }

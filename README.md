@@ -130,7 +130,7 @@ Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse 
 | `parse_cache_entries` | `512` | Parse cache: max cached SQL texts; `0` disables the cache (every statement is lexed again). |
 | `parse_cache_max_bytes` | `4194304` | Soft memory limit of the parse cache (4 MiB). |
 | `parse_cache_max_sql_bytes` | `65536` | SQL texts longer than this are parsed but never cached. |
-| `lob_max_bytes` | `16777216` | Max bytes when a `CLOB` / `BLOB` / large object is read **as a whole** into a string (16 MiB). Larger values need `fetchLobStream()` with chunked `read()`. |
+| `lob_max_bytes` | `16777216` | Max bytes when a `CLOB` / `BLOB` / large object is read **as a whole** into a string (16 MiB). Larger values need `fetchLobStream()` with chunked `read()`. Oracle CLOB / NCLOB / BLOB (columns and OUT binds) are checked by the locator **before** any data is read, so the limit also bounds the memory; legacy `LONG` / `LONG RAW` columns and PostgreSQL `bytea` are transferred with the row regardless. |
 | `stmt_cache_size` | `20` | Server-side statement cache entries per connection (Oracle ODPI-C / PostgreSQL prepared statements). `0` disables it. |
 
 Recommended production INI:
@@ -270,7 +270,8 @@ difference.
 ```php
 $db = RsDataBaseConnect::getInstance('pg://u:p@127.0.0.1:5432/db');
 
-// transaction guard: commit on return, rollBack() on exception (re-thrown) or `false`
+// transaction guard: commit on return, rollBack() on exception (re-thrown) or `false`;
+// every level the callback left open (beginTransaction() without commit()) is closed with it
 $db->transaction(function () use ($db) { $db->prepare('UPDATE t SET a = 1')->execute(); });
 
 // named savepoints (independent of the beginTransaction() nesting level)
@@ -376,7 +377,8 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
 - Oracle `ALTER SESSION` / `SET ROLE` (also inside a block): the connection is closed at release and the next request reconnects — see the `session_reset` section above.
-- While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first; a later `fetchRow()` returns `null`.
+- While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first; a later `fetchRow()` returns `null`, and an older `RsDataBaseLob` object answers "no longer active" instead of addressing the newer LOB.
+- `RsDataBaseLob::write()` on a LOB that is not writable (`isWritable() === false`) is refused before the driver is called.
 
 ## License
 
