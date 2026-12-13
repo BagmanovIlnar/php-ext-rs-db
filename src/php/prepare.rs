@@ -150,7 +150,12 @@ impl RsDataBasePrepare {
                 self.cursor.set(Some(rs))
             }
             Ok(None) => self.cursor.finish_stream(),
-            Err(e) => return Err(php_exception(note_failure(&self.state, e))),
+            Err(e) => {
+                // The driver ended the stream (the failing row is consumed):
+                // later fetches are end-of-data, not a second error.
+                self.cursor.finish_stream();
+                return Err(php_exception(note_failure(&self.state, e)));
+            }
         }
         Ok(())
     }
@@ -563,8 +568,10 @@ impl RsDataBasePrepare {
         })
     }
 
-    /// Write `RsDataBaseCursor` objects into OUT CURSOR bind references.
-    fn apply_out_cursors(&self, resolved: &[Resolved], run: &RunOutput) -> PhpResult<()> {
+    /// Resolve OUT CURSOR binds into `RsDataBaseCursor` objects. Runs before any
+    /// OUT value is written: a failing `FETCH ALL` must leave the statement
+    /// `executed === false` and every OUT variable untouched.
+    fn apply_out_cursors(&self, resolved: &[Resolved], run: &RunOutput) -> Result<(), Error> {
         let column_case = self.state.borrow().column_case;
         let driver = self.state.borrow().driver;
 
@@ -576,7 +583,7 @@ impl RsDataBasePrepare {
                         RsDataBaseCursor::new_from_rowset(self.state.clone(), rowset.clone());
                     let z = ZendClassObject::new(cursor)
                         .into_zval(false)
-                        .map_err(|e| usage_error(format!("cursor object: {:?}", e)))?;
+                        .map_err(|e| Error::Driver(format!("cursor object: {e:?}")))?;
                     if let Some(dst) = r.state.borrow_mut().value.as_mut() {
                         write_reference(dst, z);
                     }
@@ -596,13 +603,12 @@ impl RsDataBasePrepare {
                     _ => continue,
                 };
                 let rowset =
-                    run_on_connection(&self.state, |c| c.fetch_refcursor(&portal, column_case))
-                        .map_err(php_exception)?;
+                    run_on_connection(&self.state, |c| c.fetch_refcursor(&portal, column_case))?;
                 if r.by_ref {
                     let cursor = RsDataBaseCursor::new_from_rowset(self.state.clone(), rowset);
                     let z = ZendClassObject::new(cursor)
                         .into_zval(false)
-                        .map_err(|e| usage_error(format!("cursor object: {:?}", e)))?;
+                        .map_err(|e| Error::Driver(format!("cursor object: {e:?}")))?;
                     if let Some(dst) = r.state.borrow_mut().value.as_mut() {
                         write_reference(dst, z);
                     }
@@ -629,7 +635,11 @@ impl RsDataBasePrepare {
             ));
         }
         let started = Instant::now();
-        let result = self.run(&resolved, stream_batch);
+        // REF CURSORs are resolved inside the same success boundary: a failing
+        // FETCH is a failed statement (OUT values untouched, `executed === false`).
+        let result = self
+            .run(&resolved, stream_batch)
+            .and_then(|run| self.apply_out_cursors(&resolved, &run).map(|()| run));
         let elapsed = started.elapsed();
         let duration_ms = elapsed.as_secs_f64() * 1000.0;
         crate::metrics::record_query(
@@ -654,7 +664,8 @@ impl RsDataBasePrepare {
                 if let (Some(batch), Some(rs)) = (stream_batch, run.outcome.rowset.as_ref()) {
                     self.cursor.start_stream(rs.columns.clone(), batch);
                 }
-                // OUT scalar values (non-cursor) after complete success.
+                // OUT scalar values (non-cursor) after complete success (REF
+                // CURSORs are already resolved above).
                 for (idx, val) in &run.out_values {
                     let r = &resolved[*idx];
                     if r.type_name == bind_type::CURSOR {
@@ -666,7 +677,6 @@ impl RsDataBasePrepare {
                         }
                     }
                 }
-                self.apply_out_cursors(&resolved, &run)?;
                 self.state.borrow_mut().clear_error();
                 if self.log_enabled {
                     self.log.push(LogEntry {

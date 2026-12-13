@@ -38,23 +38,46 @@ pub type PhpResult<T> = Result<T, PhpException>;
 pub fn guard<T>(f: impl FnOnce() -> PhpResult<T>) -> PhpResult<T> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
-        Err(payload) => {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unknown panic".to_string()
-            };
-            // Panic payloads may contain DSNs, SQL or bind values: the details
-            // go to stderr (php-fpm error log), the user gets a generic message
-            // (bug.md §9 P2).
-            eprintln!("rs_database_connect: internal panic: {msg}");
+        Err(_) => {
+            // The panic was reported by [`panic_report`] (location only). Panic
+            // payloads may contain DSN passwords, SQL and bind values (bug.md §9
+            // P2): they never reach the error log unless `RSDB_PANIC_VERBOSE=1`.
             Err(crate::php::exception::usage_error(
-                "Internal error (panic); details were written to the error log",
+                "Internal error (panic); the location was written to the error log",
             ))
         }
     }
+}
+
+/// Process-wide panic hook (installed once in MINIT): prints the panic location
+/// and, only with `RSDB_PANIC_VERBOSE=1`, the message. Rust's default hook would
+/// print the message unconditionally — into the php-fpm error log.
+pub fn install_panic_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let verbose = std::env::var_os("RSDB_PANIC_VERBOSE").is_some();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown location".into());
+            if verbose {
+                let payload = info.payload();
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                eprintln!("rs_database_connect: panic at {location}: {msg}");
+            } else {
+                eprintln!(
+                    "rs_database_connect: panic at {location} (message suppressed; set RSDB_PANIC_VERBOSE=1 to log it)"
+                );
+            }
+        }));
+    });
 }
 
 /// PHP string zval (UTF-8 text).

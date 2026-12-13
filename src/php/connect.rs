@@ -680,6 +680,9 @@ impl RsDataBaseConnect {
                     Ok(false)
                 }
                 Err(e) => {
+                    // The drivers report a dead connection as `Err(Connection)`;
+                    // mark the lease broken exactly like the `Ok(false)` case.
+                    let e = note_failure(&self.state, e);
                     self.state.borrow_mut().set_error(&e);
                     Ok(false)
                 }
@@ -826,7 +829,8 @@ impl RsDataBaseConnect {
         let state = self_.state.clone();
         guard(|| {
             check_savepoint_name(&name).map_err(php_exception)?;
-            run_on_connection(&state, |c| c.named_savepoint(&name)).map_err(php_exception)?;
+            run_on_connection(&state, |c| c.named_savepoint(&name))
+                .map_err(|e| php_exception(note_failure(&state, e)))?;
             Ok(())
         })?;
         Ok(self_)
@@ -842,7 +846,8 @@ impl RsDataBaseConnect {
         let state = self_.state.clone();
         guard(|| {
             check_savepoint_name(&name).map_err(php_exception)?;
-            run_on_connection(&state, |c| c.rollback_to_savepoint(&name)).map_err(php_exception)?;
+            run_on_connection(&state, |c| c.rollback_to_savepoint(&name))
+                .map_err(|e| php_exception(note_failure(&state, e)))?;
             Ok(())
         })?;
         Ok(self_)
@@ -858,7 +863,8 @@ impl RsDataBaseConnect {
         let state = self_.state.clone();
         guard(|| {
             check_savepoint_name(&name).map_err(php_exception)?;
-            run_on_connection(&state, |c| c.release_savepoint(&name)).map_err(php_exception)?;
+            run_on_connection(&state, |c| c.release_savepoint(&name))
+                .map_err(|e| php_exception(note_failure(&state, e)))?;
             Ok(())
         })?;
         Ok(self_)

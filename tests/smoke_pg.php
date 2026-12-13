@@ -313,6 +313,37 @@ must_true($code === '42704', "lo_open of a missing large object 42704: $code");
 must_true($db->prepare('SELECT 1 AS x')->execute() && $db->getTransactionLevel() === $lvl, 'transaction usable after a failed fetchLobStream: ' . ($db->getErrorMessage() ?? 'ok'));
 $db->rollBack();
 
+// ---- one operation at a time: transaction operations close the open stream (its service savepoint goes first) ----
+$outer = $db->getTransactionLevel();
+$st = $db->prepare('SELECT i FROM generate_series(1, 5) AS i');
+must_true($st->executeStreaming(2) && (int) $st->fetchRow()['I'] === 1, 'stream opened');
+$db->beginTransaction();
+$rest = 0;
+while ($st->fetchRow() !== null) { $rest++; }
+must_true($rest === 1, "beginTransaction() closed the stream: only the already fetched batch row remains, got $rest more");
+must_true($db->prepare('SELECT 1 AS x')->execute() && $db->getTransactionLevel() === $outer + 1, 'statement works at level + 1: ' . ($db->getErrorMessage() ?? 'ok'));
+$db->commit();
+must_true($db->getTransactionLevel() === $outer && $db->prepare('SELECT 1 AS x')->execute(), 'commit back to the level, no stray savepoint: ' . ($db->getErrorMessage() ?? 'ok'));
+
+// ---- REF CURSOR: FETCH ALL is a statement of its own; a failing cursor query is a failed statement, OUT values untouched ----
+$db->beginTransaction();
+$cur = null; $out = 'untouched';
+$blk = $db->prepare("BEGIN OPEN :rc FOR SELECT 1 / (i - 3) FROM generate_series(1, 10) AS i; :s := 'changed'; END;");
+$blk->bind('rc', $cur, -1, RsDataBasePrepare::CURSOR)->bind('s', $out, 4000, RsDataBasePrepare::STRING);
+must_true(!$blk->execute() && (string) $blk->getErrorCode() === '22012', 'FETCH ALL of a failing cursor: ' . (string) $blk->getErrorCode() . ' ' . (string) $blk->getErrorMessage());
+must_true($out === 'untouched' && $cur === null, 'OUT values untouched when FETCH ALL fails: ' . var_export($out, true));
+must_true($db->prepare('SELECT 1 AS x')->execute() && $db->getTransactionLevel() === $outer + 1, 'transaction usable after a failing FETCH ALL: ' . ($db->getErrorMessage() ?? 'ok'));
+$db->rollBack();
+
+// ---- ping() on a dead backend marks the connection lost; the next execute(true) replaces it ----
+$j = RsDataBaseConnect::getNewInstance($dsn, false);
+$one = $j->prepare('SELECT 1 AS one'); // prepare() refuses a broken connection: prepare before the loss
+try { $j->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
+usleep(300000);
+must_true($j->ping() === false && ($j->getErrorInfo()['connection_lost'] ?? false), 'ping() on a killed backend: ' . var_export($j->getErrorInfo(), true));
+must_true($one->execute(true) && (int) $one->fetchRow()['ONE'] === 1, 'reconnected after ping()');
+$j->close();
+
 // ---- statement_timeout (call_timeout_ms) survives discard_session() on return to the pool ----
 $t = RsDataBaseConnect::getNewInstance($dsn, true);
 $show = $t->prepare('SHOW statement_timeout');

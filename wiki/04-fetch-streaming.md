@@ -84,7 +84,7 @@ $lob->close();
 // запись: SELECT … FOR UPDATE внутри транзакции (Oracle CLOB)
 $db->beginTransaction();
 $lob = $db->prepare('SELECT document FROM docs WHERE id = :id FOR UPDATE')->bindValue(':id', 7)->fetchLobStream('document');
-var_dump($lob->isWritable());                        // true
+var_dump($lob->isWritable());                        // true — Oracle только для SELECT … FOR UPDATE (иначе false, запись дала бы ORA-22920)
 $lob->write('новое содержимое');                     // возвращает число записанных байт
 $lob->seek(0); echo $lob->readAll();
 $lob->close();
@@ -105,10 +105,14 @@ $db->rollBack();                                     // объект удалё�
 
 Правила:
 
-- Открыть можно один LOB на соединение; любой другой оператор на этом соединении (и новый `fetchLobStream()`)
+- Открыть можно один LOB на соединение; любой другой оператор на этом соединении (и новый `fetchLobStream()`,
+  и `beginTransaction()` / `savepoint()` / `rollBackTo()` / `releaseSavepoint()` / `commit()` / `rollBack()`)
   завершает предыдущий. Сначала дочитайте/допишите LOB, потом делайте остальное.
+- Поток `executeStreaming()` закрывается теми же операциями; следующий `fetchRow()` возвращает `null`.
 - `SELECT clob_col …` без `fetchLobStream()` возвращает LOB **строкой** целиком, но не больше `lob_max_bytes`
-  (16 МиБ по умолчанию); длиннее — ошибка `bind` с текстом «exceeds lob_max_bytes». Для больших значений —
+  (16 МиБ по умолчанию); длиннее — ошибка `bind` с текстом «exceeds lob_max_bytes» (и для OUT CLOB/BLOB:
+  размер проверяется по локатору до чтения данных). Само значение при обычном SELECT сервер уже передал —
+  для больших значений —
   `fetchLobStream()`.
 - Единицы: `read()`/`readAll()` всегда возвращают UTF-8-байты (для BLOB — сырые байты); `seek()`, `getSize()`
   и `eof()` для Oracle `CLOB`/`NCLOB` считают **символы** (UTF-16-единицы: «Привет» — 6, «🙂» — 2), для `BLOB` и

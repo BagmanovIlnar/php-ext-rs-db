@@ -10,7 +10,7 @@ pg://user:password@host:port/database
 
 | Параметр query | Драйвер | Значение |
 | --- | --- | --- |
-| `connect_timeout_ms` | оба | таймаут подключения (перекрывает INI) |
+| `connect_timeout_ms` | pg | таймаут подключения (перекрывает INI). Oracle: драйвер `oracle` не поддерживает таймаут подключения — настройте Oracle Net (`SQLNET.OUTBOUND_CONNECT_TIMEOUT` в `sqlnet.ora` или `(CONNECT_TIMEOUT=…)` в дескрипторе) |
 | `call_timeout_ms` | оба | Oracle call timeout / PostgreSQL `statement_timeout` |
 | `keepalive_s` | оба | интервал TCP keepalive (Oracle `expire_time` в минутах: округляется вверх, минимум 1) |
 | `protocol=tcp\|tcps` | oci8 | TLS для Oracle |

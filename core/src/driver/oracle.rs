@@ -187,6 +187,9 @@ impl OracleConnection {
     /// except for `access_mode=ro`: `SET TRANSACTION READ ONLY` has to be sent
     /// while no physical transaction is open, and `began()` marks one as open.
     pub fn begin(&mut self) -> Result<(), Error> {
+        // One operation at a time: transaction operations close the open stream / LOB.
+        self.close_stream();
+        self.close_lob();
         self.begin_readonly_if_needed()?;
         self.tx.began();
         Ok(())
@@ -205,12 +208,16 @@ impl OracleConnection {
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         self.execute_simple(&format!("SAVEPOINT {}", sanitize_ident(name)))?;
         self.tx.nested(name);
         Ok(())
     }
 
     pub fn named_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         self.execute_simple(&format!("SAVEPOINT {}", sanitize_ident(name)))?;
         self.tx.named(name);
         Ok(())
@@ -218,11 +225,15 @@ impl OracleConnection {
 
     /// Oracle has no `RELEASE SAVEPOINT`: only the bookkeeping changes.
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         self.tx.released(name, false);
         Ok(())
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         self.execute_simple(&format!("ROLLBACK TO SAVEPOINT {}", sanitize_ident(name)))?;
         self.tx.rolled_back_to(name);
         Ok(())
@@ -496,30 +507,50 @@ impl OracleConnection {
 
     /// Fetch up to `batch` rows of the open stream; `Ok(None)` when exhausted.
     pub fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
-        let st = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| Error::Driver("no open stream".into()))?;
+        let Some(st) = self.stream.as_mut() else {
+            // Closed by another operation (`beginTransaction()`, `commit()`, ...):
+            // end of data for the reader.
+            return Ok(None);
+        };
         if st.done {
             return Ok(None);
         }
         let ncol = st.columns.len();
         let mut rows = Vec::new();
+        let mut failure = None;
         for _ in 0..batch.max(1) {
             match st.rs.next() {
                 Some(Ok(row)) => {
                     let mut cells = Vec::with_capacity(ncol);
                     for (i, kind) in st.kinds.iter().enumerate().take(ncol) {
-                        cells.push(cell_from_row(&row, i, *kind)?);
+                        match cell_from_row(&row, i, *kind) {
+                            Ok(c) => cells.push(c),
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if failure.is_some() {
+                        break;
                     }
                     rows.push(cells);
                 }
-                Some(Err(e)) => return Err(map_err(e)),
+                Some(Err(e)) => {
+                    failure = Some(map_err(e));
+                    break;
+                }
                 None => {
                     st.done = true;
                     break;
                 }
             }
+        }
+        if let Some(e) = failure {
+            // The failing row is consumed by the iterator: continuing with the next
+            // fetch would silently skip it. The stream ends here.
+            self.stream = None;
+            return Err(e);
         }
         if rows.is_empty() {
             return Ok(None);
@@ -591,7 +622,8 @@ impl OracleConnection {
         Ok(LobInfo {
             size,
             binary,
-            writable: true,
+            // Writing needs the row lock: ORA-22920 otherwise.
+            writable: crate::sql::tokenizer::has_for_update(sql),
         })
     }
 
@@ -839,32 +871,59 @@ fn read_out_bind(
             })
         }
         bind_type::BLOB => {
-            let v: Option<Vec<u8>> = stmt.bind_value(name).map_err(map_err)?;
-            if v.as_ref().is_some_and(|b| b.len() > max) {
-                return Err(Error::Bind(format!(
-                    "OUT bind '{}' is {} bytes and exceeds lob_max_bytes={}",
+            let v: Option<oracle::sql_type::Blob> = stmt.bind_value(name).map_err(map_err)?;
+            match v {
+                None => Ok(BindValue::Null),
+                Some(b) => Ok(BindValue::Bytes(read_whole_lob(
+                    OracleLobKind::Blob(b),
+                    max,
                     name,
-                    v.as_ref().map_or(0, |b| b.len()),
-                    max
-                )));
+                )?)),
             }
-            Ok(v.map(BindValue::Bytes).unwrap_or(BindValue::Null))
         }
         bind_type::CLOB => {
-            let v: Option<String> = stmt.bind_value(name).map_err(map_err)?;
-            if v.as_ref().is_some_and(|s| s.len() > max) {
-                return Err(Error::Bind(format!(
-                    "OUT bind '{}' is {} bytes and exceeds lob_max_bytes={}",
-                    name,
-                    v.as_ref().map_or(0, |s| s.len()),
-                    max
-                )));
-            }
-            Ok(v.map(BindValue::String).unwrap_or(BindValue::Null))
+            let v: Option<oracle::sql_type::Clob> = stmt.bind_value(name).map_err(map_err)?;
+            let Some(c) = v else {
+                return Ok(BindValue::Null);
+            };
+            let bytes = read_whole_lob(OracleLobKind::Clob(c), max, name)?;
+            Ok(match String::from_utf8(bytes) {
+                Ok(s) => BindValue::String(s),
+                Err(e) => BindValue::Bytes(e.into_bytes()),
+            })
         }
         _ => {
             let v: Option<String> = stmt.bind_value(name).map_err(map_err)?;
             Ok(v.map(BindValue::String).unwrap_or(BindValue::Null))
+        }
+    }
+}
+
+/// A whole OUT LOB into memory, bounded by `lob_max_bytes`: the size is checked
+/// before any data is read (characters for CLOB/NCLOB — a lower bound of the
+/// bytes), then the data comes in chunks of at most 1 MiB and the limit is
+/// re-checked while it grows. Memory stays ≤ limit + chunk.
+fn read_whole_lob(mut lob: OracleLobKind, max: usize, name: &str) -> Result<Vec<u8>, Error> {
+    let size = lob.size()?;
+    if size > max as u64 {
+        return Err(Error::Bind(format!(
+            "OUT bind '{name}' is {size} characters/bytes and exceeds lob_max_bytes={max}; use fetchLobStream()"
+        )));
+    }
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; max.saturating_add(1).min(1 << 20)];
+    loop {
+        let n = lob
+            .read(&mut buf)
+            .map_err(|e| Error::Driver(Error::sanitize_message(&e.to_string(), None)))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > max {
+            return Err(Error::Bind(format!(
+                "OUT bind '{name}' exceeds lob_max_bytes={max}; use fetchLobStream()"
+            )));
         }
     }
 }
@@ -945,31 +1004,53 @@ fn resultset_to_rowset(
     Ok(RowSet { columns, rows })
 }
 
+/// CLOB / BLOB columns arrive whole (the driver fetches them as LONG): the
+/// `lob_max_bytes` contract is enforced before the value becomes a PHP string.
+/// ponytail: the server still transferred the value; for sizes beyond the limit
+/// use `fetchLobStream()` (locator + chunked `read()`).
+fn column_limit(row: &Row, idx: usize, bytes: usize) -> Result<(), Error> {
+    let max = GlobalConfig::get().lob_max_bytes;
+    if bytes > max {
+        return Err(Error::Bind(format!(
+            "column '{}' is {bytes} bytes and exceeds lob_max_bytes={max}; use fetchLobStream()",
+            row.column_info()[idx].name()
+        )));
+    }
+    Ok(())
+}
+
 fn cell_from_row(row: &Row, idx: usize, kind: ColKind) -> Result<DbValue, Error> {
+    let text = |row: &Row| -> Result<DbValue, Error> {
+        match row.get::<_, Option<String>>(idx) {
+            Ok(Some(s)) => {
+                column_limit(row, idx, s.len())?;
+                Ok(DbValue::String(s))
+            }
+            Ok(None) => Ok(DbValue::Null),
+            Err(e) => Err(map_err(e)),
+        }
+    };
+    let bytes = |row: &Row| -> Result<DbValue, Error> {
+        match row.get::<_, Option<Vec<u8>>>(idx) {
+            Ok(Some(b)) => {
+                column_limit(row, idx, b.len())?;
+                Ok(DbValue::Bytes(b))
+            }
+            Ok(None) => Ok(DbValue::Null),
+            Err(e) => Err(map_err(e)),
+        }
+    };
     match kind {
         ColKind::Number => match row.get::<_, Option<String>>(idx) {
             Ok(Some(s)) => Ok(parse_oracle_number(&s)),
             Ok(None) => Ok(DbValue::Null),
             Err(e) => Err(map_err(e)),
         },
-        ColKind::Text => match row.get::<_, Option<String>>(idx) {
-            Ok(Some(s)) => Ok(DbValue::String(s)),
-            Ok(None) => Ok(DbValue::Null),
-            Err(e) => Err(map_err(e)),
-        },
-        ColKind::Bytes => match row.get::<_, Option<Vec<u8>>>(idx) {
-            Ok(Some(b)) => Ok(DbValue::Bytes(b)),
-            Ok(None) => Ok(DbValue::Null),
-            Err(e) => Err(map_err(e)),
-        },
-        ColKind::Other => match row.get::<_, Option<String>>(idx) {
-            Ok(Some(s)) => Ok(DbValue::String(s)),
-            Ok(None) => Ok(DbValue::Null),
-            Err(_) => match row.get::<_, Option<Vec<u8>>>(idx) {
-                Ok(Some(b)) => Ok(DbValue::Bytes(b)),
-                Ok(None) => Ok(DbValue::Null),
-                Err(e) => Err(map_err(e)),
-            },
+        ColKind::Text => text(row),
+        ColKind::Bytes => bytes(row),
+        ColKind::Other => match text(row) {
+            Err(_) => bytes(row),
+            other => other,
         },
     }
 }

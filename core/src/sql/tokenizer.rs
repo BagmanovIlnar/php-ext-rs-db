@@ -314,6 +314,14 @@ pub fn alters_session_state(sql: &str) -> bool {
         || up.contains("SET ROLE "))
 }
 
+/// Whether the SELECT locks its rows (`FOR UPDATE [OF …] [NOWAIT | WAIT n | SKIP
+/// LOCKED]`) — on Oracle only then are the row's LOBs writable (ORA-22920).
+/// ponytail: substring heuristic on the uppercased text; a literal mentioning
+/// `FOR UPDATE` costs a wrong `isWritable() === true` and the usual ORA-22920.
+pub fn has_for_update(sql: &str) -> bool {
+    sql.to_ascii_uppercase().contains("FOR UPDATE")
+}
+
 fn has_returning_into(sql: &str) -> bool {
     let upper = sql.to_ascii_uppercase();
     if !upper.contains("RETURNING") {
@@ -903,6 +911,15 @@ mod tests {
         let sql = "BEGIN NULL; END\n/\n";
         let p = ParsedSql::parse(DriverKind::Oci8, sql);
         assert!(!p.normalized_sql.ends_with('/'));
+    }
+
+    #[test]
+    fn for_update_detection() {
+        assert!(has_for_update(
+            "SELECT doc FROM t WHERE id = :id FOR UPDATE"
+        ));
+        assert!(has_for_update("select doc from t for update of doc nowait"));
+        assert!(!has_for_update("SELECT doc FROM t WHERE id = :id"));
     }
 
     #[test]

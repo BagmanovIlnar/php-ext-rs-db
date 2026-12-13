@@ -197,7 +197,7 @@ pg://user:password@host:port/database
 
 | Query parameter | Driver | Meaning |
 | --- | --- | --- |
-| `connect_timeout_ms` | both | Connect timeout (overrides the INI) |
+| `connect_timeout_ms` | pg | Connect timeout (overrides the INI). Oracle: not applicable — the `oracle` driver has no connect timeout; use Oracle Net (`SQLNET.OUTBOUND_CONNECT_TIMEOUT` in `sqlnet.ora` or `(CONNECT_TIMEOUT=…)` in a descriptor connect string) |
 | `call_timeout_ms` | both | Oracle call timeout / PostgreSQL `statement_timeout` |
 | `keepalive_s` | both | TCP keepalive interval (Oracle `expire_time` is in minutes: rounded up, min 1) |
 | `protocol=tcp\|tcps` | oci8 | TLS for Oracle |
@@ -285,7 +285,7 @@ catch (RsDataBaseException $e) { var_dump($db->getErrorInfo()); }
 print_r(RsDataBaseConnect::getPoolStats());   // also in phpinfo(); RsDataBaseConnect::resetPoolStats() zeroes them
 ```
 
-Panics inside the extension are reported as `Internal error (panic)` with the details on stderr (php-fpm error log), never in the exception message. A panic inside a driver operation closes that connection instead of pooling it again.
+Panics inside the extension are reported as `Internal error (panic)`; the panic **location** goes to stderr (php-fpm error log), never the exception message. The panic message itself may contain SQL, bind values or a DSN, so it is logged only with the environment variable `RSDB_PANIC_VERBOSE=1`. A panic inside a driver operation closes that connection instead of pooling it again.
 
 ## Large results and LOBs
 
@@ -300,7 +300,7 @@ while (($row = $q->fetchRow()) !== null) { process($row); }
 // free(), re-executing or closing the connection ends the stream.
 
 // LOBs in chunks: PostgreSQL large objects (oid columns), Oracle CLOB / NCLOB / BLOB.
-// Writable with SELECT ... FOR UPDATE inside a transaction.
+// Writable with SELECT ... FOR UPDATE inside a transaction (Oracle: isWritable() is true only then).
 $lob = $db->prepare('SELECT document FROM docs WHERE id = :id')->bindValue(':id', 7)->fetchLobStream('document');
 while (($chunk = $lob->read(65536)) !== null) { echo $chunk; }   // null at the end
 $lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data); $lob->close();
@@ -376,7 +376,7 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
 - Oracle `ALTER SESSION` / `SET ROLE` (also inside a block): the connection is closed at release and the next request reconnects — see the `session_reset` section above.
-- While a stream or LOB is open, any other statement on the same connection ends it first.
+- While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first; a later `fetchRow()` returns `null`.
 
 ## License
 

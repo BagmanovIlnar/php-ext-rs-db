@@ -78,8 +78,9 @@ pub fn pg_decl_type(type_name: Option<&str>, items: &[BindValue]) -> &'static st
                 "text[]"
             }
         }
-        // OUT refcursor portal name is text; FETCH happens after execute.
-        Some("cursor") => "text",
+        // `refcursor` so that `OPEN :rc FOR …` works in the block; the OUT value
+        // is the portal name (text cast of the variable), FETCH happens after.
+        Some("cursor") => "refcursor",
         _ => "text",
     }
 }

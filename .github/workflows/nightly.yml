@@ -25,7 +25,7 @@ jobs:
         run: docker compose down -v
 
   leak-check:
-    name: Memory-leak check (valgrind, PostgreSQL smoke + PHPT)
+    name: Memory-leak check (valgrind, PostgreSQL smoke)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

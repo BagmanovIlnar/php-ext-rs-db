@@ -197,7 +197,7 @@ pg://user:password@host:port/database
 
 | Параметр query | Драйвер | Значение |
 | --- | --- | --- |
-| `connect_timeout_ms` | оба | Таймаут подключения (перекрывает INI) |
+| `connect_timeout_ms` | pg | Таймаут подключения (перекрывает INI). Для Oracle неприменим: у драйвера `oracle` нет таймаута подключения, используйте Oracle Net (`SQLNET.OUTBOUND_CONNECT_TIMEOUT` в `sqlnet.ora` или `(CONNECT_TIMEOUT=…)` в дескрипторе) |
 | `call_timeout_ms` | оба | Oracle call timeout / PostgreSQL `statement_timeout` |
 | `keepalive_s` | оба | Интервал TCP keepalive (Oracle `expire_time` в минутах: округляется вверх, минимум 1) |
 | `protocol=tcp\|tcps` | oci8 | TLS для Oracle |
@@ -285,7 +285,7 @@ catch (RsDataBaseException $e) { var_dump($db->getErrorInfo()); }
 print_r(RsDataBaseConnect::getPoolStats());   // также в phpinfo(); RsDataBaseConnect::resetPoolStats() обнуляет
 ```
 
-Паники внутри расширения сообщаются как `Internal error (panic)`, подробности — в stderr (лог php-fpm), но не в тексте исключения. Паника внутри операции драйвера закрывает это соединение вместо возврата в пул.
+Паники внутри расширения сообщаются как `Internal error (panic)`; в stderr (лог php-fpm) попадает только **место** паники, не текст исключения. Само сообщение паники может содержать SQL, значения биндов или DSN, поэтому пишется в лог лишь при переменной окружения `RSDB_PANIC_VERBOSE=1`. Паника внутри операции драйвера закрывает это соединение вместо возврата в пул.
 
 ## Большие выборки и LOB
 
@@ -378,7 +378,7 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 - `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` — мягкий лимит (размер записи оценивается: строки SQL + плоская цена на элемент).
 - Oracle `ALTER SESSION` / `SET ROLE` (в том числе внутри блока): соединение закрывается при возврате, следующий запрос подключается заново — см. раздел про `session_reset` выше.
-- Пока открыт поток или LOB, любой другой оператор на том же соединении завершает его.
+- Пока открыт поток или LOB, любой другой оператор или транзакционная операция на том же соединении (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) завершает его; следующий `fetchRow()` вернёт `null`.
 
 ## Лицензия
 

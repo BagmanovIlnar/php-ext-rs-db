@@ -128,6 +128,30 @@ for ($i = 0; $i < 2; $i++) {
 }
 $db->rollBack();
 
+// ---- isWritable() reflects the row lock: only SELECT ... FOR UPDATE makes the LOB writable ----
+$lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = :id')->bindValue('id', 7)->fetchLobStream('doc');
+must_true($lob instanceof RsDataBaseLob && !$lob->isWritable(), 'isWritable() is false without FOR UPDATE');
+$lob->close();
+$lob = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
+must_true($lob instanceof RsDataBaseLob && $lob->isWritable(), 'isWritable() is true with FOR UPDATE');
+$lob->close();
+
+// ---- lob_max_bytes: a CLOB fetched as a whole (regular SELECT, OUT bind) is refused beyond the limit; it still streams ----
+$db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 8')->execute();
+must_true($db->prepare("DECLARE c CLOB; BEGIN DBMS_LOB.CREATETEMPORARY(c, TRUE); FOR i IN 1 .. 540 LOOP DBMS_LOB.WRITEAPPEND(c, 32000, RPAD('x', 32000, 'x')); END LOOP; INSERT INTO rsdb_smoke_lob (id, doc) VALUES (8, c); DBMS_LOB.FREETEMPORARY(c); END;")->execute(), $db->getErrorMessage() ?? 'big clob');
+$big = 540 * 32000;
+$q = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = :id')->bindValue('id', 8);
+must_true(!$q->execute() && str_contains((string) $q->getErrorMessage(), 'exceeds lob_max_bytes'), 'regular SELECT of a CLOB over lob_max_bytes is refused: ' . (string) $q->getErrorMessage());
+$out = null;
+$q = $db->prepare('BEGIN SELECT doc INTO :o FROM rsdb_smoke_lob WHERE id = 8; END;')->bind('o', $out, -1, RsDataBasePrepare::CLOB);
+must_true(!$q->execute() && str_contains((string) $q->getErrorMessage(), 'exceeds lob_max_bytes'), 'OUT CLOB over lob_max_bytes is refused: ' . (string) $q->getErrorMessage());
+must_true($out === null, 'OUT CLOB untouched');
+$lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = :id')->bindValue('id', 8)->fetchLobStream('doc');
+must_true($lob instanceof RsDataBaseLob && $lob->getSize() === $big, 'the big CLOB streams: ' . (string) $db->getErrorMessage());
+must_true(strlen((string) $lob->read(100000)) > 0 && !$lob->eof(), 'read in chunks');
+$lob->close();
+$db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 8')->execute();
+
 // ---- native COLLECTION bind (bug.md §5.2): TABLE(:ids) over a nested table ----
 $q = $db->prepare('SELECT count(*) AS n, sum(column_value) AS s FROM TABLE(:ids)');
 $q->bindValue('ids', [1, 2, 3, 4], -1, RsDataBasePrepare::COLLECTION, 'RSDB_NUM_TAB_T');

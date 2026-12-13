@@ -260,7 +260,9 @@ final class RsDataBaseConnect
     }
 
     /**
-     * Liveness check (Oracle ping / PostgreSQL trivial query).
+     * Liveness check (Oracle ping / PostgreSQL trivial query). `false` also when the probe found the
+     * connection dead: it is then marked lost (`getErrorInfo()['connection_lost'] === true`) and replaced
+     * on the next `execute(true)` / `rollBack()` / `getInstance()`.
      *
      * @return bool
      * @throws RsDataBaseConnectionException
@@ -650,7 +652,7 @@ final class RsDataBasePrepare
     /**
      * Run this one-row SELECT and return its LOB as a chunked stream. PostgreSQL: large-object
      * `oid` column; Oracle: CLOB / NCLOB / BLOB. `SELECT ... FOR UPDATE` in a transaction makes
-     * it writable.
+     * it writable (Oracle: `isWritable()` is `true` only for a `FOR UPDATE` query).
      */
     public function fetchLobStream(?string $column = null): RsDataBaseLob
     {
@@ -836,6 +838,7 @@ final class RsDataBaseLob
     {
     }
 
+    /** PostgreSQL: inside a transaction; Oracle: only when opened with `SELECT ... FOR UPDATE` (ORA-22920 on `write()` otherwise). */
     public function isWritable(): bool
     {
     }

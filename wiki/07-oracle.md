@@ -8,7 +8,7 @@
 | `BINARY_FLOAT` / `BINARY_DOUBLE` | `float` |
 | `VARCHAR2` / `NVARCHAR2` / `CHAR` | `string` |
 | `DATE` / `TIMESTAMP` | `string` в формате NLS сессии (по умолчанию `DD-MON-YY`, `DD-MON-RR HH.MI.SSXFF AM`) — форматируйте в SQL: `TO_CHAR(d, 'YYYY-MM-DD')` |
-| `CLOB` / `NCLOB` / `BLOB` | `string` целиком, но не больше `lob_max_bytes` (16 МиБ); длиннее — `fetchLobStream()` |
+| `CLOB` / `NCLOB` / `BLOB` | `string` целиком, но не больше `lob_max_bytes` (16 МиБ); длиннее — ошибка `bind` «exceeds lob_max_bytes», читайте `fetchLobStream()` |
 | `REF CURSOR` OUT | объект `RsDataBaseCursor` |
 | collections | IN — нативно при TDO; OUT / IN OUT не поддерживаются |
 
@@ -135,6 +135,11 @@ $q->bindValue('from_id', 1)->bindValue('is_active', 1)->bindValue('lim', 10);
 - Нужен Oracle Instant Client на сервере (`libclntsh` в `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH`);
   `protocol=tcps` — TLS.
 - `call_timeout_ms` → OCI call timeout (мс), `keepalive_s` → `expire_time` (минуты, округляется вверх).
+- `connect_timeout_ms` для Oracle **не действует** (у драйвера нет таймаута подключения). Ограничьте время
+  установления соединения средствами Oracle Net: `SQLNET.OUTBOUND_CONNECT_TIMEOUT` (секунды) в `sqlnet.ora`
+  (`TNS_ADMIN`) или дескриптор в DSN с `(CONNECT_TIMEOUT=5)`.
+- Запись в LOB (`RsDataBaseLob::write()`) требует блокировки строки: `SELECT … FOR UPDATE` внутри транзакции.
+  `isWritable()` возвращает `true` только для такого запроса; иначе `write()` даёт `ORA-22920`.
 - `SET TRANSACTION READ ONLY` в начале каждой транзакции при `access_mode=ro`; DML в такой транзакции —
   `ORA-01456`, `kind = transaction`.
 - Ошибка оператора откатывает только этот оператор — транзакцию можно продолжать (как `statement_rollback`

@@ -109,6 +109,7 @@ pub fn load_config() -> Result<(), String> {
 /// pub fn get_module(m: ModuleBuilder) -> ModuleBuilder { m }
 /// ```
 pub fn minit(_ty: i32, module_number: i32) -> i32 {
+    crate::php::convert::install_panic_hook();
     let result = catch_unwind(|| {
         crate::php::exception::register_classes()?;
         register_ini(module_number);
@@ -148,13 +149,10 @@ pub extern "C" fn mshutdown(_ty: i32, _module_number: i32) -> i32 {
 /// A panic during shutdown can leak leases; surface it on stderr (php-fpm
 /// error log) instead of swallowing it.
 fn report_panic(r: Result<(), Box<dyn std::any::Any + Send>>, phase: &str) {
-    let Err(p) = r else { return };
-    let msg = p
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| p.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_string());
-    eprintln!("rs_database_connect: {phase} panicked ({msg}); connections may have leaked");
+    // The panic hook already reported the location; the payload may hold secrets.
+    if r.is_err() {
+        eprintln!("rs_database_connect: {phase} panicked; connections may have leaked");
+    }
 }
 
 /// `phpinfo()` / `php -i` section.

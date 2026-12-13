@@ -259,6 +259,11 @@ impl PgConnection {
     }
 
     pub fn begin(&mut self) -> Result<(), Error> {
+        // One operation at a time: transaction operations close the open stream /
+        // LOB first, so their RSDB_STMT savepoint is released *before* `began()`
+        // clears the savepoint stack (and no user savepoint lands after it).
+        self.close_stream();
+        self.close_lob();
         self.ensure_physical_tx()?;
         self.tx.began();
         Ok(())
@@ -291,6 +296,8 @@ impl PgConnection {
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         self.ensure_physical_tx()?;
         let sql = format!("SAVEPOINT {}", quote_ident(name));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
@@ -299,6 +306,8 @@ impl PgConnection {
     }
 
     pub fn named_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         self.ensure_physical_tx()?;
         let sql = format!("SAVEPOINT {}", quote_ident(name));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
@@ -307,6 +316,8 @@ impl PgConnection {
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         let sql = format!("RELEASE SAVEPOINT {}", quote_ident(name));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
         // RELEASE SAVEPOINT also discards every later savepoint on the server.
@@ -317,6 +328,8 @@ impl PgConnection {
     /// `ROLLBACK TO SAVEPOINT` keeps the savepoint (release it explicitly to
     /// end a nesting level); savepoints created after it are gone.
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.close_stream();
+        self.close_lob();
         let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_ident(name));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
         self.tx.rolled_back_to(name);
@@ -477,10 +490,11 @@ impl PgConnection {
 
     /// Fetch up to `batch` rows of the open stream; `Ok(None)` when exhausted.
     pub fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
-        let st = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| Error::Driver("no open stream".into()))?;
+        let Some(st) = self.stream.as_mut() else {
+            // Closed by another operation (`beginTransaction()`, `commit()`, ...):
+            // end of data for the reader.
+            return Ok(None);
+        };
         if st.done {
             return Ok(None);
         }
@@ -816,7 +830,7 @@ impl PgConnection {
                 BindValue::CursorPlaceholder => continue, // filled by PHP after reading OUT text
                 _ => continue,
             };
-            let rs = self.fetch_refcursor(&portal, column_case)?;
+            let rs = self.fetch_refcursor_unguarded(&portal, column_case)?;
             out.push((b.name.clone(), rs));
         }
         Ok(out)
@@ -829,6 +843,28 @@ impl PgConnection {
         column_case: ColumnCase,
     ) -> Result<RowSet, Error> {
         self.ensure_physical_tx()?;
+        // Run on its own (PHP resolves a portal name after the statement): a server
+        // error in the FETCH (division by zero in the cursor's query, ...) must not
+        // abort the transaction when `statement_rollback` is on.
+        let fetch = |c: &mut Self| c.fetch_refcursor_unguarded(portal_name, column_case);
+        if self.statement_rollback && self.tx.physical_active() {
+            self.with_statement_savepoint(fetch)
+        } else {
+            let r = fetch(self);
+            if let Err(e) = &r {
+                self.tx.statement_failed(matches!(e, Error::Db(_)));
+            }
+            r
+        }
+    }
+
+    /// `FETCH ALL` without a savepoint of its own: for callers already inside
+    /// the statement savepoint of the statement that opened the cursor.
+    fn fetch_refcursor_unguarded(
+        &mut self,
+        portal_name: &str,
+        column_case: ColumnCase,
+    ) -> Result<RowSet, Error> {
         let sql = format!("FETCH ALL FROM {}", quote_ident(portal_name));
         let stmt = self.client.prepare(&sql).map_err(map_driver_err)?;
         let rows = self.client.query(&stmt, &[]).map_err(map_driver_err)?;
@@ -844,10 +880,10 @@ impl PgConnection {
         self.fetch_refcursor(name, column_case)
     }
 
-    fn with_statement_savepoint<F>(&mut self, f: F) -> Result<ExecuteOutcome, Error>
-    where
-        F: FnOnce(&mut Self) -> Result<ExecuteOutcome, Error>,
-    {
+    fn with_statement_savepoint<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         // Raw SQL, not the level-tracking API: the statement savepoint is
         // invisible to `beginTransaction()` nesting (bug.md §12B). On failure it
         // is rolled back *and released*: a surviving savepoint would be destroyed
