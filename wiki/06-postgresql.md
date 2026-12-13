@@ -131,7 +131,10 @@ $db->commit();
 - `call_timeout_ms` → `statement_timeout`; `keepalive_s` → `keepalives_idle`; `application_name` видно
   в `pg_stat_activity`. `statement_timeout` задаётся в стартовом пакете и переживает `DISCARD ALL` /
   `RESET`: `RESET` возвращает значение стартового пакета, а не `postgresql.conf`.
-- Реплика только для чтения: DSN `?access_mode=ro` → `default_transaction_read_only=on`.
+- Реплика только для чтения: DSN `?access_mode=ro` → `default_transaction_read_only=on`; LOB открывается
+  только на чтение (`INV_READ`): `isWritable() === false`, `write()` отклоняется до сервера.
+- `stmt_cache_size=0`: без повторного использования, но серверные prepared statements не копятся — `DEALLOCATE ALL`
+  каждые 64 подготовки (`012_stmt_cache_off.phpt`).
 
 ## Переподключение
 

@@ -51,9 +51,13 @@ $db->rollBack();                               // всё отменено
 
 Правила:
 
-- Транзакцией управляет PHP-слой: `COMMIT` / `ROLLBACK` отдельным оператором внутри блока (`BEGIN … COMMIT; END;`,
-  `COMMIT WORK;`, с комментарием перед `;`) отклоняется на `prepare()` — иначе `rollBack()` не смог бы отменить
-  уже зафиксированное. `ROLLBACK TO savepoint` внутри блока — допустим.
+- Транзакцией управляет расширение: любой оператор управления транзакцией отдельным оператором отклоняется
+  на `prepare()` в любой форме — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`,
+  `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, с комментариями
+  или без. Внутри блока отклоняются `COMMIT`, `ROLLBACK` (кроме `ROLLBACK TO <savepoint>`) и `RELEASE [SAVEPOINT]`
+  в любой форме (`COMMIT WRITE IMMEDIATE`, комментарий между словами) — иначе `rollBack()` не смог бы отменить
+  уже зафиксированное, а `rollBackTo()` ссылался бы на исчезнувший savepoint. `SAVEPOINT` и `ROLLBACK TO <savepoint>`
+  внутри блока — допустимы.
 - `savepoint($name)` не меняет уровень вложенности; `rollBackTo($name)` откатывает и оставляет сам savepoint
   (его можно использовать снова), `releaseSavepoint($name)` — освобождает.
 - PostgreSQL: `RELEASE SAVEPOINT` удаляет и **все savepoint, созданные после него** — в том числе savepoint

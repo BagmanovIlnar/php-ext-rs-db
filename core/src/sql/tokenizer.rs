@@ -227,7 +227,8 @@ fn detect_is_plsql(sql: &str, rejection: &mut Option<String>) -> bool {
         "BEGIN" => {
             if is_begin_transaction(sql) {
                 *rejection = Some(
-                    "use RsDataBaseConnect::beginTransaction() instead of BEGIN TRANSACTION".into(),
+                    "use RsDataBaseConnect::beginTransaction() instead of BEGIN TRANSACTION/WORK"
+                        .into(),
                 );
                 false
             } else if is_begin_semicolon_only(sql) {
@@ -237,13 +238,13 @@ fn detect_is_plsql(sql: &str, rejection: &mut Option<String>) -> bool {
                 true
             }
         }
-        "COMMIT" | "ROLLBACK" | "SAVEPOINT" => {
-            if second_significant_word(sql).is_none() {
-                *rejection = Some(format!(
-                    "standalone {} is not allowed; use transaction API",
-                    kw
-                ));
-            }
+        // The extension owns the transaction: its bookkeeping (level, savepoints,
+        // what a later commit()/rollBack() means) must not diverge from the server.
+        "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END" | "ABORT" => {
+            *rejection = Some(format!(
+                "standalone {} is not allowed; use beginTransaction(), commit(), rollBack(), savePoint(), rollBackTo(), releaseSavePoint()",
+                kw
+            ));
             false
         }
         "START" => {
@@ -298,7 +299,8 @@ fn classify_kind(
 /// `ALTER SESSION` costs one reconnect, a dynamic statement assembled from
 /// pieces is invisible — set such state at the start of every request.
 pub fn alters_session_state(sql: &str) -> bool {
-    let up = sql.trim_start().to_ascii_uppercase();
+    // Leading comments and any whitespace between the words do not hide the command.
+    let up = squashed_upper(sql);
     if up.starts_with("ALTER SESSION")
         || up.starts_with("SET ROLE")
         || up.starts_with("SET CONSTRAINT")
@@ -311,7 +313,7 @@ pub fn alters_session_state(sql: &str) -> bool {
         Some("BEGIN") | Some("DECLARE")
     ) && (up.contains("ALTER SESSION")
         || up.contains("DBMS_SESSION.SET_")
-        || up.contains("SET ROLE "))
+        || up.contains("SET ROLE"))
 }
 
 /// Whether the SELECT locks its rows (`FOR UPDATE [OF …] [NOWAIT | WAIT n | SKIP
@@ -319,7 +321,7 @@ pub fn alters_session_state(sql: &str) -> bool {
 /// ponytail: substring heuristic on the uppercased text; a literal mentioning
 /// `FOR UPDATE` costs a wrong `isWritable() === true` and the usual ORA-22920.
 pub fn has_for_update(sql: &str) -> bool {
-    sql.to_ascii_uppercase().contains("FOR UPDATE")
+    squashed_upper(sql).contains("FOR UPDATE")
 }
 
 fn has_returning_into(sql: &str) -> bool {
@@ -408,45 +410,42 @@ fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
             i += adv;
             continue;
         }
-        if is_word_at(sql, i, "COMMIT") && is_standalone_keyword_stmt(sql, i, 6) {
+        // `COMMIT`/`ROLLBACK`/`RELEASE` are reserved words in PL/SQL and PL/pgSQL:
+        // outside strings and comments (skipped above) they are always statements,
+        // whatever follows (`WORK`, `WRITE IMMEDIATE`, `COMMENT …`, a savepoint name).
+        if is_word_at(sql, i, "COMMIT") {
             return Some("COMMIT inside an anonymous block is not allowed".into());
         }
-        if is_word_at(sql, i, "ROLLBACK") && is_standalone_keyword_stmt(sql, i, 8) {
+        if is_word_at(sql, i, "ROLLBACK") && !rolls_back_to_savepoint(sql, i + 8) {
             return Some("ROLLBACK inside an anonymous block is not allowed".into());
+        }
+        if is_word_at(sql, i, "RELEASE") {
+            return Some(
+                "RELEASE SAVEPOINT inside an anonymous block is not allowed: the extension owns the savepoints (use nested BEGIN … EXCEPTION)"
+                    .into(),
+            );
         }
         i += 1;
     }
     None
 }
 
-/// `COMMIT` / `ROLLBACK` as a statement of its own: optional `WORK`, then only
-/// whitespace and comments up to the `;` (or the end). Comments are skipped by
-/// the same lexer rules as the keyword search, so `COMMIT /* x */;` and
-/// `COMMIT -- x\n;` cannot hide the statement.
-fn is_standalone_keyword_stmt(sql: &str, start: usize, len: usize) -> bool {
-    let mut i = start + len;
-    let mut work_checked = false;
-    while i < sql.len() {
+/// `ROLLBACK TO [SAVEPOINT] name` keeps every savepoint (and so the extension's
+/// bookkeeping) intact: the one rollback form allowed inside a block.
+fn rolls_back_to_savepoint(sql: &str, after_kw: usize) -> bool {
+    let mut i = after_kw;
+    loop {
         if let Some(adv) = try_skip_non_code(sql, i) {
             if adv == 0 {
-                break;
+                return false;
             }
             i += adv;
-            continue;
-        }
-        let b = sql.as_bytes()[i];
-        if b.is_ascii_whitespace() {
+        } else if sql.as_bytes()[i].is_ascii_whitespace() {
             i += 1;
-            continue;
+        } else {
+            return is_word_at(sql, i, "TO");
         }
-        if !work_checked && is_word_at(sql, i, "WORK") {
-            work_checked = true;
-            i += 4;
-            continue;
-        }
-        break;
     }
-    i >= sql.len() || sql.as_bytes()[i] == b';'
 }
 
 fn build_converted_sql(
@@ -592,10 +591,12 @@ fn second_significant_word(sql: &str) -> Option<String> {
 }
 
 fn is_begin_transaction(sql: &str) -> bool {
-    let Some(rest) = word_after_begin(sql) else {
-        return false;
-    };
-    rest == "TRANSACTION"
+    // PostgreSQL `BEGIN [WORK|TRANSACTION] [ISOLATION LEVEL …] [READ WRITE|ONLY]
+    // [NOT] DEFERRABLE`; a PL/SQL block never starts with one of these words.
+    matches!(
+        word_after_begin(sql).as_deref(),
+        Some("TRANSACTION" | "WORK" | "ISOLATION" | "READ" | "DEFERRABLE" | "NOT")
+    )
 }
 
 fn is_begin_semicolon_only(sql: &str) -> bool {
@@ -679,37 +680,8 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
     if i >= bytes.len() {
         return Some(0);
     }
-    // Line comment
-    if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-        let mut j = i + 2;
-        while j < bytes.len() && bytes[j] != b'\n' {
-            j += 1;
-        }
-        return Some(j - i);
-    }
-    // Block comment. PostgreSQL block comments nest (`/* a /* b */ c */` is one
-    // comment); the depth counter is harmless for Oracle, where such SQL is a
-    // syntax error anyway (bug.md §7).
-    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-        let mut j = i + 2;
-        let mut depth = 1usize;
-        while j + 1 < bytes.len() {
-            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
-                depth += 1;
-                j += 2;
-                continue;
-            }
-            if bytes[j] == b'*' && bytes[j + 1] == b'/' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(j + 2 - i);
-                }
-                j += 2;
-                continue;
-            }
-            j += 1;
-        }
-        return Some(bytes.len() - i);
+    if let Some(adv) = try_skip_comment(sql, i) {
+        return Some(adv);
     }
     // Dollar quoting $tag$...$tag$
     if bytes[i] == b'$' {
@@ -750,6 +722,83 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
         return Some(skip_escape_string_literal(sql, i));
     }
     None
+}
+
+/// A `--` line comment or a (nesting, PostgreSQL-style) `/* */` block comment.
+fn try_skip_comment(sql: &str, i: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if i >= bytes.len() {
+        return Some(0);
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j - i);
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 2 - i);
+                }
+                j += 2;
+                continue;
+            }
+            j += 1;
+        }
+        return Some(bytes.len() - i);
+    }
+    None
+}
+
+/// Uppercased `sql` without comments, every run of whitespace collapsed to one
+/// space (string literals and quoted identifiers kept verbatim): the text the
+/// word-based heuristics look at, so `FOR\nUPDATE` and `FOR /* lock */ UPDATE`
+/// are the same statement.
+fn squashed_upper(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    let mut in_space = false;
+    while i < sql.len() {
+        if let Some(adv) = try_skip_non_code(sql, i) {
+            if adv == 0 {
+                break;
+            }
+            if sql.as_bytes()[i] == b'-' || sql.as_bytes()[i] == b'/' {
+                // a comment: whitespace
+                if !out.is_empty() && !in_space {
+                    out.push(' ');
+                }
+                in_space = true;
+            } else {
+                out.push_str(&sql[i..i + adv].to_ascii_uppercase());
+                in_space = false;
+            }
+            i += adv;
+            continue;
+        }
+        if sql.as_bytes()[i].is_ascii_whitespace() {
+            if !out.is_empty() && !in_space {
+                out.push(' ');
+            }
+            in_space = true;
+        } else {
+            out.push(sql.as_bytes()[i].to_ascii_uppercase() as char);
+            in_space = false;
+        }
+        i += 1;
+    }
+    out.trim().to_string()
 }
 
 /// Length of a PostgreSQL escape string `E'...'` starting at `i`: a backslash
@@ -868,6 +917,59 @@ mod tests {
         let p = ParsedSql::parse(DriverKind::Pg, "COMMIT");
         assert_eq!(p.kind, QueryKind::Rejected);
         assert!(p.rejection_reason.is_some());
+    }
+
+    #[test]
+    fn transaction_control_is_refused_in_every_form() {
+        for driver in [DriverKind::Pg, DriverKind::Oci8] {
+            for sql in [
+                "COMMIT",
+                "COMMIT WORK;",
+                "/* done */ COMMIT;",
+                "COMMIT WRITE IMMEDIATE",
+                "ROLLBACK",
+                "ROLLBACK WORK",
+                "ROLLBACK TO SAVEPOINT sp1",
+                "ROLLBACK TO sp1;",
+                "SAVEPOINT sp1",
+                "SAVEPOINT sp1;",
+                "RELEASE SAVEPOINT sp1",
+                "RELEASE sp1",
+                "END;",
+                "ABORT",
+                "BEGIN WORK;",
+                "BEGIN ISOLATION LEVEL SERIALIZABLE;",
+                "BEGIN READ ONLY;",
+                "BEGIN NOT DEFERRABLE;",
+            ] {
+                let p = ParsedSql::parse(driver, sql);
+                assert_eq!(p.kind, QueryKind::Rejected, "{driver:?}: {sql}");
+                assert!(p.rejection_reason.is_some(), "{driver:?}: {sql}");
+            }
+        }
+        // In blocks: COMMIT/ROLLBACK/RELEASE in any form; ROLLBACK TO and SAVEPOINT stay.
+        for sql in [
+            "BEGIN COMMIT WRITE IMMEDIATE; END;",
+            "BEGIN COMMIT WORK /* x */ ; END;",
+            "BEGIN ROLLBACK WORK; END;",
+            "BEGIN RELEASE SAVEPOINT sp1; END;",
+            "BEGIN RELEASE sp1; END;",
+            "BEGIN IF 1 = 1 THEN COMMIT; END IF; END;",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Oci8, sql);
+            assert_eq!(p.kind, QueryKind::Rejected, "{sql}");
+        }
+        for sql in [
+            "BEGIN ROLLBACK TO SAVEPOINT sp1; END;",
+            "BEGIN ROLLBACK -- keep the savepoint
+ TO sp1; END;",
+            "BEGIN SAVEPOINT sp2; NULL; END;",
+            "DECLARE committed_at DATE; BEGIN NULL; END;",
+            "BEGIN :s := 'COMMIT;'; END;",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Oci8, sql);
+            assert_eq!(p.kind, QueryKind::Block, "{sql}: {:?}", p.rejection_reason);
+        }
     }
 
     #[test]
@@ -1060,6 +1162,32 @@ mod tests {
         ] {
             assert!(!alters_session_state(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn comments_and_layout_do_not_hide_session_state_or_for_update() {
+        for sql in [
+            "/* initialize application schema */ ALTER SESSION SET CURRENT_SCHEMA = SYSTEM",
+            "ALTER\nSESSION SET CURRENT_SCHEMA = SYSTEM",
+            "alter   session set nls_date_format = 'YYYY-MM-DD'",
+            "-- switch role\nSET   ROLE APP_ROLE",
+            "SET   CONSTRAINT ALL DEFERRED",
+        ] {
+            assert!(alters_session_state(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT doc FROM t WHERE id = :id FOR\n UPDATE",
+            "SELECT doc FROM t WHERE id = :id FOR /* lock */ UPDATE",
+            "SELECT doc FROM t WHERE id = :id FOR   UPDATE OF doc NOWAIT",
+        ] {
+            assert!(has_for_update(sql), "{sql}");
+        }
+        assert!(!has_for_update(
+            "SELECT doc FROM t WHERE id = :id -- FOR UPDATE"
+        ));
+        assert!(!has_for_update(
+            "SELECT doc FROM t WHERE note = 'FOR' AND x = 'UPDATE'"
+        ));
     }
 
     #[test]

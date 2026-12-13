@@ -35,6 +35,8 @@ pub struct PgConnection {
     tx: TransactionState,
     statement_rollback: bool,
     stmt_cache: StmtCache,
+    /// `access_mode=ro`: large objects open read-only, `isWritable()` is false.
+    read_only: bool,
 }
 
 struct PgLob {
@@ -43,8 +45,13 @@ struct PgLob {
     pos: u64,
 }
 
-/// `INV_READ | INV_WRITE`.
+/// `INV_WRITE` (0x20000) | `INV_READ` (0x40000) — libpq-fs.h.
 const LO_RW: i32 = 0x2_0000 | 0x4_0000;
+/// `INV_READ` only: a read-only connection (`access_mode=ro`) cannot open a
+/// large object for writing.
+const LO_RO: i32 = 0x4_0000;
+/// With `stmt_cache_size=0`: server-side `DEALLOCATE ALL` after this many preparations.
+const RECLAIM_BATCH: usize = 64;
 
 /// A lazily fetched SELECT (bug.md §9 P3 / §11.1). `iter` borrows the boxed
 /// `Client`; nothing else may touch the client while the stream is open
@@ -108,7 +115,12 @@ impl StmtCache {
     /// server state is unknown: surface it (the connection is then dropped by
     /// the pool) instead of pretending the cache is consistent (bug.md §6.2).
     fn reclaim_if_due(&mut self, client: &mut Client) -> Result<(), Error> {
-        if self.max > 0 && self.evicted_since_reset >= self.max {
+        let bound = if self.max == 0 {
+            RECLAIM_BATCH
+        } else {
+            self.max
+        };
+        if self.evicted_since_reset >= bound {
             client
                 .batch_execute("DEALLOCATE ALL")
                 .map_err(map_driver_err)?;
@@ -122,8 +134,11 @@ impl StmtCache {
     /// entries. No server call: dropping a `Statement` does NOT deallocate it
     /// (rust-postgres has no dealloc-on-drop and keeps the name private), so the
     /// leaked statements are reclaimed in batches by [`Self::reclaim_if_due`].
+    /// With `max == 0` every statement is such a leak: it counts towards the next
+    /// `DEALLOCATE ALL` (every [`RECLAIM_BATCH`] preparations) instead of piling up.
     fn insert(&mut self, sql: String, stmt: Statement) {
         if self.max == 0 {
+            self.evicted_since_reset += 1;
             return; // disabled: every statement is prepared and dropped
         }
         if let Some(slot) = self.map.get_mut(&sql) {
@@ -231,6 +246,7 @@ impl PgConnection {
             lob: None,
             tx: TransactionState::default(),
             statement_rollback: dsn.statement_rollback,
+            read_only: dsn.access_mode == crate::dsn::AccessMode::ReadOnly,
             stmt_cache: StmtCache::new(cfg.stmt_cache_size),
         })
     }
@@ -656,8 +672,10 @@ impl PgConnection {
             .try_get::<_, Option<postgres::types::Oid>>(idx)
             .map_err(|e| Error::Driver(format!("column '{}': {e}", column)))?
             .ok_or_else(|| Error::Bind(format!("column '{}' is NULL", column)))?;
+        let writable = !self.read_only;
+        let flags = if writable { LO_RW } else { LO_RO };
         let fd: i32 = self
-            .scalar("SELECT lo_open($1, $2) AS fd", &[&loid, &LO_RW])?
+            .scalar("SELECT lo_open($1, $2) AS fd", &[&loid, &flags])?
             .ok_or_else(|| Error::Driver("lo_open returned nothing".into()))?;
         // `lo_lseek64` (64-bit offsets) returns the new position; seeking to the end (whence 2) gives the size.
         let size: i64 = self
@@ -670,7 +688,7 @@ impl PgConnection {
         Ok(LobInfo {
             size,
             binary: true,
-            writable: true,
+            writable,
         })
     }
 

@@ -8,7 +8,7 @@ use crate::config::{GlobalConfig, SessionResetMode};
 use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
 use crate::dsn::{AccessMode, ColumnCase, Dsn, OracleMode, OracleProtocol};
 use crate::error::{DbError, Error};
-use crate::sql::tokenizer::alters_session_state;
+use crate::sql::tokenizer::{alters_session_state, has_for_update};
 use crate::tx::{TransactionState, TxSnapshot};
 use oracle::sql_type::Lob;
 use oracle::sql_type::{OracleType, RefCursor, ToSql};
@@ -151,6 +151,12 @@ impl OracleConnection {
             Error::Connection(Error::sanitize_message(&e.to_string(), Some(&dsn.password)))
         })?;
 
+        // ODPI-C's statement cache (default 20 = our default): `stmt_cache_size`
+        // is documented for both drivers, so it is applied here too.
+        let stmt_cache_size = GlobalConfig::get().stmt_cache_size;
+        conn.set_stmt_cache_size(stmt_cache_size as u32)
+            .map_err(map_err)?;
+
         let call_ms = dsn
             .call_timeout_ms
             .unwrap_or_else(|| GlobalConfig::get().call_timeout_ms);
@@ -262,11 +268,7 @@ impl OracleConnection {
         if alters_session_state(sql) {
             self.session_dirty = true;
         }
-        let r = self.prepare_execute_specs_inner(sql, binds, column_case);
-        if r.is_ok() {
-            self.tx.statement_executed();
-        }
-        r
+        self.prepare_execute_specs_inner(sql, binds, column_case)
     }
 
     pub fn session_reusable(&self) -> bool {
@@ -286,6 +288,9 @@ impl OracleConnection {
 
         let mut stmt = self.build_bound_statement(sql, binds)?;
         let is_query = matches!(stmt.statement_type(), StatementType::Select);
+        // A plain SELECT opens no Oracle transaction (nothing to lose or to roll
+        // back), `SELECT … FOR UPDATE` and every other statement does.
+        let starts_tx = !is_query || has_for_update(sql);
 
         if is_query {
             // `Statement::execute()` rejects SELECT statements in the `oracle`
@@ -325,6 +330,9 @@ impl OracleConnection {
                 }
                 out_rows.push(cells);
             }
+            if starts_tx {
+                self.tx.statement_executed();
+            }
             Ok(ExecuteOutcome::with_rowset(
                 out_rows.len() as u64,
                 RowSet {
@@ -359,6 +367,7 @@ impl OracleConnection {
                 }
             }
 
+            self.tx.statement_executed();
             Ok(ExecuteOutcome {
                 rows_affected: affected,
                 rowset: None,
@@ -490,7 +499,9 @@ impl OracleConnection {
                 name: apply_case(c.name(), column_case),
             })
             .collect();
-        self.tx.statement_executed();
+        if has_for_update(sql) {
+            self.tx.statement_executed();
+        }
         self.stream = Some(OraStream {
             rs,
             kinds,
@@ -801,6 +812,11 @@ fn bind_to_box(
     tdo: Option<&str>,
 ) -> Result<Box<dyn ToSql>, Error> {
     match (type_name, v) {
+        // A typed NULL keeps its type: PL/SQL picks the overloaded subprogram by
+        // the bind's type, so `:n INTEGER := NULL` must not arrive as VARCHAR2.
+        (bind_type::INTEGER, BindValue::Null) => Ok(Box::new(None::<i64>)),
+        (bind_type::FLOAT, BindValue::Null) => Ok(Box::new(None::<f64>)),
+        (bind_type::BOOLEAN, BindValue::Null) => Ok(Box::new(None::<i64>)),
         (_, BindValue::Null) | (_, BindValue::CursorPlaceholder) => {
             Ok(Box::new(OracleType::Varchar2(1)))
         }
@@ -994,10 +1010,9 @@ fn parse_oracle_number(s: &str) -> DbValue {
             Err(_) => DbValue::String(s.to_string()),
         };
     }
-    match t.parse::<f64>() {
-        Ok(f) => DbValue::Float(f),
-        Err(_) => DbValue::String(s.to_string()),
-    }
+    // A fraction stays text: NUMBER carries up to 38 significant digits, a PHP
+    // float 15–17 — money must not be rounded on the way (PostgreSQL `numeric` is text too).
+    DbValue::String(s.to_string())
 }
 
 fn resultset_to_rowset(
@@ -1141,7 +1156,12 @@ mod tests {
     fn number_text_decoding_keeps_fidelity() {
         assert_eq!(parse_oracle_number("42"), DbValue::Integer(42));
         assert_eq!(parse_oracle_number("-7"), DbValue::Integer(-7));
-        assert_eq!(parse_oracle_number("2.5"), DbValue::Float(2.5));
+        // exact, never a float (the documented contract)
+        assert_eq!(
+            parse_oracle_number("12345678901234567890.123456789"),
+            DbValue::String("12345678901234567890.123456789".into())
+        );
+        assert_eq!(parse_oracle_number("2.5"), DbValue::String("2.5".into()));
         // NUMBER(38) beyond i64: exact text, no float rounding.
         let huge = "12345678901234567890123456789012345678";
         assert_eq!(parse_oracle_number(huge), DbValue::String(huge.to_string()));

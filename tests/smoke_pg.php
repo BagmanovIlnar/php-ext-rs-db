@@ -475,6 +475,62 @@ if ($before > 0) {
     must_true($lobErr && $grew < 8192, 'a 300k-row ambiguous query is refused without materialising it: grew ' . $grew . ' kB');
 }
 
+// ---- transaction control belongs to the extension: every raw form is refused at prepare(), level and savepoints untouched ----
+$level0 = $db->getTransactionLevel();
+$db->beginTransaction();
+$db->savePoint('sp_a');
+$prepared = [];
+foreach (['COMMIT WORK', '/* done */ COMMIT', 'COMMIT WRITE IMMEDIATE', 'ROLLBACK TO SAVEPOINT sp_a', 'ROLLBACK WORK', 'SAVEPOINT sp_b', 'RELEASE SAVEPOINT sp_a', 'RELEASE sp_a', 'END', 'ABORT', 'BEGIN WORK', 'BEGIN READ ONLY', 'BEGIN ISOLATION LEVEL SERIALIZABLE'] as $sql) {
+    try {
+        $db->prepare($sql);
+        $prepared[] = $sql;
+    } catch (RsDataBaseException $e) {
+        // expected
+    }
+}
+must_true($prepared === [] && $db->getTransactionLevel() === $level0 + 1 && $db->rollBackTo('sp_a') !== null && $db->getTransactionLevel() === $level0 + 1, 'raw transaction control is refused, the level and the savepoint survive: ' . json_encode($prepared) . ' level=' . $db->getTransactionLevel());
+must_true($db->releaseSavePoint('sp_a') !== null && $db->rollBack() !== null && $db->getTransactionLevel() === $level0 && q1($db, 'SELECT 1 AS x') === 1, 'the transaction API still works after the refusals');
+
+// ---- RETURNING … INTO: a name used as input and as target stays an input; a column count mismatch undoes the statement ----
+$db->prepare('CREATE TABLE IF NOT EXISTS smoke_ret (id int PRIMARY KEY, a int, b int)')->execute();
+$db->beginTransaction();
+$db->prepare('DELETE FROM smoke_ret')->execute();
+$db->prepare('INSERT INTO smoke_ret VALUES (1, 10, 100)')->execute();
+$a = 10;
+$st = $db->prepare('UPDATE smoke_ret SET a = :a + 1 WHERE id = 1 RETURNING a INTO :a')->bind('a', $a);
+$ok = $st->execute();
+must_true($ok === true && $a === 11 && q1($db, 'SELECT a FROM smoke_ret WHERE id = 1') === 11, 'RETURNING INTO with the same name as input: ' . var_export([$ok, $a, $st->getErrorMessage()], true));
+$st = $db->prepare('UPDATE smoke_ret SET b = b + 1 WHERE id = 1 RETURNING id, a, b INTO :x')->bindValue('x', 0);
+$ok = $st->execute();
+$msg = (string) $st->getErrorMessage();
+must_true($ok === false && str_contains($msg, 'returned 3 column(s) for 1 INTO target') && q1($db, 'SELECT b FROM smoke_ret WHERE id = 1') === 100, 'column count mismatch is an error and the statement is undone: ' . var_export([$ok, $msg, q1($db, 'SELECT b FROM smoke_ret WHERE id = 1')], true));
+$db->rollBack();
+
+// ---- access_mode=ro: a LOB opens read-only (INV_READ), reads work, write() is refused before the server ----
+// ($db sits in an open transaction: the LOB is created and committed on a connection of its own)
+$w = RsDataBaseConnect::getNewInstance($dsn, false);
+$loid = (int) q1($w, 'SELECT lo_create(0) AS loid');
+$lob = $w->prepare('SELECT CAST(:loid AS oid) AS doc')->bindValue('loid', $loid)->fetchLobStream('doc');
+$lob->write('read-only test');
+$lob->close();
+$w->commit();
+$w->close();
+$ro = RsDataBaseConnect::getNewInstance($dsn . (str_contains($dsn, '?') ? '&' : '?') . 'access_mode=ro', false);
+$roLob = $ro->prepare('SELECT CAST(:loid AS oid) AS doc')->bindValue('loid', $loid)->fetchLobStream('doc');
+$roRead = $roLob->readAll();
+$roWritable = $roLob->isWritable();
+try {
+    $roLob->seek(0);
+    $roLob->write('x');
+    $roWrite = 'written';
+} catch (RsDataBaseException $e) {
+    $roWrite = $e->getMessage();
+}
+$roLob->close();
+$roOk = $ro->prepare('SELECT 1 AS x')->execute();
+$ro->close();
+must_true($roRead === 'read-only test' && $roWritable === false && str_contains($roWrite, 'read-only') && $roOk === true, 'access_mode=ro: LOB opens read-only, reads work, write() is refused: ' . var_export([$roRead, $roWritable, $roWrite, $roOk], true));
+
 // ---- a self-referencing array bind is refused without recursion ----
 $cyc = [];
 $cyc[] = &$cyc;

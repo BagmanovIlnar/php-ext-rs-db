@@ -144,6 +144,8 @@ $q->bindValue('from_id', 1)->bindValue('is_active', 1)->bindValue('lim', 10);
   `ORA-01456`, `kind = transaction`.
 - Ошибка оператора откатывает только этот оператор — транзакцию можно продолжать (как `statement_rollback`
   в PostgreSQL).
+- Обычный `SELECT` не открывает транзакцию Oracle: после него `execute(true)` допустим на уровне 0 (нет ничего,
+  что нельзя потерять). DDL внутри `transaction()` фиксирует транзакцию неявно — колбэк не отменит DML до DDL.
 - `session_reset=1` (RESET_PACKAGE) сбрасывает состояние PL/SQL-пакетов, но не `ALTER SESSION`, NLS,
   `CURRENT_SCHEMA`, роли. Поэтому соединение, на котором приложение выполнило `ALTER SESSION …`, `SET ROLE …`,
   `SET CONSTRAINT …` (в том числе внутри блока — `EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`),

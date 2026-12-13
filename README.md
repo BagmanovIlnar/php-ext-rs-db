@@ -131,7 +131,7 @@ Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse 
 | `parse_cache_max_bytes` | `4194304` | Soft memory limit of the parse cache (4 MiB). |
 | `parse_cache_max_sql_bytes` | `65536` | SQL texts longer than this are parsed but never cached. |
 | `lob_max_bytes` | `16777216` | Max bytes when a `CLOB` / `BLOB` / large object is read **as a whole** into a string (16 MiB). Larger values need `fetchLobStream()` with chunked `read()`. Oracle CLOB / NCLOB / BLOB (columns and OUT binds) are checked by the locator **before** any data is read, so the limit also bounds the memory; legacy `LONG` / `LONG RAW` columns and PostgreSQL `bytea` are transferred with the row regardless. |
-| `stmt_cache_size` | `20` | Server-side statement cache entries per connection (Oracle ODPI-C / PostgreSQL prepared statements). `0` disables it. |
+| `stmt_cache_size` | `20` | Server-side statement cache entries per connection (Oracle ODPI-C / PostgreSQL prepared statements). `0` disables reuse (PostgreSQL: the server-side statements are still reclaimed with `DEALLOCATE ALL` every 64 preparations). |
 
 Recommended production INI:
 
@@ -205,7 +205,7 @@ pg://user:password@host:port/database
 | `application_name` | pg | `application_name` |
 | `statement_rollback` | pg | Statement-level savepoints: a failed statement (also a streaming SELECT or a LOB operation) does not abort the transaction (Oracle-like behaviour) |
 | `column_case` | both | Case of column names in result rows: `upper` (default, Oracle style) / `lower` (PostgreSQL style) / `native` (as the server returns them) |
-| `access_mode=ro` | both | Every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY` — pick the DSN per request to route primary/replica |
+| `access_mode=ro` | both | Every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOBs open read-only (`isWritable() === false`, `write()` is refused) — pick the DSN per request to route primary/replica |
 
 Unknown or repeated parameters are errors; values are taken literally. Percent-encode special characters in
 user / password (`@` → `%40`, `:` → `%3A`); non-ASCII credentials must be percent-encoded UTF-8 (`пароль` → `%D0%BF...`).
@@ -396,7 +396,8 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first; a later `fetchRow()` returns `null`, and an older `RsDataBaseLob` object answers "no longer active" instead of addressing the newer LOB.
 - `RsDataBaseLob::write()` on a LOB that is not writable (`isWritable() === false`) is refused before the driver is called.
 - `fetchLobStream()` requires exactly one row: 0 or several rows is a `bind` error (an ambiguous query must not write the first LOB).
-- `COMMIT` / `ROLLBACK` as a statement inside a block (`COMMIT;`, `COMMIT WORK;`, with or without comments before the `;`) is refused at `prepare()`: the transaction belongs to the PHP layer.
+- The transaction belongs to the extension: a transaction-control statement as such is refused at `prepare()` in every form — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, with or without comments. Use `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Inside an anonymous block `COMMIT`, `ROLLBACK` (other than `ROLLBACK TO <savepoint>`) and `RELEASE [SAVEPOINT]` are refused in any form (`COMMIT WRITE IMMEDIATE`, a comment between the words, …); `SAVEPOINT` and `ROLLBACK TO <savepoint>` are allowed.
+- Oracle: DDL inside `transaction()` commits implicitly (Oracle semantics): the callback cannot undo DML that ran before a DDL statement.
 - Array binds are flat: an array element that is an array is rejected before any conversion (a self-referencing array is a `bind` error, not a crash).
 
 ## License

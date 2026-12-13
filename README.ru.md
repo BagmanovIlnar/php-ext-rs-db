@@ -131,7 +131,7 @@ cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + весь на�
 | `parse_cache_max_bytes` | `4194304` | Мягкий лимит памяти кеша разбора (4 МиБ). |
 | `parse_cache_max_sql_bytes` | `65536` | SQL длиннее этого разбирается, но не кешируется. |
 | `lob_max_bytes` | `16777216` | Максимум байт при чтении `CLOB` / `BLOB` / большого объекта **целиком** в строку (16 МиБ). Для больших значений — `fetchLobStream()` и `read()` кусками. Oracle CLOB / NCLOB / BLOB (колонки и OUT-биныды) проверяются по локатору **до** чтения данных — лимит ограничивает и память; устаревшие `LONG` / `LONG RAW` и PostgreSQL `bytea` передаются вместе со строкой независимо от лимита. |
-| `stmt_cache_size` | `20` | Записи серверного кеша операторов на соединение (ODPI-C для Oracle, prepared statements для PostgreSQL). `0` выключает. |
+| `stmt_cache_size` | `20` | Записи серверного кеша операторов на соединение (ODPI-C для Oracle, prepared statements для PostgreSQL). `0` выключает повторное использование (PostgreSQL: серверные statements всё равно освобождаются `DEALLOCATE ALL` каждые 64 подготовки). |
 
 Рекомендуемый INI для продакшена:
 
@@ -205,7 +205,7 @@ pg://user:password@host:port/database
 | `application_name` | pg | `application_name` |
 | `statement_rollback` | pg | Savepoint на оператор: упавший оператор (включая потоковый SELECT и операции LOB) не отменяет транзакцию (поведение как в Oracle) |
 | `column_case` | оба | Регистр имён колонок в строках результата: `upper` (по умолчанию, как в Oracle) / `lower` (как в PostgreSQL) / `native` (как возвращает сервер) |
-| `access_mode=ro` | оба | Все транзакции на соединении — только чтение: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; выбирая DSN per request, можно маршрутизировать мастер/реплику |
+| `access_mode=ro` | оба | Все транзакции на соединении — только чтение: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOB открываются только на чтение (`isWritable() === false`, `write()` отклоняется); выбирая DSN per request, можно маршрутизировать мастер/реплику |
 
 Неизвестные или повторяющиеся параметры — ошибка; значения берутся буквально. Спецсимволы в пользователе / пароле
 кодируются percent-encoding (`@` → `%40`, `:` → `%3A`); не-ASCII учётные данные — UTF-8 в percent-encoding (`пароль` → `%D0%BF...`).
@@ -398,7 +398,8 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 - Пока открыт поток или LOB, любой другой оператор или транзакционная операция на том же соединении (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) завершает его; следующий `fetchRow()` вернёт `null`, а старый объект `RsDataBaseLob` отвечает «no longer active» вместо доступа к новому LOB.
 - `RsDataBaseLob::write()` в LOB, открытый без права записи (`isWritable() === false`), отклоняется до вызова драйвера.
 - `fetchLobStream()` требует ровно одну строку: 0 или несколько строк — ошибка `bind` (неоднозначный запрос не должен писать в первый LOB).
-- `COMMIT` / `ROLLBACK` отдельным оператором внутри блока (`COMMIT;`, `COMMIT WORK;`, с комментариями или без перед `;`) отклоняется на `prepare()`: транзакцией управляет PHP-слой.
+- Транзакцией управляет расширение: оператор управления транзакцией отдельным оператором отклоняется на `prepare()` в любой форме — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, с комментариями или без. Используйте `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Внутри анонимного блока `COMMIT`, `ROLLBACK` (кроме `ROLLBACK TO <savepoint>`) и `RELEASE [SAVEPOINT]` отклоняются в любой форме (`COMMIT WRITE IMMEDIATE`, комментарий между словами, …); `SAVEPOINT` и `ROLLBACK TO <savepoint>` допустимы.
+- Oracle: DDL внутри `transaction()` фиксирует транзакцию неявно (семантика Oracle) — колбэк не сможет отменить DML, выполненный до оператора DDL.
 - Массивы в биндах плоские: элемент-массив отклоняется до какого-либо преобразования (самоссылающийся массив — ошибка `bind`, не аварийное завершение).
 
 ## Лицензия

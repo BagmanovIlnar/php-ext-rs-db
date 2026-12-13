@@ -148,7 +148,19 @@ impl DbError {
         let retryable = matches!(code, 60 | 1555 | 8176 | 8177 | 3006 | 54);
         let connection_lost = matches!(
             code,
-            -1080 | -1014 | 3113 | 3114 | 3135 | 27101 | 27102 | 12541 | 1089 | 1090 | 1034
+            -1080
+                | -1014
+                | 3113
+                | 3114
+                | 3135
+                | 27101
+                | 27102
+                | 1089
+                | 1090
+                | 1092 // instance terminated, disconnection forced
+                | 1034
+                // TNS: on an established session every TNS error is the transport gone
+                | 12150..=12599
         );
         Self {
             kind,
@@ -363,6 +375,13 @@ mod tests {
         assert_eq!(e.to_string(), "Driver error: ORA-03113: eof");
         let e = Error::Db(DbError::oracle(3114, "not connected to ORACLE"));
         assert!(e.is_connection_lost() && e.kind() == DbErrorKind::Connection);
+        // ORA-01092 (instance terminated) and a TNS transport error on a live session
+        // are connection losses: the lease must be marked broken and replaced.
+        for code in [1092, 12547, 12570] {
+            let e = Error::Db(DbError::oracle(code, "gone"));
+            assert!(e.is_connection_lost(), "{code}");
+            assert!(e.kind() == DbErrorKind::Connection, "{code}");
+        }
         let e = Error::Db(DbError::oracle(-1080, "closed"));
         assert_eq!(e.code(), Some("DPI-1080"));
         assert!(e.is_connection_lost());

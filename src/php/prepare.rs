@@ -53,6 +53,16 @@ use std::time::Instant;
 /// Savepoint wrapping a PostgreSQL anonymous block / `RETURNING INTO` execution.
 const BLOCK_SAVEPOINT: &str = "RSDB_BLK";
 
+/// Whether `$n` occurs in `sql` as a parameter reference (`$1` is not `$12`).
+fn has_param_ref(sql: &str, n: usize) -> bool {
+    let needle = format!("${n}");
+    sql.match_indices(&needle).any(|(i, _)| {
+        sql.as_bytes()
+            .get(i + needle.len())
+            .is_none_or(|b| !b.is_ascii_digit())
+    })
+}
+
 struct BindEntry {
     /// PHP object (`RsDataBaseBind`), returned by `getBinds()`.
     obj: Zval,
@@ -443,13 +453,32 @@ impl RsDataBasePrepare {
         column_case: ColumnCase,
     ) -> Result<RunOutput, Error> {
         let into = &self.parsed.returning_into_names;
-        // Parameters of the stripped SQL: every bind that is not an INTO target.
-        let params: Vec<BindValue> = resolved
-            .iter()
-            .filter(|r| !into.contains(&r.name))
-            .map(|r| r.value.clone())
-            .collect();
+        // Parameters of the stripped SQL in the server's order (`$1..$k`): every
+        // placeholder still in it. A bind used both as input and as INTO target
+        // (`SET a = :a … RETURNING a INTO :a`) stays an input — its reference does
+        // not go away with the INTO list.
         let sql_text = self.parsed.converted_sql.clone();
+        let mut seen = std::collections::HashSet::new();
+        let params: Vec<BindValue> = self
+            .parsed
+            .placeholders
+            .iter()
+            .filter(|ph| seen.insert(ph.pg_index))
+            .filter(|ph| has_param_ref(&sql_text, ph.pg_index))
+            .map(|ph| {
+                resolved
+                    .iter()
+                    .find(|r| r.name == ph.name)
+                    .map(|r| r.value.clone())
+                    .ok_or_else(|| {
+                        Error::Bind(format!(
+                            "RETURNING ... INTO: parameter :{} is not bound",
+                            ph.name
+                        ))
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        let ncols = into.len();
         let outcome = run_on_connection(&self.state, |c| {
             // `named_savepoint`: internal, must not count towards the nesting level
             c.named_savepoint(BLOCK_SAVEPOINT)?;
@@ -458,12 +487,21 @@ impl RsDataBasePrepare {
                 .and_then(|o| {
                     let n = o.rowset.as_ref().map(|r| r.rows.len()).unwrap_or(0);
                     if n > 1 {
-                        Err(Error::Sql(
+                        return Err(Error::Sql(
                             "RETURNING ... INTO matched more than one row".into(),
-                        ))
-                    } else {
-                        Ok(o)
+                        ));
                     }
+                    // Extra columns would be lost, missing ones would turn into NULLs:
+                    // the statement is rolled back to the savepoint instead.
+                    if let Some(row) = o.rowset.as_ref().and_then(|r| r.rows.first()) {
+                        if row.len() != ncols {
+                            return Err(Error::Sql(format!(
+                                "RETURNING ... INTO: the statement returned {} column(s) for {ncols} INTO target(s)",
+                                row.len()
+                            )));
+                        }
+                    }
+                    Ok(o)
                 });
             match res {
                 Ok(o) => {
@@ -482,7 +520,7 @@ impl RsDataBasePrepare {
         let mut out_values = Vec::new();
         for (i, name) in into.iter().enumerate() {
             if let Some(idx) = resolved.iter().position(|r| &r.name == name) {
-                let cell = row.and_then(|r| r.get(i)).unwrap_or(&DbValue::Null);
+                let cell = row.map(|r| &r[i]).unwrap_or(&DbValue::Null);
                 out_values.push((idx, db_to_bind_value(cell, &resolved[idx].type_name)));
             }
         }

@@ -173,7 +173,7 @@ impl RsDataBaseLob {
                 .ok_or_else(|| usage_error("write(): string expected"))?;
             if !self.writable {
                 return Err(usage_error(
-                    "write(): the LOB is read-only (PostgreSQL: open inside a transaction; Oracle: SELECT ... FOR UPDATE)",
+                    "write(): the LOB is read-only (PostgreSQL: access_mode=ro; Oracle: SELECT ... FOR UPDATE)",
                 ));
             }
             let n = self.with_conn(|c| c.write_lob(&bytes))?;

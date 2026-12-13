@@ -211,6 +211,93 @@ foreach (["BEGIN INSERT INTO rsdb_smoke_lob (id, doc) VALUES (9, 'x'); COMMIT /*
     must_true($refused, 'block refused: ' . substr($block, 0, 40) . ' => ' . ($e->getMessage() ?? 'no exception'));
 }
 $db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 9')->execute();
+
+// ---- transaction control belongs to the extension: every raw form is refused at prepare(); in blocks only ROLLBACK TO survives ----
+$level0 = $db->getTransactionLevel();
+$db->beginTransaction();
+$db->savePoint('sp_a');
+$prepared = [];
+foreach (['COMMIT WORK', '/* done */ COMMIT', 'COMMIT WRITE IMMEDIATE', 'ROLLBACK TO SAVEPOINT sp_a', 'ROLLBACK WORK', 'SAVEPOINT sp_b', 'RELEASE sp_a', 'END', 'BEGIN WORK', 'BEGIN READ ONLY'] as $sql) {
+    try {
+        $db->prepare($sql);
+        $prepared[] = $sql;
+    } catch (RsDataBaseException $e) {
+        // expected
+    }
+}
+must_true($prepared === [] && $db->getTransactionLevel() === $level0 + 1 && $db->rollBackTo('sp_a') !== null && $db->getTransactionLevel() === $level0 + 1, 'raw transaction control is refused, the level and the savepoint survive: ' . json_encode($prepared) . ' level=' . $db->getTransactionLevel());
+must_true($db->releaseSavePoint('sp_a') !== null && $db->rollBack() !== null && $db->getTransactionLevel() === $level0, 'the transaction API still works after the refusals');
+foreach (["BEGIN INSERT INTO rsdb_smoke_lob (id, doc) VALUES (9, 'x'); COMMIT WRITE IMMEDIATE; END;", 'BEGIN RELEASE SAVEPOINT sp_a; END;', 'BEGIN ROLLBACK WORK; END;'] as $block) {
+    $refused = false;
+    try {
+        $db->prepare($block)->execute();
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'not allowed');
+    }
+    must_true($refused, 'block refused: ' . substr($block, 0, 50) . ' => ' . ($e->getMessage() ?? 'no exception'));
+}
+$db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 9')->execute();
+
+// ---- a plain SELECT opens no Oracle transaction: execute(true) stays allowed at level 0 ----
+$db->rollBack(); // the DELETE above is an open transaction until ended
+$db->prepare('SELECT 1 AS one FROM dual')->execute();
+must_true($db->prepare('SELECT 2 AS two FROM dual')->execute(true) === true, 'after a SELECT at level 0 execute(true) is allowed: ' . ($db->getErrorMessage() ?? 'ok'));
+
+// ---- session state behind a comment or split by layout: the connection is not reused ----
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+$before = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+foreach (['/* initialize application schema */ ALTER SESSION SET CURRENT_SCHEMA = SYSTEM', "ALTER\nSESSION SET CURRENT_SCHEMA = SYSTEM", "-- switch\nSET   ROLE DBA"] as $i => $sql) {
+    try {
+        $p->prepare($sql)->execute();
+    } catch (RsDataBaseException $e) {
+        // ORA-01919 / role missing: the attempt alone is enough
+    }
+    $p->close();
+    $p = RsDataBaseConnect::getNewInstance($dsn, true);
+}
+$st = $p->prepare("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS s FROM dual");
+$st->execute();
+$schema = $st->fetchRow()['S'];
+$p->close();
+$after = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+must_true($after === $before + 3 && $schema !== 'SYSTEM', 'session state behind comments closes the connection instead of reusing it: ' . var_export([$before, $after, $schema], true));
+
+// ---- FOR UPDATE split by a newline or a comment: the LOB is writable ----
+foreach (["FOR\n UPDATE", 'FOR /* lock */ UPDATE'] as $form) {
+    $db->beginTransaction();
+    $lob = $db->prepare("SELECT doc FROM rsdb_smoke_lob WHERE id = 7 $form")->fetchLobStream('doc');
+    $w = $lob->isWritable();
+    $lob->seek(0);
+    $n = $lob->write('Z');
+    $lob->close();
+    $db->rollBack();
+    must_true($w === true && $n === 1, "Oracle LOB writable with '" . str_replace("\n", '
+', $form) . "': " . var_export([$w, $n], true));
+}
+
+// ---- a typed NULL keeps its type: PL/SQL picks the NUMBER overload for :n INTEGER ----
+$st = $db->prepare("DECLARE PROCEDURE p(x NUMBER) IS BEGIN :o := 'NUMBER'; END; PROCEDURE p(x VARCHAR2) IS BEGIN :o := 'VARCHAR2'; END; BEGIN p(:n); END;")->bindValue('n', null, -1, RsDataBasePrepare::INTEGER);
+$o = '';
+$st->bind('o', $o, 20, RsDataBasePrepare::STRING);
+$ok = $st->execute();
+must_true($ok === true && $o === 'NUMBER', 'INTEGER NULL is bound as a typed NULL: ' . var_export([$ok, $o, $st->getErrorMessage()], true));
+
+// ---- large CLOB/BLOB IN binds (1 MiB each) reach the server and round-trip ----
+$db->beginTransaction();
+$st = $db->prepare('UPDATE rsdb_smoke_lob SET doc = :c, data = :b WHERE id = 7')->bindValue('c', str_repeat('c', 1 << 20), -1, RsDataBasePrepare::CLOB);
+$st->bindValue('b', str_repeat('b', 1 << 20), -1, RsDataBasePrepare::BLOB);
+$ok = $st->execute();
+$st = $db->prepare('SELECT LENGTH(doc) AS lc, DBMS_LOB.GETLENGTH(data) AS lb FROM rsdb_smoke_lob WHERE id = 7');
+$st->execute();
+$row = $st->fetchRow();
+$db->rollBack();
+must_true($ok === true && (int) $row['LC'] === (1 << 20) && (int) $row['LB'] === (1 << 20), '1 MiB CLOB and BLOB IN binds: ' . var_export([$ok, $row], true));
+
+// ---- NUMBER with a fraction is exact text (38 digits), like PostgreSQL numeric: never rounded to a float ----
+$st = $db->prepare('SELECT 0.1 + 0.2 AS x, CAST(12345678901234567890.123456789 AS NUMBER) AS y FROM dual');
+$st->execute();
+$row = $st->fetchRow();
+must_true($row['X'] === '0.3' && $row['Y'] === '12345678901234567890.123456789', 'fractional NUMBER is exact text: ' . var_export($row, true));
 $db->beginTransaction();
 $st = $db->prepare('SELECT level AS n FROM dual CONNECT BY level <= 5');
 $st->executeStreaming(2);
