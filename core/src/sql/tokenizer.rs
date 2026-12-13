@@ -688,13 +688,27 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
     if bytes[i] == b'\'' {
         return skip_string_literal(sql, i);
     }
-    // PostgreSQL E'...'
+    // PostgreSQL E'...' (backslash escapes, so not `skip_string_literal`)
     if (bytes[i] == b'e' || bytes[i] == b'E') && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-        // Length is relative to the quote; add the `E` byte or the closing
-        // quote would be re-read as an opening one.
-        return skip_string_literal(sql, i + 1).map(|adv| adv + 1);
+        return Some(skip_escape_string_literal(sql, i));
     }
     None
+}
+
+/// Length of a PostgreSQL escape string `E'...'` starting at `i`: a backslash
+/// makes the next byte literal (`\'` does not end the string), `''` is a quote.
+fn skip_escape_string_literal(sql: &str, i: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let mut j = i + 2;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'\'' if j + 1 < bytes.len() && bytes[j + 1] == b'\'' => j += 2,
+            b'\'' => return j + 1 - i,
+            _ => j += 1,
+        }
+    }
+    bytes.len() - i
 }
 
 fn skip_string_literal(sql: &str, i: usize) -> Option<usize> {
@@ -929,6 +943,29 @@ mod tests {
         let p = ParsedSql::parse(DriverKind::Pg, sql);
         assert_eq!(p.placeholders.len(), 1);
         assert_eq!(p.placeholders[0].name, "real_bind");
+    }
+
+    #[test]
+    fn escape_string_backslash_quote_is_not_a_bind() {
+        // \' inside E'...' used to end the literal, exposing :not_a_bind
+        for sql in [
+            r"SELECT E'abc\' :not_a_bind' AS s, :real_bind",
+            r"SELECT E'a\\' AS s, E'd\'e:1' AS t, :real_bind",
+            r"SELECT E'a''b:1' AS s, E'\n:2 \:' AS t, :real_bind",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Pg, sql);
+            let names: Vec<&str> = p.placeholders.iter().map(|ph| ph.name.as_str()).collect();
+            assert_eq!(names, vec!["real_bind"], "{sql}");
+            let literal = &sql[..sql.find(":real_bind").unwrap()];
+            assert!(
+                p.converted_sql.starts_with(literal),
+                "literal must survive: {}",
+                p.converted_sql
+            );
+        }
+        // unterminated: the rest of the text is still inside the literal
+        let p = ParsedSql::parse(DriverKind::Pg, r"SELECT E'unterminated \' :x");
+        assert!(p.placeholders.is_empty());
     }
 
     #[test]

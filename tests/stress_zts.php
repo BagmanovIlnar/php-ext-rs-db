@@ -26,7 +26,58 @@ if (!extension_loaded('parallel')) {
 }
 $baseDsn = getenv('RSDB_DSN') ?: 'pg://rsdb:rsdb@postgres:5432/rsdb_test';
 if (str_starts_with($baseDsn, 'oci8')) {
-    fwrite(STDERR, "skip: stress uses pg_terminate_backend\n");
+    if (($argv[1] ?? 'main') !== 'main') {
+        exit(0);
+    }
+    // Oracle: the kill/reconnect phases below use pg_terminate_backend. What matters
+    // here on ZTS is the one `unsafe impl Send` that is not checked by the compiler:
+    // LOB locators live inside the pooled connection, and a slot is used by one
+    // thread, returned, then used by another (`unsafe impl Send for OraLob`).
+    $setup = RsDataBaseConnect::getNewInstance($baseDsn, true);
+    $setup->prepare("BEGIN EXECUTE IMMEDIATE 'CREATE TABLE rsdb_zts_lob (id NUMBER PRIMARY KEY, doc CLOB)'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;")->execute();
+    $setup->prepare('DELETE FROM rsdb_zts_lob')->execute();
+    $setup->commit();
+    $setup->close();
+    $done = run_threads(12, function (int $i) use ($baseDsn): int {
+        $c = null;
+        try {
+            $c = RsDataBaseConnect::getInstance($baseDsn, true);
+            $c->beginTransaction();
+            $q = $c->prepare('INSERT INTO rsdb_zts_lob (id, doc) VALUES (:id, EMPTY_CLOB())');
+            $q->bindValue(':id', $i);
+            if (!$q->execute()) {
+                throw new RuntimeException("insert failed in thread $i: " . (string) $q->getErrorMessage());
+            }
+            $lob = $c->prepare('SELECT doc FROM rsdb_zts_lob WHERE id = :id FOR UPDATE')->bindValue(':id', $i)->fetchLobStream('doc');
+            $text = str_pad("thread $i: ", 100000, 'x'); // 100 KB, > one chunk
+            if ($lob->write($text) !== strlen($text)) {
+                throw new RuntimeException("short write in thread $i");
+            }
+            $lob->seek(0);
+            $read = '';
+            while (($chunk = $lob->read(65536)) !== null) {
+                $read .= $chunk;
+            }
+            $lob->close();
+            if ($read !== $text) {
+                throw new RuntimeException("clob round-trip mismatch in thread $i: " . strlen($read));
+            }
+            $c->commit();
+            return 1;
+        } finally {
+            $c?->close();
+        }
+    });
+    $db = RsDataBaseConnect::getInstance($baseDsn, true);
+    $len = (int) scalar($db, 'SELECT SUM(dbms_lob.getlength(doc)) AS n FROM rsdb_zts_lob');
+    if (count($done) !== 12 || $len !== 12 * 100000) {
+        fail("expected 12 CLOBs of 100000 bytes, got rows=" . count($done) . " len=$len");
+    }
+    if (count_status('busy') !== 1) {
+        fail('leases leaked after threads finished: busy=' . count_status('busy'));
+    }
+    echo "phase O: 12 threads wrote and read back a CLOB each; waits=" . stats()['waits'] . "\n";
+    echo "ZTS STRESS OK (oracle lob)\n";
     exit(0);
 }
 $phase = $argv[1] ?? 'main';

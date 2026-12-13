@@ -23,9 +23,11 @@ const SESSION_RESET_TIMEOUT_MS: u64 = 5_000;
 
 /// PostgreSQL physical connection wrapper.
 pub struct PgConnection {
+    /// Declared before `client`: fields drop in this order, and the stream
+    /// borrows the client (see the `transmute` in `open_stream`).
+    stream: Option<PgStream>,
     /// Boxed so its address is fixed: the open stream borrows it.
     client: Box<Client>,
-    stream: Option<PgStream>,
     /// Open large object (bug.md §5.3 / §11.5): a server-side descriptor that
     /// lives inside the current transaction (`lo_open`/`loread`/`lowrite`).
     lob: Option<PgLob>,
@@ -383,7 +385,8 @@ impl PgConnection {
             params.iter().map(|p| p.as_ref()).collect();
         // SAFETY: the iterator borrows `self.client`, which lives in a `Box`
         // (fixed address) for the lifetime of the connection and is not used
-        // while the stream is open; the stream is dropped by `close_stream`.
+        // while the stream is open; the stream is dropped by `close_stream`
+        // and, on drop/close, before the client (field order, `close()`).
         let iter: RowIter<'static> = unsafe {
             std::mem::transmute(
                 self.client
@@ -604,8 +607,11 @@ impl PgConnection {
             Ok(o) => Ok(o),
             Err(e) if allow_retry && is_stale_plan_error(&e) => {
                 self.stmt_cache.remove(sql);
-                // DEALLOCATE may already have been done by server; ignore.
-                let _ = self.client.batch_execute("DEALLOCATE ALL");
+                // A failed DEALLOCATE leaves the server state unknown: surface it
+                // (a dead connection is classified as lost and dropped by the pool).
+                self.client
+                    .batch_execute("DEALLOCATE ALL")
+                    .map_err(map_driver_err)?;
                 self.stmt_cache.clear();
                 self.execute_cached(sql, binds, column_case, false)
             }
@@ -761,7 +767,9 @@ impl PgConnection {
         result
     }
 
-    pub fn close(self) {
+    pub fn close(mut self) {
+        // The stream borrows the client: drop it first.
+        self.stream = None;
         drop(self.client);
     }
 }

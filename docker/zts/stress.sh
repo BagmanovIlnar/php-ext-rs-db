@@ -16,6 +16,10 @@ INI=(-d "extension=$EXT" -d zend.assertions=1
      -d rs_database_connect.idle_validate_ms=1)
 echo '== ZTS stress =='
 php "${INI[@]}" tests/stress_zts.php
+if getent hosts oracle >/dev/null; then # Oracle phase: LOB locators across threads
+  echo '== ZTS stress (Oracle LOB) =='
+  RSDB_DSN=oci8://rsdb:rsdb@oracle:1521/FREEPDB1:dedicated php "${INI[@]}" tests/stress_zts.php
+fi
 echo '== PHPT suite on ZTS =='
 RT=/tmp/run-tests.php
 PHP_BRANCH="PHP-$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
