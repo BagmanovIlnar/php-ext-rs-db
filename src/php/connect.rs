@@ -848,7 +848,9 @@ impl RsDataBaseConnect {
         Ok(self_)
     }
 
-    /// Release a named savepoint (PostgreSQL `RELEASE SAVEPOINT`; Oracle keeps it).
+    /// Release a named savepoint. PostgreSQL `RELEASE SAVEPOINT` also discards every
+    /// savepoint created after it (nested `beginTransaction()` levels drop with it);
+    /// Oracle has no RELEASE SAVEPOINT — the bookkeeping only forgets the name.
     pub fn release_savepoint(
         self_: &mut ZendClassObject<RsDataBaseConnect>,
         name: String,

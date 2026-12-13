@@ -89,13 +89,19 @@ $lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')-
 must_true($lob instanceof RsDataBaseLob && !$lob->isBinary(), 'clob stream');
 must_true($lob->write(str_repeat('x', 70000)) === 70000, 'clob write');
 must_true($lob->write('ü') === 2, 'clob write utf8');
-must_true($lob->getSize() === 70001 || $lob->getSize() === 70002, 'clob size: ' . $lob->getSize());
+must_true($lob->write('Привет🙂') === 16, 'clob write cyrillic+emoji'); // 8 characters, 16 bytes
+must_true($lob->getSize() === 70009, 'clob size in characters, not bytes: ' . $lob->getSize());
+must_true($lob->eof(), 'eof at the end after writing');
+$lob->seek(70000); // 'ü' is character 70001
+must_true(!$lob->eof() && $lob->read(2) === 'ü', 'read at a character offset');
+must_true(!$lob->eof(), 'UTF-8 bytes read must not count as characters for eof()');
 $lob->seek(0);
-$total = 0;
+$all = '';
 while (($chunk = $lob->read(65536)) !== null) {
-    $total += strlen($chunk);
+    $all .= $chunk;
 }
-must_true($total === 70002 && $lob->eof(), "clob read $total");
+must_true($all === str_repeat('x', 70000) . 'üПривет🙂' && $lob->eof(), 'clob read back in bytes: ' . strlen($all));
+must_true($lob->getSize() === 70009, 'size unchanged by reads: ' . $lob->getSize());
 $lob->close();
 $blob = $db->prepare('SELECT data FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('data');
 must_true($blob instanceof RsDataBaseLob && $blob->isBinary(), 'blob stream');
@@ -106,7 +112,7 @@ $blob->close();
 $db->commit();
 $q = $db->prepare('SELECT length(doc) AS n, DBMS_LOB.getlength(data) AS m FROM rsdb_smoke_lob WHERE id = :id');
 $q->bindValue('id', 7);
-must_true($q->execute() && (int) $q->fetchRow()['N'] === 70001, 'clob persisted');
+must_true($q->execute() && (int) $q->fetchRow()['N'] === 70009, 'clob persisted (length() counts characters)');
 // regression: a regular execute of the LOB SELECT (CLOB fetched as a string, cached
 // by SQL text) used to make the next fetchLobStream() of the same text fail with ORA-03106
 $lobSql = 'SELECT doc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE';

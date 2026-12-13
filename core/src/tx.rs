@@ -88,12 +88,19 @@ impl TransactionState {
     }
 
     /// `RELEASE SAVEPOINT name`. Returns `false` when the name is unknown.
-    pub fn released(&mut self, name: &str) -> bool {
+    /// PostgreSQL discards every savepoint created after `name` together with
+    /// it (`discards_followers`); Oracle has no RELEASE SAVEPOINT — the
+    /// bookkeeping only forgets the name, later savepoints stay valid there.
+    pub fn released(&mut self, name: &str, discards_followers: bool) -> bool {
         match self.savepoints.iter().rposition(|s| s.name == name) {
             Some(i) => {
-                if self.savepoints.remove(i).nested {
-                    self.level -= 1;
-                }
+                let end = if discards_followers {
+                    self.savepoints.len()
+                } else {
+                    i + 1
+                };
+                let dropped: Vec<Savepoint> = self.savepoints.drain(i..end).collect();
+                self.level -= dropped.iter().filter(|s| s.nested).count() as u32;
                 true
             }
             None => false,
@@ -141,11 +148,28 @@ mod tests {
         tx.nested("RSDB_1_2");
         tx.named("user_sp");
         assert_eq!(tx.snapshot().level, 2);
-        assert!(tx.released("user_sp"));
+        assert!(tx.released("user_sp", true));
         assert_eq!(tx.snapshot().level, 2);
-        assert!(tx.released("RSDB_1_2"));
+        assert!(tx.released("RSDB_1_2", true));
         assert_eq!(tx.snapshot().level, 1);
-        assert!(!tx.released("nope"));
+        assert!(!tx.released("nope", true));
+    }
+
+    #[test]
+    fn release_discards_followers_on_postgres_only() {
+        let mut tx = TransactionState::default();
+        tx.began();
+        tx.named("sp1");
+        tx.nested("n2");
+        tx.nested("n3");
+        assert!(tx.released("sp1", true)); // PostgreSQL: n2 and n3 went with sp1
+        assert_eq!(tx.snapshot().level, 1);
+        assert!(!tx.released("n3", true));
+        tx.named("sp1");
+        tx.nested("n2");
+        assert!(tx.released("sp1", false)); // Oracle: n2 is still there
+        assert_eq!(tx.snapshot().level, 2);
+        assert!(tx.rolled_back_to("n2"));
     }
 
     #[test]
@@ -158,7 +182,7 @@ mod tests {
         assert!(tx.failed());
         assert!(tx.rolled_back_to("a")); // b is gone, a itself stays
         assert_eq!(tx.snapshot().level, 2);
-        assert!(tx.released("a")); // explicit release ends a's nesting level
+        assert!(tx.released("a", true)); // explicit release ends a's nesting level
         assert_eq!(tx.snapshot().level, 1);
         assert!(!tx.failed());
         tx.ended();

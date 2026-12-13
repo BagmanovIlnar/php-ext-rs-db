@@ -353,7 +353,7 @@ final class RsDataBaseConnect
     {
     }
 
-    /** Release a named savepoint (PostgreSQL `RELEASE SAVEPOINT`; Oracle: bookkeeping only). */
+    /** Release a named savepoint (PostgreSQL `RELEASE SAVEPOINT` discards the savepoints created after it too; Oracle: bookkeeping only). */
     public function releaseSavepoint(string $name): RsDataBaseConnect
     {
     }

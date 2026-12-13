@@ -133,17 +133,17 @@ impl RsDataBaseLob {
     /// Read the whole remainder (bounded by `rs_database_connect.lob_max_bytes`).
     pub fn read_all(&mut self) -> PhpResult<Option<Zval>> {
         guard(|| {
+            // Counted in bytes as read: a CLOB `getSize()` is in characters.
             let max = crate::config::GlobalConfig::get().lob_max_bytes as u64;
-            let size = self.with_conn(|c| c.lob_size())?;
-            if size > max {
-                return Err(usage_error(format!(
-                    "readAll(): LOB size {} exceeds lob_max_bytes={}; read it in chunks",
-                    size, max
-                )));
-            }
-            let mut out = Vec::new();
+            let mut out: Vec<u8> = Vec::new();
             while let Some(chunk) = self.read(1_048_576)? {
-                out.extend_from_slice(&chunk.binary::<u8>().unwrap_or_default());
+                let bytes = chunk.binary::<u8>().unwrap_or_default();
+                if out.len() as u64 + bytes.len() as u64 > max {
+                    return Err(usage_error(format!(
+                        "readAll(): LOB exceeds lob_max_bytes={max}; read it in chunks"
+                    )));
+                }
+                out.extend_from_slice(&bytes);
             }
             Ok(if out.is_empty() {
                 None

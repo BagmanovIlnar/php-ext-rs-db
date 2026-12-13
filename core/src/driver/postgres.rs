@@ -307,7 +307,8 @@ impl PgConnection {
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
         let sql = format!("RELEASE SAVEPOINT {}", quote_ident(name));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
-        self.tx.released(name);
+        // RELEASE SAVEPOINT also discards every later savepoint on the server.
+        self.tx.released(name, true);
         Ok(())
     }
 
@@ -510,11 +511,11 @@ impl PgConnection {
         let fd: i32 = self
             .scalar("SELECT lo_open($1, $2) AS fd", &[&loid, &LO_RW])?
             .ok_or_else(|| Error::Driver("lo_open returned nothing".into()))?;
-        // `lo_lseek` returns the new position as int4; seeking to the end (whence 2) gives the size.
-        let size: i32 = self
-            .scalar("SELECT lo_lseek($1, 0, 2) AS size", &[&fd])?
+        // `lo_lseek64` (64-bit offsets) returns the new position; seeking to the end (whence 2) gives the size.
+        let size: i64 = self
+            .scalar("SELECT lo_lseek64($1, 0, 2) AS size", &[&fd])?
             .unwrap_or(0);
-        self.scalar::<i32>("SELECT lo_lseek($1, 0, 0) AS pos", &[&fd])?;
+        self.scalar::<i64>("SELECT lo_lseek64($1, 0, 0) AS pos", &[&fd])?;
         self.tx.statement_executed();
         let size = size.max(0) as u64;
         self.lob = Some(PgLob { fd, size, pos: 0 });
@@ -544,9 +545,9 @@ impl PgConnection {
 
     pub fn seek_lob(&mut self, offset: u64) -> Result<(), Error> {
         let fd = self.lob_fd()?;
-        let off = i32::try_from(offset)
-            .map_err(|_| Error::Bind("LOB offset too large (max 2 GB)".into()))?;
-        self.scalar::<i32>("SELECT lo_lseek($1, $2, 0) AS pos", &[&fd, &off])?;
+        let off = i64::try_from(offset)
+            .map_err(|_| Error::Bind("LOB offset too large (max 8 EB)".into()))?;
+        self.scalar::<i64>("SELECT lo_lseek64($1, $2, 0) AS pos", &[&fd, &off])?;
         if let Some(l) = self.lob.as_mut() {
             l.pos = offset.min(l.size);
         }

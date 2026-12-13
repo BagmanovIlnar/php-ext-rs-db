@@ -239,6 +239,17 @@ $cnt = $db->prepare("SELECT count(*) AS n FROM smoke_stream WHERE v = 'kept'");
 $cnt->execute();
 must_true((int) $cnt->fetchRow()['N'] === 1, 'named savepoint keeps earlier work');
 
+// ---- releaseSavepoint() of a non-last savepoint: the server discards every later one, the level follows ----
+$db->savepoint('outer_sp');
+$db->beginTransaction(); // nested: SAVEPOINT after outer_sp, level + 1
+$db->savepoint('inner_sp');
+must_true($db->getTransactionLevel() === $lvl + 1, 'nested level before release');
+$db->releaseSavepoint('outer_sp'); // outer_sp, the nested savepoint and inner_sp are all gone on the server
+must_true($db->getTransactionLevel() === $lvl, 'level after releasing an earlier savepoint: ' . $db->getTransactionLevel());
+$db->beginTransaction(); // must target a fresh savepoint, not the vanished one
+$db->commit();
+must_true($db->getTransactionLevel() === $lvl, 'level after a nested commit following the release');
+
 // ---- classified errors (bug.md §12C) ----
 $bad = $db->prepare('SELECT * FROM smoke_missing_table_xyz');
 must_true($bad->execute() === false, 'missing table must fail');

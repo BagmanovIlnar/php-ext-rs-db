@@ -373,7 +373,7 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 ## Ограничения
 
 - Oracle: OUT / IN OUT коллекции не поддерживаются (crate `oracle` не умеет связывать объектные типы OUT); IN-коллекции нативные, если TDO называет тип Oracle.
-- `RsDataBaseLob` — объект с `read()` / `write()` / `seek()` / `eof()`, а не stream-ресурс PHP.
+- `RsDataBaseLob` — объект с `read()` / `write()` / `seek()` / `eof()`, а не stream-ресурс PHP. `read()` возвращает UTF-8-байты; для Oracle `CLOB`/`NCLOB` `seek()` / `getSize()` / `eof()` считают символы (UTF-16-единицы), для `BLOB` и больших объектов PostgreSQL — байты.
 - `sslmode=verify-ca` / `verify-full` требуют CA (`sslrootcert` или системное хранилище).
 - `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` — мягкий лимит (размер записи оценивается: строки SQL + плоская цена на элемент).

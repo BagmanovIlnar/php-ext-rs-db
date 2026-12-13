@@ -49,6 +49,14 @@ $db->releaseSavepoint('sp2');                  // освободить имя (�
 $db->rollBack();                               // всё отменено
 ```
 
+Правила:
+
+- `savepoint($name)` не меняет уровень вложенности; `rollBackTo($name)` откатывает и оставляет сам savepoint
+  (его можно использовать снова), `releaseSavepoint($name)` — освобождает.
+- PostgreSQL: `RELEASE SAVEPOINT` удаляет и **все savepoint, созданные после него** — в том числе savepoint
+  вложенных `beginTransaction()`, их уровень закрывается (`getTransactionLevel()` падает). Oracle не имеет
+  команды `RELEASE SAVEPOINT`: имя просто забывается, позднейшие savepoint остаются действующими.
+
 ## transaction(): guard с автоматическим commit / rollback
 
 `transaction(callable $callback)` делает `beginTransaction()`, вызывает `$callback` и: при нормальном

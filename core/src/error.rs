@@ -120,6 +120,7 @@ impl DbError {
             -1080
             | -1014
             | 3113
+            | 3114 // not connected to ORACLE
             | 3135
             | 27101
             | 27102
@@ -142,7 +143,7 @@ impl DbError {
         let retryable = matches!(code, 60 | 1555 | 8176 | 8177 | 3006 | 54);
         let connection_lost = matches!(
             code,
-            -1080 | -1014 | 3113 | 3135 | 27101 | 27102 | 12541 | 1089 | 1090 | 1034
+            -1080 | -1014 | 3113 | 3114 | 3135 | 27101 | 27102 | 12541 | 1089 | 1090 | 1034
         );
         Self {
             kind,
@@ -254,6 +255,7 @@ fn is_connection_text(m: &str) -> bool {
         || l.contains("unexpected eof")
         || l.contains("ora-03113")
         || l.contains("ora-03135")
+        || l.contains("ora-03114")
 }
 
 impl fmt::Display for Error {
@@ -343,6 +345,8 @@ mod tests {
         let e = Error::Db(DbError::oracle(3113, "eof"));
         assert!(e.is_connection_lost());
         assert_eq!(e.to_string(), "Driver error: ORA-03113: eof");
+        let e = Error::Db(DbError::oracle(3114, "not connected to ORACLE"));
+        assert!(e.is_connection_lost() && e.kind() == DbErrorKind::Connection);
         let e = Error::Db(DbError::oracle(-1080, "closed"));
         assert_eq!(e.code(), Some("DPI-1080"));
         assert!(e.is_connection_lost());

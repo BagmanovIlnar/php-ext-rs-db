@@ -45,7 +45,9 @@ unsafe impl Send for OraLob {}
 
 struct OraLob {
     lob: OracleLobKind,
-    /// Read position (bytes for BLOB, characters for CLOB — Oracle's units).
+    /// Position and size in Oracle's units (bytes for BLOB, UTF-16 code units
+    /// for CLOB/NCLOB) — always read back from the locator, never counted in
+    /// UTF-8 bytes: `read()` returns bytes, `seek()`/`getSize()`/`eof()` use these.
     pos: u64,
     size: u64,
 }
@@ -81,6 +83,17 @@ impl OracleLobKind {
             OracleLobKind::Nclob(l) => l.write(data),
             OracleLobKind::Blob(l) => l.write(data),
         }
+    }
+    /// Current locator position (Oracle units); no round trip.
+    fn position(&mut self) -> Result<u64, Error> {
+        use oracle::io::SeekInChars;
+        use std::io::Seek;
+        let r = match self {
+            OracleLobKind::Clob(l) => l.stream_position_in_chars(),
+            OracleLobKind::Nclob(l) => l.stream_position_in_chars(),
+            OracleLobKind::Blob(l) => l.stream_position(),
+        };
+        r.map_err(|e| Error::Driver(Error::sanitize_message(&e.to_string(), None)))
     }
     fn seek(&mut self, pos: u64) -> Result<(), Error> {
         use oracle::io::SeekInChars;
@@ -205,7 +218,7 @@ impl OracleConnection {
 
     /// Oracle has no `RELEASE SAVEPOINT`: only the bookkeeping changes.
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
-        self.tx.released(name);
+        self.tx.released(name, false);
         Ok(())
     }
 
@@ -594,7 +607,7 @@ impl OracleConnection {
             .read(&mut buf)
             .map_err(|e| Error::Driver(Error::sanitize_message(&e.to_string(), None)))?;
         buf.truncate(n);
-        l.pos = l.pos.saturating_add(n as u64);
+        l.pos = l.lob.position()?;
         Ok(buf)
     }
 
@@ -608,7 +621,7 @@ impl OracleConnection {
             .lob
             .write(data)
             .map_err(|e| Error::Driver(Error::sanitize_message(&e.to_string(), None)))?;
-        l.pos = l.pos.saturating_add(n as u64);
+        l.pos = l.lob.position()?;
         l.size = l.size.max(l.pos);
         Ok(n)
     }

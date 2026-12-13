@@ -110,6 +110,10 @@ $db->rollBack();                                     // объект удалё�
 - `SELECT clob_col …` без `fetchLobStream()` возвращает LOB **строкой** целиком, но не больше `lob_max_bytes`
   (16 МиБ по умолчанию); длиннее — ошибка `bind` с текстом «exceeds lob_max_bytes». Для больших значений —
   `fetchLobStream()`.
+- Единицы: `read()`/`readAll()` всегда возвращают UTF-8-байты (для BLOB — сырые байты); `seek()`, `getSize()`
+  и `eof()` для Oracle `CLOB`/`NCLOB` считают **символы** (UTF-16-единицы: «Привет» — 6, «🙂» — 2), для `BLOB` и
+  больших объектов PostgreSQL — байты. `read($n)` по границе символа не режет: вернёт столько целых символов,
+  сколько влезает в `$n` байт.
 - Объект `RsDataBaseLob` — не PHP-stream: `fread()`/`stream_copy_to_stream()` к нему неприменимы; есть
   `read()`, `readAll()`, `write()`, `seek()`, `eof()`, `getSize()`, `close()`.
 - В конце запроса открытые LOB и потоки закрываются автоматически.

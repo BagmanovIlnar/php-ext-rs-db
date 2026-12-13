@@ -371,7 +371,7 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 ## Limitations
 
 - Oracle: OUT / IN OUT collections are not supported (the `oracle` crate cannot bind object types OUT); IN collections are native when the TDO names an Oracle type.
-- `RsDataBaseLob` is an object with `read()` / `write()` / `seek()` / `eof()`, not a PHP stream resource.
+- `RsDataBaseLob` is an object with `read()` / `write()` / `seek()` / `eof()`, not a PHP stream resource. `read()` returns UTF-8 bytes; for Oracle `CLOB`/`NCLOB` `seek()` / `getSize()` / `eof()` count characters (UTF-16 units), for `BLOB` and PostgreSQL large objects — bytes.
 - `sslmode=verify-ca` / `verify-full` need a CA (`sslrootcert` or the system store).
 - `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
