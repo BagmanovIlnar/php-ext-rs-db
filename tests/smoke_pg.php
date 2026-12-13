@@ -319,6 +319,16 @@ try { $r->rollBack(); $fresh = $r->prepare('SELECT 1 AS one')->execute(); } catc
 must_true($msg === 'no exception' && $fresh === true && $r->getTransactionLevel() === 0 && q1($r, 'SELECT 1 AS one') === 1, 'rollBack() recovers after a failed statement rollback: ' . $msg . ' level=' . $r->getTransactionLevel());
 $r->close();
 
+// ---- a full pool (max_connections_per_process = 2: $db + one more) and a lost connection: the broken lease is replaced in place ----
+$p1 = RsDataBaseConnect::getNewInstance($dsn, true);
+$full = false;
+try { RsDataBaseConnect::getNewInstance($dsn, true); } catch (RsDataBasePoolExhaustedException $e) { $full = true; }
+must_true($full, 'a full pool refuses a third connection');
+$one = $p1->prepare('SELECT 1 AS one');
+try { $p1->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
+must_true($one->execute(true) && (int) $one->fetchRow()['ONE'] === 1, 'the broken lease is replaced while the pool is full: ' . ($p1->getErrorMessage() ?? 'ok'));
+$p1->close();
+
 // ---- the server ends an idle session: 25P03 idle-in-transaction (the normal state between statements here) and 57P05 idle after commit() ----
 $i = RsDataBaseConnect::getNewInstance($dsn, false); // not pooled: DISCARD ALL would reset the settings
 $i->prepare("SET idle_in_transaction_session_timeout = '1s'")->execute();
@@ -534,12 +544,26 @@ try { $klob->read(10); } catch (RsDataBaseConnectionException $e) { $lobLost = t
 must_true($lobLost && !empty($k->getErrorInfo()['connection_lost']), 'LOB read on a dead backend reports the lost connection: ' . var_export($k->getErrorInfo(), true));
 $k->close();
 
+// ---- two connections, two LOBs at the same time: reads and sizes never mix ----
+$a = RsDataBaseConnect::getNewInstance($dsn, false);
+$b = RsDataBaseConnect::getNewInstance($dsn, false);
+$lobA = $a->prepare('SELECT CAST(:loid AS oid) AS doc')->bindValue('loid', (int) q1($a, 'SELECT lo_create(0) AS loid'))->fetchLobStream('doc');
+$lobB = $b->prepare('SELECT CAST(:loid AS oid) AS doc')->bindValue('loid', (int) q1($b, 'SELECT lo_create(0) AS loid'))->fetchLobStream('doc');
+$lobA->write(str_repeat('A', 10));
+$lobB->write(str_repeat('B', 20));
+$lobA->seek(0);
+$lobB->seek(0);
+$mixed = [$lobA->read(5), $lobB->read(5), $lobA->getSize(), $lobB->getSize(), $lobA->readAll(), $lobB->readAll()];
+must_true($mixed === ['AAAAA', 'BBBBB', 10, 20, 'AAAAA', 'BBBBBBBBBBBBBBB'], 'two LOBs on two connections do not mix: ' . var_export($mixed, true));
+$a->close();
+$b->close();
+
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();
 must_true($stats['queries'] >= 200, 'queries=' . $stats['queries']);
 must_true($stats['rows_returned'] >= 750, 'rows_returned=' . $stats['rows_returned']);
 must_true($stats['connects'] >= 1, 'connects=' . $stats['connects']);
-must_true($stats['open'] >= 1 && $stats['query_ms_total'] >= 0 && $stats['pool_exhausted'] === 0, 'pool stats');
+must_true($stats['open'] >= 1 && $stats['query_ms_total'] >= 0 && $stats['pool_exhausted'] === 1, 'pool stats (one refused third connection above)');
 
 $db->close();
 

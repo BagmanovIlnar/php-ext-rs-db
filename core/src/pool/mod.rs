@@ -1208,6 +1208,48 @@ mod tests {
     }
 
     #[test]
+    fn waiters_are_served_in_arrival_order() {
+        let _g = TEST_LOCK.lock().unwrap();
+        waiter_setup();
+        let mut cfg = GlobalConfig::get();
+        cfg.pool_wait_timeout_ms = 1000;
+        GlobalConfig::set(cfg).unwrap();
+        let url = "pg://u:p@127.0.0.1:1/fifo";
+        let dsn = Dsn::parse(url).unwrap();
+        let key = dsn.canonical_key();
+        let busy = busy_slot(&dsn);
+        let served = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                handles.push(s.spawn(|| acquire(url, true)));
+                let n = handles.len();
+                wait_until(|| waiters_of(&key) == n);
+            }
+            let mut served = Vec::new();
+            for h in handles {
+                // The slot frees up once per round: only the head may take it, so every
+                // waiter is served in arrival order and none of them times out.
+                with_registry(|reg| {
+                    if let Some(slot) = reg.slot_mut(busy) {
+                        slot.status = SlotStatus::Free;
+                    }
+                });
+                notify_waiters();
+                let r = h.join().unwrap();
+                assert!(r.is_ok(), "the head waiter must take the freed slot: {r:?}");
+                served.push(r.unwrap().slot_id);
+            }
+            served
+        });
+        assert!(
+            served.iter().all(|id| *id == busy),
+            "all three served from the one slot: {served:?}"
+        );
+        assert_eq!(waiters_of(&key), 0);
+        waiter_teardown();
+    }
+
+    #[test]
     fn may_acquire_fifo_head_only() {
         let mut pool = DsnPool::new();
         assert!(may_acquire(&pool, None));
