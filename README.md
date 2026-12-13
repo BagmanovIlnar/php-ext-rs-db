@@ -126,7 +126,7 @@ Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse 
 | `persistent_timeout_s` | `0` | A slot idle longer than this is closed (checked on pool access and at request shutdown). `0` = never (like `oci8.persistent_timeout=−1`). |
 | `connect_timeout_ms` | `10000` | Connect timeout; the DSN parameter `connect_timeout_ms` overrides it per DSN. |
 | `call_timeout_ms` | `0` | Statement / call timeout: Oracle *call timeout*, PostgreSQL `statement_timeout`. `0` = unlimited; the DSN parameter overrides it. |
-| `session_reset` | `1` | What happens to a used connection when it returns to the pool (see below). |
+| `session_reset` | `1` | Whether the session is cleaned before a pooled connection is handed to the next request (see below). |
 | `parse_cache_entries` | `512` | Parse cache: max cached SQL texts; `0` disables the cache (every statement is lexed again). |
 | `parse_cache_max_bytes` | `4194304` | Soft memory limit of the parse cache (4 MiB). |
 | `parse_cache_max_sql_bytes` | `65536` | SQL texts longer than this are parsed but never cached. |
@@ -150,16 +150,35 @@ Sizing: a php-fpm pool with `pm.max_children=20` and `max_connections_per_proces
 40 connections per DSN; in practice about 20, because a worker runs one request at a time. Size the
 database `max_connections` (Oracle `PROCESSES`/`SESSIONS`, PostgreSQL `max_connections`) accordingly.
 
-`session_reset` modes — reuse itself is chosen in code (`getInstance($dsn, true)`), the INI only says whether the session is cleaned before reuse:
+Two independent switches decide what happens to a connection:
 
-| Value | PostgreSQL | Oracle |
+| Switch | Decides | Values |
 | --- | --- | --- |
-| `0` | nothing | nothing — for PgBouncer in transaction mode, or when every request sets its state |
-| `1` (default) | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` — clears PL/SQL package state but **not** `ALTER SESSION`, `CURRENT_SCHEMA`, NLS parameters, roles. A connection on which the application ran `ALTER SESSION` / `SET ROLE` (also inside a block) is **closed instead of pooled** (`dirty_sessions_closed` in `getPoolStats()`); other state (`DBMS_APPLICATION_INFO`, context) is left as is |
-| `2` | soft: without `DEALLOCATE ALL`, prepared statements survive | same as `1` |
+| Code: `getInstance($dsn, $persistent)` | reuse or close | `true` — the connection returns to the pool and is taken by the next request; `false` — physically closed on `close()` / end of request |
+| INI: `session_reset` | clean the session before a pooled connection is reused | `0`, `1`, `2` below; ignored for `persistent=false` (a connection being closed has nothing to clean) |
 
-If your code changes session state (`SET`, `ALTER SESSION`, `SET_ROLE`, `DBMS_SESSION.SET_CONTEXT`) and must
-not leak it to the next request, use `3` or set the state at the start of every request.
+`session_reset` modes (an open transaction is always rolled back first):
+
+| Value | Cleans the session on the server? | PostgreSQL | Oracle |
+| --- | --- | --- | --- |
+| `0` | no | nothing — for PgBouncer in transaction mode, or when every request sets its own state | nothing |
+| `1` (default) | yes | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` (PL/SQL package state); `ALTER SESSION` — see below |
+| `2` | yes, but prepared statements survive | `RESET ALL; CLOSE ALL; UNLISTEN *; pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES` | same as `1` |
+
+If the cleanup itself fails, the connection is closed instead of pooled (`resets_failed`).
+
+**Oracle: `ALTER SESSION` in modes `1` and `2`.** `RESET_PACKAGE` does not undo `ALTER SESSION` / `SET ROLE`,
+so a connection that ran one is not reused:
+
+| Step | What happens |
+| --- | --- |
+| inside the request | `ALTER SESSION …`, `SET ROLE …`, `SET CONSTRAINT …` — as a statement or inside a block (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`) — runs as usual; the connection is flagged and keeps working to the end of the request |
+| `close()` / end of request | `ROLLBACK`, then this connection is **physically closed** instead of returning to the pool (`getPoolStats()['dirty_sessions_closed']`) |
+| next `getInstance(…, true)` | the slot is empty → a new connection with a clean session; from then on it lives in the pool like any other |
+
+One `ALTER SESSION` = one reconnect, paid by the next request; connections that never ran it are reused and never
+reconnect. Not detected: `DBMS_APPLICATION_INFO`, or a statement whose text comes entirely from a variable or
+table — set such state at the start of every request.
 
 **SAPI:** NTS (php-fpm, CLI) and ZTS (Apache `worker`/`event` with `mod_php`, CLI with `parallel`) need
 their own binary; NTS / ZTS archives are not interchangeable. One binary per PHP minor: the Zend module API
@@ -356,7 +375,7 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - `sslmode=verify-ca` / `verify-full` need a CA (`sslrootcert` or the system store).
 - `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child (`RsDataBaseConnectionException`).
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
-- `session_reset=1` does not undo Oracle `ALTER SESSION` / NLS / `CURRENT_SCHEMA` changes; instead a connection that ran `ALTER SESSION` / `SET ROLE` is closed at release (`dirty_sessions_closed`), so the pool never leaks them. State the extension cannot see must be set at the start of every request.
+- Oracle `ALTER SESSION` / `SET ROLE` (also inside a block): the connection is closed at release and the next request reconnects — see the `session_reset` section above.
 - While a stream or LOB is open, any other statement on the same connection ends it first.
 
 ## License
