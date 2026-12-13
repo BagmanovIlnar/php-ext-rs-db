@@ -203,7 +203,7 @@ pg://user:password@host:port/database
 | `protocol=tcp\|tcps` | oci8 | TLS для Oracle |
 | `sslmode=disable\|prefer\|require\|verify-ca\|verify-full`, `sslrootcert` | pg | TLS для PostgreSQL |
 | `application_name` | pg | `application_name` |
-| `statement_rollback` | pg | Savepoint на оператор: упавший оператор не отменяет транзакцию (поведение как в Oracle) |
+| `statement_rollback` | pg | Savepoint на оператор: упавший оператор (включая потоковый SELECT и операции LOB) не отменяет транзакцию (поведение как в Oracle) |
 | `column_case` | оба | Регистр имён колонок в строках результата: `upper` (по умолчанию, как в Oracle) / `lower` (как в PostgreSQL) / `native` (как возвращает сервер) |
 | `access_mode=ro` | оба | Все транзакции на соединении — только чтение: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; выбирая DSN per request, можно маршрутизировать мастер/реплику |
 

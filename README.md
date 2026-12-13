@@ -203,7 +203,7 @@ pg://user:password@host:port/database
 | `protocol=tcp\|tcps` | oci8 | TLS for Oracle |
 | `sslmode=disable\|prefer\|require\|verify-ca\|verify-full`, `sslrootcert` | pg | TLS for PostgreSQL |
 | `application_name` | pg | `application_name` |
-| `statement_rollback` | pg | Statement-level savepoints: a failed statement does not abort the transaction (Oracle-like behaviour) |
+| `statement_rollback` | pg | Statement-level savepoints: a failed statement (also a streaming SELECT or a LOB operation) does not abort the transaction (Oracle-like behaviour) |
 | `column_case` | both | Case of column names in result rows: `upper` (default, Oracle style) / `lower` (PostgreSQL style) / `native` (as the server returns them) |
 | `access_mode=ro` | both | Every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY` — pick the DSN per request to route primary/replica |
 

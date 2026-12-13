@@ -266,6 +266,7 @@ impl PgConnection {
 
     pub fn commit(&mut self) -> Result<(), Error> {
         self.close_stream();
+        self.close_lob();
         self.lob = None; // the server closes large-object descriptors at COMMIT
         if self.tx.physical_active() {
             self.client
@@ -278,6 +279,7 @@ impl PgConnection {
 
     pub fn rollback(&mut self) -> Result<(), Error> {
         self.close_stream();
+        self.close_lob();
         self.lob = None;
         if self.tx.physical_active() {
             self.client
@@ -367,6 +369,52 @@ impl PgConnection {
         Ok(s)
     }
 
+    /// `statement_rollback` for the multi-call operations (stream, LOB): a
+    /// savepoint opened before the first server call. It is released when the
+    /// operation is closed normally and rolled back + released when a call fails
+    /// (`fail_op_savepoint`, which ends the operation too). Tracked in
+    /// `TransactionState` under `STMT_SAVEPOINT`, so `ROLLBACK TO` / `RELEASE` of an
+    /// earlier user savepoint, `COMMIT` and `ROLLBACK` keep the bookkeeping honest.
+    fn open_op_savepoint(&mut self) -> Result<(), Error> {
+        if self.statement_rollback && self.tx.physical_active() {
+            let sql = format!("SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
+            self.client.batch_execute(&sql).map_err(map_driver_err)?;
+            self.tx.named(STMT_SAVEPOINT);
+        }
+        Ok(())
+    }
+
+    /// A stream/LOB server call failed: roll the statement back so the
+    /// transaction is not left aborted (`statement_rollback`), drop the savepoint.
+    fn fail_op_savepoint(&mut self) {
+        self.stream = None;
+        self.lob = None;
+        if self.tx.has_savepoint(STMT_SAVEPOINT) {
+            let sp = quote_ident(STMT_SAVEPOINT);
+            // Failure here means a dead connection (the original error says so).
+            let _ = self.client.batch_execute(&format!(
+                "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+            ));
+            self.tx.rolled_back_to(STMT_SAVEPOINT);
+            self.tx.released(STMT_SAVEPOINT, true);
+        }
+    }
+
+    /// The operation ended normally: release its savepoint. A failed RELEASE on a
+    /// live connection means the transaction is aborted now — flag it.
+    fn close_op_savepoint(&mut self) {
+        if self.tx.has_savepoint(STMT_SAVEPOINT) {
+            self.tx.released(STMT_SAVEPOINT, true);
+            let sql = format!("RELEASE SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
+            if let Err(e) = self.client.batch_execute(&sql) {
+                let e = map_driver_err(e);
+                if !e.is_connection_lost() {
+                    self.tx.statement_failed(true);
+                }
+            }
+        }
+    }
+
     /// Open a streaming SELECT (bug.md §9 P3, §11.1): the server pushes rows as
     /// the client reads them, so memory stays bounded by the batch size.
     pub fn open_stream(
@@ -376,7 +424,22 @@ impl PgConnection {
         column_case: ColumnCase,
     ) -> Result<Vec<ColumnInfo>, Error> {
         self.close_stream();
+        self.close_lob();
         self.ensure_physical_tx()?;
+        self.open_op_savepoint()?;
+        let r = self.open_stream_inner(sql, binds, column_case);
+        if r.is_err() {
+            self.fail_op_savepoint();
+        }
+        r
+    }
+
+    fn open_stream_inner(
+        &mut self,
+        sql: &str,
+        binds: &[BindSpec],
+        column_case: ColumnCase,
+    ) -> Result<Vec<ColumnInfo>, Error> {
         for b in binds {
             b.check_lob_limit()?;
         }
@@ -429,24 +492,44 @@ impl PgConnection {
                     st.done = true;
                     break;
                 }
-                Err(e) => return Err(map_driver_err(e)),
+                Err(e) => {
+                    let e = map_driver_err(e);
+                    self.fail_op_savepoint();
+                    return Err(e);
+                }
             }
         }
         if rows.is_empty() {
             return Ok(None);
         }
-        rows_to_set(&rows, st.stmt.columns(), st.column_case).map(Some)
+        match rows_to_set(&rows, st.stmt.columns(), st.column_case) {
+            Ok(rs) => Ok(Some(rs)),
+            Err(e) => {
+                self.fail_op_savepoint();
+                Err(e)
+            }
+        }
     }
 
     /// Drain and drop the open stream (if any) so the connection's protocol
     /// state is consistent again.
     pub fn close_stream(&mut self) {
         if let Some(mut st) = self.stream.take() {
+            let mut failed = false;
             while !st.done {
                 match st.iter.next() {
                     Ok(Some(_)) => {}
-                    _ => st.done = true,
+                    Ok(None) => st.done = true,
+                    Err(_) => {
+                        st.done = true;
+                        failed = true; // the server aborted the transaction mid-stream
+                    }
                 }
+            }
+            if failed {
+                self.fail_op_savepoint();
+            } else {
+                self.close_op_savepoint();
             }
         }
     }
@@ -459,9 +542,18 @@ impl PgConnection {
     ) -> Result<Option<T>, Error> {
         let stmt = self.cached_statement(sql)?;
         let types: Vec<String> = stmt.params().iter().map(|t| t.name().to_string()).collect();
-        let rows = self.client.query(&stmt, params).map_err(|e| {
-            Error::Driver(format!("{sql} [{}]: {}", types.join(","), pg_message(&e)))
-        })?;
+        let context = format!("{sql} [{}]: ", types.join(","));
+        let rows = self
+            .client
+            .query(&stmt, params)
+            .map_err(|e| match map_driver_err(e) {
+                Error::Db(mut d) => {
+                    d.message = format!("{context}{}", d.message);
+                    Error::Db(d)
+                }
+                Error::Driver(m) => Error::Driver(format!("{context}{m}")),
+                other => other,
+            })?;
         match rows.first() {
             None => Ok(None),
             Some(row) => row
@@ -481,6 +573,20 @@ impl PgConnection {
         self.close_lob();
         self.close_stream();
         self.ensure_physical_tx()?;
+        self.open_op_savepoint()?;
+        let r = self.open_lob_inner(sql, binds, column);
+        if r.is_err() {
+            self.fail_op_savepoint();
+        }
+        r
+    }
+
+    fn open_lob_inner(
+        &mut self,
+        sql: &str,
+        binds: &[BindSpec],
+        column: &str,
+    ) -> Result<LobInfo, Error> {
         for b in binds {
             b.check_lob_limit()?;
         }
@@ -526,33 +632,48 @@ impl PgConnection {
         })
     }
 
+    /// A LOB server call: on failure the LOB is closed and the statement rolled back.
+    fn lob_op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        let r = f(self);
+        if r.is_err() {
+            self.fail_op_savepoint();
+        }
+        r
+    }
+
     pub fn read_lob(&mut self, len: usize) -> Result<Vec<u8>, Error> {
-        let fd = self.lob_fd()?;
-        let n = len.clamp(1, 1 << 20) as i32;
-        let chunk: Option<Vec<u8>> = self.scalar("SELECT loread($1, $2) AS chunk", &[&fd, &n])?;
-        let chunk = chunk.unwrap_or_default();
-        self.lob_advance(chunk.len() as u64);
-        Ok(chunk)
+        self.lob_op(|s| {
+            let fd = s.lob_fd()?;
+            let n = len.clamp(1, 1 << 20) as i32;
+            let chunk: Option<Vec<u8>> = s.scalar("SELECT loread($1, $2) AS chunk", &[&fd, &n])?;
+            let chunk = chunk.unwrap_or_default();
+            s.lob_advance(chunk.len() as u64);
+            Ok(chunk)
+        })
     }
 
     pub fn write_lob(&mut self, data: &[u8]) -> Result<usize, Error> {
-        let fd = self.lob_fd()?;
-        let n: Option<i32> = self.scalar("SELECT lowrite($1, $2) AS n", &[&fd, &data.to_vec()])?;
-        let n = n.unwrap_or(0).max(0) as usize;
-        self.lob_advance(n as u64);
-        Ok(n)
+        self.lob_op(|s| {
+            let fd = s.lob_fd()?;
+            let n: Option<i32> = s.scalar("SELECT lowrite($1, $2) AS n", &[&fd, &data.to_vec()])?;
+            let n = n.unwrap_or(0).max(0) as usize;
+            s.lob_advance(n as u64);
+            Ok(n)
+        })
     }
 
     pub fn seek_lob(&mut self, offset: u64) -> Result<(), Error> {
-        let fd = self.lob_fd()?;
-        let off = i64::try_from(offset)
-            .map_err(|_| Error::Bind("LOB offset too large (max 8 EB)".into()))?;
-        self.scalar::<i64>("SELECT lo_lseek64($1, $2, 0) AS pos", &[&fd, &off])?;
-        // `lo_lseek64` accepts offsets past EOF (a write there zero-fills the gap).
-        if let Some(l) = self.lob.as_mut() {
-            l.pos = offset;
-        }
-        Ok(())
+        self.lob_op(|s| {
+            let fd = s.lob_fd()?;
+            let off = i64::try_from(offset)
+                .map_err(|_| Error::Bind("LOB offset too large (max 8 EB)".into()))?;
+            s.scalar::<i64>("SELECT lo_lseek64($1, $2, 0) AS pos", &[&fd, &off])?;
+            // `lo_lseek64` accepts offsets past EOF (a write there zero-fills the gap).
+            if let Some(l) = s.lob.as_mut() {
+                l.pos = offset;
+            }
+            Ok(())
+        })
     }
 
     fn lob_fd(&self) -> Result<i32, Error> {
@@ -595,6 +716,7 @@ impl PgConnection {
     pub fn close_lob(&mut self) {
         if let Some(l) = self.lob.take() {
             let _ = self.scalar::<i32>("SELECT lo_close($1) AS r", &[&l.fd]);
+            self.close_op_savepoint();
         }
     }
 

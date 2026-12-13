@@ -289,6 +289,28 @@ must_true(($i->getErrorInfo()['code'] ?? '') === '57P05', "idle_session_timeout 
 must_true($q->execute(true) && (int) $q->fetchRow()['ONE'] === 1, 'reconnected after 57P05');
 $i->close();
 
+// ---- statement_rollback covers the streaming and LOB paths: an SQL error there must not abort the transaction ----
+$db->beginTransaction(); // nested: the outer transaction is still open here
+$lvl = $db->getTransactionLevel();
+$code = 'no error';
+try { if (!$db->prepare('SELECT * FROM smoke_missing_table_xyz')->executeStreaming(2)) { $code = $db->getErrorInfo()['code'] ?? ''; } } catch (RsDataBaseException $e) { $code = $db->getErrorInfo()['code'] ?? ''; }
+must_true($code === '42P01', "streaming open error 42P01: $code");
+$ok = $db->prepare('SELECT 1 AS x')->execute();
+must_true($ok && $db->getTransactionLevel() === $lvl, "transaction usable after a failed streaming open: ok=" . var_export($ok, true) . " level=" . $db->getTransactionLevel() . " err=" . ($db->getErrorMessage() ?? 'none'));
+$st = $db->prepare('SELECT 1 / (i - 3) AS d FROM generate_series(1, 10) AS i');
+must_true($st->executeStreaming(2), 'stream with a future division by zero opened');
+$rows = 0;
+$code = 'no error';
+try { while ($st->fetchRow() !== null) { $rows++; } } catch (RsDataBaseException $e) { $code = $db->getErrorInfo()['code'] ?? ''; }
+if ($code === 'no error') { $code = $st->getErrorInfo()['code'] ?? $db->getErrorInfo()['code'] ?? ''; }
+must_true($rows === 2 && $code === '22012', "mid-stream error after $rows rows: $code");
+must_true($db->prepare('SELECT 1 AS x')->execute(), 'transaction usable after a mid-stream error: ' . ($db->getErrorMessage() ?? 'ok'));
+$code = 'no error';
+try { if (!$db->prepare('SELECT CAST(4294967 AS oid) AS doc')->fetchLobStream('doc')) { $code = $db->getErrorInfo()['code'] ?? ''; } } catch (RsDataBaseException $e) { $code = $db->getErrorInfo()['code'] ?? ''; }
+must_true($code === '42704', "lo_open of a missing large object 42704: $code");
+must_true($db->prepare('SELECT 1 AS x')->execute() && $db->getTransactionLevel() === $lvl, 'transaction usable after a failed fetchLobStream: ' . ($db->getErrorMessage() ?? 'ok'));
+$db->rollBack();
+
 // ---- statement_timeout (call_timeout_ms) survives discard_session() on return to the pool ----
 $t = RsDataBaseConnect::getNewInstance($dsn, true);
 $show = $t->prepare('SHOW statement_timeout');

@@ -122,6 +122,10 @@ impl TransactionState {
         }
     }
 
+    pub fn has_savepoint(&self, name: &str) -> bool {
+        self.savepoints.iter().any(|s| s.name == name)
+    }
+
     /// `COMMIT` / `ROLLBACK`: everything ends.
     pub fn ended(&mut self) {
         self.level = 0;
