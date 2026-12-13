@@ -285,6 +285,40 @@ try { $ok = $q->execute(true); } catch (Throwable $e) { }
 must_true($ok === true && (int) $q->fetchRow()['ONE'] === 1, 'execute(true) reconnects a broken connection: ' . ($q->getErrorMessage() ?? 'ok'));
 $r->close();
 
+// ---- lost inside a transaction: prepare() refuses at once, execute(true) does not reconnect under an open transaction, rollBack() + beginTransaction() do ----
+$r = RsDataBaseConnect::getNewInstance($dsn, false);
+$r->beginTransaction();
+$q = $r->prepare('SELECT 1 AS one');
+try { $r->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
+$msg = 'no exception';
+try { $r->prepare('SELECT 1 AS one'); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true(str_contains($msg, 'broken'), 'prepare() on a lost connection refuses immediately: ' . $msg);
+$msg = 'no exception';
+try { $q->execute(true); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true(str_contains($msg, 'broken') && $r->getTransactionLevel() === 1, 'execute(true) does not reconnect under an open transaction, the level is kept: ' . $msg . ' level=' . $r->getTransactionLevel());
+$msg = 'no exception';
+try { $r->rollBack(); $r->beginTransaction(); $fresh = $r->prepare('SELECT 1 AS one')->execute(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true($msg === 'no exception' && $fresh === true && $r->getTransactionLevel() === 1, 'rollBack() then beginTransaction() recover the connection: ' . $msg . ' level=' . $r->getTransactionLevel());
+$msg = 'no exception';
+try { $q->execute(true); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true(str_contains($msg, 'no longer valid'), 'a statement prepared before the recovery refuses: ' . $msg);
+$r->rollBack();
+$r->close();
+
+// ---- the statement rollback itself fails (the connection died under the statement): rollBackTo() reports the loss, rollBack() recovers ----
+$r = RsDataBaseConnect::getNewInstance($dsn, false);
+$one = $r->prepare('SELECT 1 AS one');
+$r->beginTransaction();
+$r->savepoint('sp');
+try { $r->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
+$msg = 'no exception';
+try { $r->rollBackTo('sp'); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true(str_contains($msg, 'broken') && $r->getTransactionLevel() === 1, 'rollBackTo() on a dead connection reports the loss, the level is kept: ' . $msg . ' level=' . $r->getTransactionLevel());
+$msg = 'no exception';
+try { $r->rollBack(); $fresh = $r->prepare('SELECT 1 AS one')->execute(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true($msg === 'no exception' && $fresh === true && $r->getTransactionLevel() === 0 && q1($r, 'SELECT 1 AS one') === 1, 'rollBack() recovers after a failed statement rollback: ' . $msg . ' level=' . $r->getTransactionLevel());
+$r->close();
+
 // ---- the server ends an idle session: 25P03 idle-in-transaction (the normal state between statements here) and 57P05 idle after commit() ----
 $i = RsDataBaseConnect::getNewInstance($dsn, false); // not pooled: DISCARD ALL would reset the settings
 $i->prepare("SET idle_in_transaction_session_timeout = '1s'")->execute();
@@ -373,7 +407,7 @@ $t->close();
 $bad = $db->prepare('SELECT * FROM smoke_missing_table_xyz');
 must_true($bad->execute() === false, 'missing table must fail');
 $info = $bad->getErrorInfo();
-must_true(is_array($info) && $info['kind'] === 'syntax' && $info['code'] === '42P01' && !$info['retryable'], var_export($info, true));
+must_true(is_array($info) && $info['kind'] === 'syntax' && $info['code'] === '42P01' && !$info['retryable'] && empty($info['connection_lost']), var_export($info, true));
 must_true($db->getErrorInfo()['code'] === '42P01', 'connection error info mirrors the statement');
 $db->prepare('CREATE TABLE IF NOT EXISTS smoke_uniq (k text PRIMARY KEY)')->execute();
 $db->prepare('TRUNCATE smoke_uniq')->execute();
@@ -409,6 +443,19 @@ try {
 }
 must_true($bindErr, 'self-referencing array bind is refused');
 unset($cyc[0], $cyc); // break the cycle: plain PHP leaks it at shutdown, valgrind would count it
+
+// ---- array binds ignore keys (assoc, sparse): the values go in order; a nested array is refused before any conversion ----
+$st = $db->prepare('SELECT unnest(:items ::text[]) AS v')->bindValue('items', ['a' => 'x', 7 => 'y']);
+must_true($st->execute() && array_column($st->fetchAllRows(), 'V') === ['x', 'y'], 'assoc/sparse array binds its values in order: ' . ($db->getErrorMessage() ?? 'ok'));
+$nested = false;
+try { $db->prepare('SELECT unnest(:items ::text[]) AS v')->bindValue('items', [['a'], ['b']])->execute(); } catch (RsDataBaseException $e) { $nested = str_contains($e->getMessage(), 'nested arrays'); }
+must_true($nested, 'nested array is a bind error before any conversion');
+// string binds keep NUL and Unicode: the server refuses NUL in text, Unicode roundtrips byte-exact
+$st = $db->prepare('SELECT :s AS s')->bindValue('s', "Привет\0x");
+$nulErr = !$st->execute() && (str_starts_with((string) $st->getErrorInfo()['code'], '22') || str_contains((string) $st->getErrorMessage(), 'null byte'));
+must_true($nulErr, 'NUL in a text bind is refused, not truncated: ' . var_export($st->getErrorInfo(), true));
+$st = $db->prepare('SELECT :s AS s')->bindValue('s', 'Привет🙂');
+must_true($st->execute() && $st->fetchRow()['S'] === 'Привет🙂', 'Unicode string bind roundtrips');
 
 // ---- LOB streaming (bug.md §5.3 / §11.5): large object read/write in chunks ----
 $db->prepare('CREATE TABLE IF NOT EXISTS smoke_lob (id int PRIMARY KEY, doc oid)')->execute();
@@ -454,6 +501,9 @@ try {
     $staleErr = str_contains($e->getMessage(), 'no longer active');
 }
 must_true($staleErr && $lob2->getSize() === 300011, 'older LOB object is inactive after a newer fetchLobStream()');
+$far = [];
+try { $lob2->seek(2 ** 31 + 100); $far['read'] = var_export($lob2->read(1), true); $far['eof'] = $lob2->eof(); $far['size'] = $lob2->getSize(); $lob2->seek(0); $far['back'] = var_export($lob2->read(1), true); } catch (RsDataBaseException $e) { $far['error'] = $e->getMessage(); }
+must_true($far === ['read' => 'NULL', 'eof' => true, 'size' => 300011, 'back' => "'A'"], 'seek past 2 GiB: 64-bit offset, size unchanged, back to the start: ' . var_export($far, true));
 $lob2->close();
 $lob->close();
 $closedErr = false;
@@ -465,6 +515,24 @@ try {
 must_true($closedErr, 'closed LOB rejects reads');
 $lob->close(); // idempotent
 $db->commit();
+
+// ---- a failed fetchLobStream() leaves the connection ready for the next LOB ----
+$fail = $db->prepare('SELECT CAST(4294967 AS oid) AS doc');
+$failed = false;
+try { $failed = !$fail->fetchLobStream('doc'); } catch (RsDataBaseException $e) { $failed = true; }
+$lob3 = $db->prepare('SELECT CAST(:loid AS oid) AS doc')->bindValue('loid', $loid)->fetchLobStream('doc');
+must_true($failed && $lob3 instanceof RsDataBaseLob && $lob3->getSize() === 300011, 'a new LOB opens after a failed fetchLobStream(): ' . ($db->getErrorMessage() ?? 'ok'));
+$lob3->close();
+
+// ---- the backend dies under an open LOB: the next read() reports the lost connection ----
+$k = RsDataBaseConnect::getNewInstance($dsn, false);
+$lk = (int) q1($k, 'SELECT lo_create(0) AS loid');
+$klob = $k->prepare('SELECT CAST(:loid AS oid) AS doc')->bindValue('loid', $lk)->fetchLobStream('doc');
+try { $k->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
+$lobLost = false;
+try { $klob->read(10); } catch (RsDataBaseConnectionException $e) { $lobLost = true; }
+must_true($lobLost && !empty($k->getErrorInfo()['connection_lost']), 'LOB read on a dead backend reports the lost connection: ' . var_export($k->getErrorInfo(), true));
+$k->close();
 
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();

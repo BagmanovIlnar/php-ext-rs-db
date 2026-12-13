@@ -1073,6 +1073,140 @@ mod tests {
         shutdown_all();
     }
 
+    /// Poll `cond` every 5 ms for up to 2 s; panic when it never holds.
+    fn wait_until(cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cond() {
+            assert!(Instant::now() < deadline, "condition not reached in 2 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// One slot per pool, 300 ms wait, FIFO waiting on; the registry is empty.
+    fn waiter_setup() {
+        shutdown_all();
+        let mut cfg = GlobalConfig::get();
+        cfg.max_connections_per_process = 1;
+        cfg.pool_wait_timeout_ms = 300;
+        cfg.wait_when_exhausted = true;
+        GlobalConfig::set(cfg).unwrap();
+    }
+
+    fn waiter_teardown() {
+        shutdown_all();
+        GlobalConfig::set(crate::config::Config::default()).unwrap();
+    }
+
+    fn waiters_of(key: &str) -> usize {
+        with_registry(|reg| reg.pools.get(key).map_or(0, |p| p.waiters.len()))
+    }
+
+    /// A reserved (busy, connection-less) slot stands in for a leased connection.
+    fn busy_slot(dsn: &Dsn) -> u64 {
+        reserve_persistent_slot(&dsn.canonical_key(), "m", dsn, None).unwrap()
+    }
+
+    fn lease_of(slot_id: u64, key: &str) -> LeaseHandle {
+        let s = with_registry(|reg| {
+            reg.slot_mut(slot_id)
+                .map(|s| s.lease_generation)
+                .unwrap_or(0)
+        });
+        LeaseHandle {
+            slot_id,
+            generation: s,
+            persistent: true,
+            canonical_key: key.into(),
+            masked_address: "m".into(),
+            driver: DriverKind::Pg,
+        }
+    }
+
+    #[test]
+    fn timed_out_head_wakes_the_next_waiter() {
+        let _g = TEST_LOCK.lock().unwrap();
+        waiter_setup();
+        let url = "pg://u:p@127.0.0.1:1/wake";
+        let dsn = Dsn::parse(url).unwrap();
+        let key = dsn.canonical_key();
+        let busy = busy_slot(&dsn);
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| acquire(url, true));
+            wait_until(|| waiters_of(&key) == 1);
+            let h2 = s.spawn(|| acquire(url, true));
+            wait_until(|| waiters_of(&key) == 2);
+            // The slot is freed *without* a wakeup: the state a release leaves behind when the
+            // head consumed its notify with an already expired deadline. The head must time
+            // out, and its removal must wake the second waiter, which takes the free slot.
+            with_registry(|reg| {
+                reg.slot_mut(busy).unwrap().status = SlotStatus::Free;
+            });
+            let r1 = h1.join().unwrap();
+            let r2 = h2.join().unwrap();
+            assert!(matches!(r1, Err(Error::PoolTimeout)), "head: {r1:?}");
+            let lease = r2.expect("the next waiter must be woken by the timed-out head");
+            release(lease, true).unwrap();
+        });
+        assert_eq!(waiters_of(&key), 0, "queue empty afterwards");
+        waiter_teardown();
+    }
+
+    #[test]
+    fn sequential_timeouts_keep_the_queue_alive() {
+        let _g = TEST_LOCK.lock().unwrap();
+        waiter_setup();
+        let url = "pg://u:p@127.0.0.1:1/timeouts";
+        let dsn = Dsn::parse(url).unwrap();
+        let key = dsn.canonical_key();
+        let busy = busy_slot(&dsn);
+        // Three staggered waiters all time out; nobody is stranded, the queue empties.
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                handles.push(s.spawn(|| acquire(url, true)));
+                let n = handles.len();
+                wait_until(|| waiters_of(&key) == n);
+            }
+            for h in handles {
+                assert!(matches!(h.join().unwrap(), Err(Error::PoolTimeout)));
+            }
+        });
+        assert_eq!(waiters_of(&key), 0);
+        // A release while a waiter is queued wakes it at once (no server here: it fails to
+        // connect, which proves it was woken rather than timed out).
+        let (r, elapsed) = std::thread::scope(|s| {
+            let h = s.spawn(|| acquire(url, true));
+            wait_until(|| waiters_of(&key) == 1);
+            let started = Instant::now();
+            release(lease_of(busy, &key), true).unwrap();
+            (h.join().unwrap(), started.elapsed())
+        });
+        assert!(
+            !matches!(r, Err(Error::PoolTimeout)),
+            "release must wake the waiter: {r:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "woke after {} ms",
+            elapsed.as_millis()
+        );
+        // shutdown_all() with a waiter queued: it returns at its deadline, never hangs.
+        let _busy = busy_slot(&dsn);
+        let (r, elapsed) = std::thread::scope(|s| {
+            let h = s.spawn(|| acquire(url, true));
+            wait_until(|| waiters_of(&key) == 1);
+            let started = Instant::now();
+            shutdown_all();
+            (h.join().unwrap(), started.elapsed())
+        });
+        assert!(
+            r.is_err() && elapsed < Duration::from_secs(2),
+            "waiter stranded by shutdown_all(): {r:?} after {} ms",
+            elapsed.as_millis()
+        );
+        waiter_teardown();
+    }
+
     #[test]
     fn may_acquire_fifo_head_only() {
         let mut pool = DsnPool::new();

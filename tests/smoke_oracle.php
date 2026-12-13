@@ -82,7 +82,8 @@ $db->rollBack();
 
 // ---- LOB streaming (bug.md §5.3): CLOB write with FOR UPDATE, chunked read ----
 $db->beginTransaction();
-$q = $db->prepare('INSERT INTO rsdb_smoke_lob (id, doc, data) VALUES (:id, EMPTY_CLOB(), EMPTY_BLOB())');
+$q = $db->prepare("BEGIN EXECUTE IMMEDIATE 'ALTER TABLE rsdb_smoke_lob ADD (ndoc NCLOB)'; EXCEPTION WHEN OTHERS THEN NULL; END;")->execute();
+$q = $db->prepare('INSERT INTO rsdb_smoke_lob (id, doc, data, ndoc) VALUES (:id, EMPTY_CLOB(), EMPTY_BLOB(), EMPTY_CLOB())');
 $q->bindValue('id', 7);
 must_true($q->execute(), $q->getErrorMessage() ?? 'insert empty lob');
 $lob = $db->prepare('SELECT doc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('doc');
@@ -102,6 +103,9 @@ while (($chunk = $lob->read(65536)) !== null) {
 }
 must_true($all === str_repeat('x', 70000) . 'üПривет🙂' && $lob->eof(), 'clob read back in bytes: ' . strlen($all));
 must_true($lob->getSize() === 70009, 'size unchanged by reads: ' . $lob->getSize());
+$far = [];
+try { $lob->seek(2 ** 31 + 5); $far['read'] = var_export($lob->read(1), true); $far['eof'] = $lob->eof(); $far['size'] = $lob->getSize(); $lob->seek(0); $far['back'] = var_export($lob->read(1), true); } catch (RsDataBaseException $e) { $far['error'] = $e->getMessage(); }
+must_true($far === ['read' => 'NULL', 'eof' => true, 'size' => 70009, 'back' => "'x'"], 'seek past 2 GiB: 64-bit offset, size unchanged, back to the start: ' . var_export($far, true));
 $lob->close();
 $blob = $db->prepare('SELECT data FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('data');
 must_true($blob instanceof RsDataBaseLob && $blob->isBinary(), 'blob stream');
@@ -109,10 +113,26 @@ $blob->write(hex2bin('00ff10'));
 $blob->seek(0);
 must_true($blob->readAll() === hex2bin('00ff10') && $blob->getSize() === 3, 'blob roundtrip');
 $blob->close();
+// NCLOB: size and offsets are the server's character units, the bytes on the wire are UTF-8
+$nclob = $db->prepare('SELECT ndoc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('ndoc');
+$nclob->write('Привет');
+$nclob->write('🙂');
+$ncSize = $nclob->getSize();
+$nclob->seek(6);
+$ncTail = $nclob->read(10);
+$nclob->seek(0);
+$ncAll = $nclob->readAll();
+$nclob->close();
+must_true($nclob instanceof RsDataBaseLob && $ncTail === '🙂' && $ncAll === 'Привет🙂', 'NCLOB read at a character offset returns UTF-8: tail=' . bin2hex((string) $ncTail));
 $db->commit();
 $q = $db->prepare('SELECT length(doc) AS n, DBMS_LOB.getlength(data) AS m FROM rsdb_smoke_lob WHERE id = :id');
 $q->bindValue('id', 7);
 must_true($q->execute() && (int) $q->fetchRow()['N'] === 70009, 'clob persisted (length() counts characters)');
+$q = $db->prepare('SELECT LENGTH(ndoc) AS n FROM rsdb_smoke_lob WHERE id = :id');
+$q->bindValue('id', 7);
+$q->execute();
+$ncRow = $q->fetchRow();
+must_true((int) $ncRow['N'] === $ncSize, "NCLOB size equals the server character count: {$ncSize} vs " . var_export($ncRow, true));
 // regression: a regular execute of the LOB SELECT (CLOB fetched as a string, cached
 // by SQL text) used to make the next fetchLobStream() of the same text fail with ORA-03106
 $lobSql = 'SELECT doc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE';
@@ -315,6 +335,9 @@ if (!is_array($row) || ($row['N'] ?? null) != 42) {
     fail('unexpected dual result');
 }
 
+$q = $db->prepare('SELECT :s AS s FROM dual');
+$q->bindValue('s', "Привет🙂\0x");
+must_true($q->execute() && $q->fetchRow()['S'] === "Привет🙂\0x", 'string bind with NUL and Unicode roundtrips byte-exact');
 $db->commit();
 $db->close();
 fwrite(STDOUT, "smoke_oracle OK\n");

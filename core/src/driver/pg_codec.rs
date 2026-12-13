@@ -493,6 +493,9 @@ mod tests {
         // ndigits = -1 (0xFFFF)
         let raw = [0xFFu8, 0xFF, 0, 0, 0, 0, 0, 0];
         assert!(decode_numeric("n", &Type::NUMERIC, &raw).is_err());
+        // ndigits = 30000 with no digits behind: truncated, never an allocation by the count
+        let raw = [0x75u8, 0x30, 0, 0, 0, 0, 0, 0];
+        assert!(decode_numeric("n", &Type::NUMERIC, &raw).is_err());
     }
 
     #[test]
@@ -510,6 +513,24 @@ mod tests {
             raw.extend_from_slice(&v.to_be_bytes());
         }
         assert!(decode_array("a", &Type::INT4_ARRAY, &elem, &raw).is_err());
+        // dim = i32::MAX: elements × 4 bytes must not overflow into "fits the buffer"
+        let mut raw = Vec::new();
+        for v in [1i32, 0, 23, i32::MAX, 0] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        assert!(decode_array("a", &Type::INT4_ARRAY, &elem, &raw).is_err());
+        // ndim = 2: multi-dimensional arrays are refused by contract
+        let mut raw = Vec::new();
+        for v in [2i32, 0, 23, 1, 1, 1, 1] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        assert!(decode_array("a", &Type::INT4_ARRAY, &elem, &raw).is_err());
+        // ndim = 0: an empty array is an empty list
+        let raw: Vec<u8> = [0i32, 0, 23].iter().flat_map(|v| v.to_be_bytes()).collect();
+        assert!(matches!(
+            decode_array("a", &Type::INT4_ARRAY, &elem, &raw),
+            Ok(DbValue::Array(v)) if v.is_empty()
+        ));
     }
 
     #[test]

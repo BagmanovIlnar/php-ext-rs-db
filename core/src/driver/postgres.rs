@@ -666,7 +666,7 @@ impl PgConnection {
             let n = len.clamp(1, 1 << 20) as i32;
             let chunk: Option<Vec<u8>> = s.scalar("SELECT loread($1, $2) AS chunk", &[&fd, &n])?;
             let chunk = chunk.unwrap_or_default();
-            s.lob_advance(chunk.len() as u64);
+            s.lob_skip(chunk.len() as u64);
             Ok(chunk)
         })
     }
@@ -702,10 +702,20 @@ impl PgConnection {
             .ok_or_else(|| Error::Driver("no open LOB".into()))
     }
 
+    /// After a write: the position moves and the size covers it (a write past EOF
+    /// zero-fills the gap).
     fn lob_advance(&mut self, n: u64) {
         if let Some(l) = self.lob.as_mut() {
             l.pos = l.pos.saturating_add(n);
             l.size = l.size.max(l.pos);
+        }
+    }
+
+    /// After a read: only the position moves. A read at an offset past EOF returns
+    /// nothing and leaves the object as it is, so the size must not grow to the position.
+    fn lob_skip(&mut self, n: u64) {
+        if let Some(l) = self.lob.as_mut() {
+            l.pos = l.pos.saturating_add(n);
         }
     }
 
