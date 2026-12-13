@@ -388,6 +388,28 @@ $q->execute();
 $row = $q->fetchRow();
 must_true($row['A'] === 'Infinity' && $row['B'] === '-Infinity' && $row['C'] === 'NaN', 'numeric special values: ' . var_export($row, true));
 
+// ---- fetchLobStream() needs exactly one row: an ambiguous query must not open (and let write) the first LOB ----
+$lobErr = false;
+try {
+    $db->prepare('SELECT doc FROM smoke_lob UNION ALL SELECT doc FROM smoke_lob')->fetchLobStream('doc');
+} catch (RsDataBaseException $e) {
+    $lobErr = str_contains($e->getMessage(), 'exactly one');
+}
+must_true($lobErr, 'fetchLobStream() on a multi-row query is refused: ' . ($e->getMessage() ?? 'no exception'));
+must_true($db->prepare('SELECT 1 AS x')->execute(), 'connection usable after the refused fetchLobStream: ' . ($db->getErrorMessage() ?? 'ok'));
+
+// ---- a self-referencing array bind is refused without recursion ----
+$cyc = [];
+$cyc[] = &$cyc;
+$bindErr = false;
+try {
+    $db->prepare("SELECT unnest(:items ::bigint[]) AS v")->bindValue('items', $cyc)->execute();
+} catch (RsDataBaseException $e) {
+    $bindErr = str_contains($e->getMessage(), 'nested arrays');
+}
+must_true($bindErr, 'self-referencing array bind is refused');
+unset($cyc[0], $cyc); // break the cycle: plain PHP leaks it at shutdown, valgrind would count it
+
 // ---- LOB streaming (bug.md §5.3 / §11.5): large object read/write in chunks ----
 $db->prepare('CREATE TABLE IF NOT EXISTS smoke_lob (id int PRIMARY KEY, doc oid)')->execute();
 $loidQ = $db->prepare('SELECT lo_create(0) AS loid');

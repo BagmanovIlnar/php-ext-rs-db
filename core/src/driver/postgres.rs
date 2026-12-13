@@ -612,9 +612,14 @@ impl PgConnection {
             .client
             .query(&stmt, &param_refs)
             .map_err(map_driver_err)?;
-        let row = rows
-            .first()
-            .ok_or_else(|| Error::Driver("fetchLobStream(): the query returned no row".into()))?;
+        if rows.len() != 1 {
+            // More than one row is an ambiguous target: the wrong LOB could be written.
+            return Err(Error::Bind(format!(
+                "fetchLobStream(): the query returned {} rows, exactly one is required",
+                rows.len()
+            )));
+        }
+        let row = &rows[0];
         let cols = stmt.columns();
         let idx = if column.is_empty() {
             0
@@ -669,7 +674,7 @@ impl PgConnection {
     pub fn write_lob(&mut self, data: &[u8]) -> Result<usize, Error> {
         self.lob_op(|s| {
             let fd = s.lob_fd()?;
-            let n: Option<i32> = s.scalar("SELECT lowrite($1, $2) AS n", &[&fd, &data.to_vec()])?;
+            let n: Option<i32> = s.scalar("SELECT lowrite($1, $2) AS n", &[&fd, &data])?;
             let n = n.unwrap_or(0).max(0) as usize;
             s.lob_advance(n as u64);
             Ok(n)

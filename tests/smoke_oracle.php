@@ -166,6 +166,31 @@ try {
     $afterCommit = true;
 }
 must_true($afterCommit && $db->getTransactionLevel() === 0, 'LOB is inactive after commit()');
+// a stream is one operation too: the open LOB ends when it starts
+$lob = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
+$st = $db->prepare('SELECT level AS n FROM dual CONNECT BY level <= 3');
+$st->executeStreaming(10);
+$afterStream = false;
+try {
+    $lob->read(10);
+} catch (RsDataBaseException $e) {
+    $afterStream = true;
+}
+must_true($afterStream && $st->fetchRow() !== null, 'LOB is inactive once a stream is open');
+
+// ---- COMMIT in a block cannot hide behind a comment or WORK: the block is refused before it runs ----
+$db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 9')->execute();
+foreach (["BEGIN INSERT INTO rsdb_smoke_lob (id, doc) VALUES (9, 'x'); COMMIT /* bypass */; END;", "BEGIN ROLLBACK -- undo
+; END;", 'BEGIN COMMIT WORK; END;'] as $block) {
+    $refused = false;
+    try {
+        $db->prepare($block)->execute();
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'not allowed');
+    }
+    must_true($refused, 'block refused: ' . substr($block, 0, 40) . ' => ' . ($e->getMessage() ?? 'no exception'));
+}
+$db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 9')->execute();
 $db->beginTransaction();
 $st = $db->prepare('SELECT level AS n FROM dual CONNECT BY level <= 5');
 $st->executeStreaming(2);

@@ -419,9 +419,34 @@ fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
     None
 }
 
+/// `COMMIT` / `ROLLBACK` as a statement of its own: optional `WORK`, then only
+/// whitespace and comments up to the `;` (or the end). Comments are skipped by
+/// the same lexer rules as the keyword search, so `COMMIT /* x */;` and
+/// `COMMIT -- x\n;` cannot hide the statement.
 fn is_standalone_keyword_stmt(sql: &str, start: usize, len: usize) -> bool {
-    let after = skip_space(sql, start + len);
-    after >= sql.len() || sql.as_bytes()[after] == b';'
+    let mut i = start + len;
+    let mut work_checked = false;
+    while i < sql.len() {
+        if let Some(adv) = try_skip_non_code(sql, i) {
+            if adv == 0 {
+                break;
+            }
+            i += adv;
+            continue;
+        }
+        let b = sql.as_bytes()[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if !work_checked && is_word_at(sql, i, "WORK") {
+            work_checked = true;
+            i += 4;
+            continue;
+        }
+        break;
+    }
+    i >= sql.len() || sql.as_bytes()[i] == b';'
 }
 
 fn build_converted_sql(
@@ -863,6 +888,32 @@ mod tests {
         let sql = "BEGIN NULL; COMMIT; END;";
         let p = ParsedSql::parse(DriverKind::Pg, sql);
         assert_eq!(p.kind, QueryKind::Rejected);
+    }
+
+    #[test]
+    fn commit_rollback_cannot_hide_behind_comment_or_work() {
+        let s = "BEGIN UPDATE t SET a = 1; COMMIT /* bypass */; END;";
+        assert!(find_commit_rollback_in_block(s)
+            .unwrap()
+            .starts_with("COMMIT"));
+        let s = "BEGIN ROLLBACK -- undo\n; END;";
+        assert!(find_commit_rollback_in_block(s)
+            .unwrap()
+            .starts_with("ROLLBACK"));
+        for s in [
+            "BEGIN COMMIT WORK; END;",
+            "BEGIN ROLLBACK WORK /* x */ ; END;",
+        ] {
+            assert!(find_commit_rollback_in_block(s).is_some(), "{s}");
+        }
+        // not standalone statements of their own
+        for s in [
+            "BEGIN :s := 'COMMIT;'; END;",
+            "BEGIN COMMITMENT := 1; END;",
+            "BEGIN COMMITTED_AT := now(); END;",
+        ] {
+            assert!(find_commit_rollback_in_block(s).is_none(), "{s}");
+        }
     }
 
     #[test]

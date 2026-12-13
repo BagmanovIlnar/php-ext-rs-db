@@ -466,6 +466,7 @@ impl OracleConnection {
         column_case: ColumnCase,
     ) -> Result<Vec<ColumnInfo>, Error> {
         self.close_stream();
+        self.close_lob();
         for b in binds {
             b.check_lob_limit()?;
             let n = b.name.trim_start_matches(':');
@@ -581,7 +582,19 @@ impl OracleConnection {
         }
         self.begin_readonly_if_needed()?;
         let mut stmt = self.build_statement(sql, binds)?;
-        let row = stmt.query_row(&[]).map_err(map_err)?;
+        // Exactly one row: with several, the LOB written could be the wrong one.
+        let mut rs = stmt.query(&[]).map_err(map_err)?;
+        let row = rs.next().transpose().map_err(map_err)?.ok_or_else(|| {
+            Error::Bind(
+                "fetchLobStream(): the query returned no row, exactly one is required".into(),
+            )
+        })?;
+        if rs.next().transpose().map_err(map_err)?.is_some() {
+            return Err(Error::Bind(
+                "fetchLobStream(): the query returned more than one row, exactly one is required"
+                    .into(),
+            ));
+        }
         let info = row.column_info();
         let idx = if column.is_empty() {
             0
@@ -613,6 +626,7 @@ impl OracleConnection {
                 OracleLobKind::Blob(row.get::<_, oracle::sql_type::Blob>(idx).map_err(map_err)?)
             }
         };
+        drop(rs);
         drop(stmt);
         drop(row);
         let size = lob.size()?;

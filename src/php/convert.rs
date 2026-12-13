@@ -242,7 +242,8 @@ pub fn rows_to_zval(columns: &[ColumnInfo], rows: &[Vec<DbValue>]) -> Zval {
 /// Infer a [`BindValue`] from a PHP value (`type = null` auto-detection).
 ///
 /// `int→Integer`, `float→Float`, `bool→Boolean`, `string→String`, `null→Null`,
-/// `array→Array`.
+/// `array→Array` (flat: an array element that is itself an array is rejected
+/// before anything is converted, so a self-referencing array cannot recurse).
 ///
 /// # Example
 ///
@@ -250,6 +251,21 @@ pub fn rows_to_zval(columns: &[ColumnInfo], rows: &[Vec<DbValue>]) -> Zval {
 /// assert_eq!(infer_bind_value(&long_zval(1)).unwrap(), BindValue::Integer(1));
 /// ```
 pub fn infer_bind_value(zv: &Zval) -> Result<BindValue, Error> {
+    let zv = zv.dereference();
+    if let Some(arr) = zv.array() {
+        let mut out = Vec::with_capacity(arr.len().min(65_535));
+        for (_, item) in arr.iter() {
+            if item.dereference().is_array() {
+                return Err(Error::Bind("nested arrays are not supported".into()));
+            }
+            out.push(infer_scalar_bind_value(item)?);
+        }
+        return Ok(BindValue::Array(out));
+    }
+    infer_scalar_bind_value(zv)
+}
+
+fn infer_scalar_bind_value(zv: &Zval) -> Result<BindValue, Error> {
     let zv = zv.dereference();
     if zv.is_null() {
         Ok(BindValue::Null)
@@ -261,16 +277,6 @@ pub fn infer_bind_value(zv: &Zval) -> Result<BindValue, Error> {
         Ok(BindValue::Float(zv.double().unwrap_or(0.0)))
     } else if zv.is_string() {
         string_bind_value(zv)
-    } else if let Some(arr) = zv.array() {
-        let mut out = Vec::with_capacity(arr.len());
-        for (_, item) in arr.iter() {
-            let v = infer_bind_value(item)?;
-            if matches!(v, BindValue::Array(_)) {
-                return Err(Error::Bind("nested arrays are not supported".into()));
-            }
-            out.push(v);
-        }
-        Ok(BindValue::Array(out))
     } else {
         Err(Error::Bind(format!(
             "unsupported PHP value of type {:?}",

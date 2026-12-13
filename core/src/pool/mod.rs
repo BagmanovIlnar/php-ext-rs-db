@@ -392,6 +392,8 @@ fn acquire_persistent_zts(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             pool.remove_waiter(wid);
+            drop(guard);
+            notify_waiters();
             record_wait(&started, true);
             return Err(Error::PoolTimeout);
         }
@@ -409,9 +411,13 @@ fn acquire_persistent_zts(
 
         let timed_out = cvar.wait_for(&mut guard, remaining).timed_out();
         if timed_out {
+            // A timed-out head must not leave the next waiter asleep: it may
+            // have gone back to sleep after seeing the old head.
             if let Some(pool) = guard.pools.get_mut(&canonical_key) {
                 pool.remove_waiter(wid);
             }
+            drop(guard);
+            notify_waiters();
             record_wait(&started, true);
             return Err(Error::PoolTimeout);
         }

@@ -311,7 +311,11 @@ fn decode_numeric(col: &str, ty: &Type, raw: &[u8]) -> Result<String, Error> {
     if raw.len() < 8 {
         return Err(bad(col, ty, "bad numeric length"));
     }
-    let ndigits = i16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let ndigits = i16::from_be_bytes([raw[0], raw[1]]);
+    if ndigits < 0 {
+        return Err(bad(col, ty, "negative numeric digit count"));
+    }
+    let ndigits = ndigits as usize;
     let weight = i16::from_be_bytes([raw[2], raw[3]]) as i32;
     let sign = u16::from_be_bytes([raw[4], raw[5]]);
     let dscale = u16::from_be_bytes([raw[6], raw[7]]) as usize;
@@ -388,11 +392,23 @@ fn decode_array(col: &str, ty: &Type, elem: &Type, raw: &[u8]) -> Result<DbValue
     if raw.len() < 20 {
         return Err(bad(col, ty, "bad array header"));
     }
-    let len = be_i32(col, ty, &raw[12..16])?.max(0) as usize;
+    let len = be_i32(col, ty, &raw[12..16])?;
+    if len < 0 {
+        return Err(bad(col, ty, "negative array length"));
+    }
+    let len = len as usize;
     // hasnull != 0: a ceil(len/8)-byte null bitmap follows the header, before
     // the elements (each element still carries its own length, -1 = NULL).
     let has_nulls = be_i32(col, ty, &raw[4..8])? != 0;
     let mut pos = 20 + if has_nulls { len.div_ceil(8) } else { 0 };
+    // Every element carries a 4-byte length: a count the buffer cannot hold is
+    // a corrupted header, refused before any allocation is sized from it.
+    let min_bytes = len
+        .checked_mul(4)
+        .ok_or_else(|| bad(col, ty, "bad array length"))?;
+    if pos.checked_add(min_bytes).is_none_or(|end| end > raw.len()) {
+        return Err(bad(col, ty, "truncated array"));
+    }
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
         let l = be_i32(
@@ -470,6 +486,30 @@ mod tests {
             raw.extend_from_slice(&v.to_be_bytes());
         }
         assert_eq!(decode_numeric("n", &Type::NUMERIC, &raw).unwrap(), "0.05");
+    }
+
+    #[test]
+    fn corrupted_numeric_headers_are_refused() {
+        // ndigits = -1 (0xFFFF)
+        let raw = [0xFFu8, 0xFF, 0, 0, 0, 0, 0, 0];
+        assert!(decode_numeric("n", &Type::NUMERIC, &raw).is_err());
+    }
+
+    #[test]
+    fn corrupted_array_headers_are_refused() {
+        let elem = Type::INT4;
+        // ndim=1, hasnull=0, elemtype=23, dim=2_000_000_000, lbound=0
+        let mut raw = Vec::new();
+        for v in [1i32, 0, 23, 2_000_000_000, 0] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        assert!(decode_array("a", &Type::INT4_ARRAY, &elem, &raw).is_err());
+        // dim = -1
+        let mut raw = Vec::new();
+        for v in [1i32, 0, 23, -1, 0] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        assert!(decode_array("a", &Type::INT4_ARRAY, &elem, &raw).is_err());
     }
 
     #[test]

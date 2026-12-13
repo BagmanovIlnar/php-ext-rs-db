@@ -379,6 +379,9 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - Oracle `ALTER SESSION` / `SET ROLE` (also inside a block): the connection is closed at release and the next request reconnects — see the `session_reset` section above.
 - While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first; a later `fetchRow()` returns `null`, and an older `RsDataBaseLob` object answers "no longer active" instead of addressing the newer LOB.
 - `RsDataBaseLob::write()` on a LOB that is not writable (`isWritable() === false`) is refused before the driver is called.
+- `fetchLobStream()` requires exactly one row: 0 or several rows is a `bind` error (an ambiguous query must not write the first LOB).
+- `COMMIT` / `ROLLBACK` as a statement inside a block (`COMMIT;`, `COMMIT WORK;`, with or without comments before the `;`) is refused at `prepare()`: the transaction belongs to the PHP layer.
+- Array binds are flat: an array element that is an array is rejected before any conversion (a self-referencing array is a `bind` error, not a crash).
 
 ## License
 

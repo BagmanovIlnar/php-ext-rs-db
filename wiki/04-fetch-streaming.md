@@ -65,7 +65,8 @@ PostgreSQL: OUT-параметр `refcursor` из PL/pgSQL-блока (`OPEN :rc
 
 ## LOB кусками: fetchLobStream()
 
-`fetchLobStream($column)` выполняет однострочный `SELECT` и возвращает `RsDataBaseLob`. PostgreSQL — колонка
+`fetchLobStream($column)` выполняет однострочный `SELECT` и возвращает `RsDataBaseLob` — ровно одна строка:
+0 или несколько строк дают ошибку `bind` (иначе запись могла бы попасть не в тот LOB). PostgreSQL — колонка
 `oid` большого объекта; Oracle — `CLOB` / `NCLOB` / `BLOB`. `$column` по умолчанию — первая колонка.
 
 ```php

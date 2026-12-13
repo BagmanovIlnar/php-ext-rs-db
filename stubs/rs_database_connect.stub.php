@@ -651,7 +651,7 @@ final class RsDataBasePrepare
     }
 
     /**
-     * Run this one-row SELECT and return its LOB as a chunked stream. PostgreSQL: large-object
+     * Run this one-row SELECT (exactly one row, otherwise a bind error) and return its LOB as a chunked stream. PostgreSQL: large-object
      * `oid` column; Oracle: CLOB / NCLOB / BLOB. `SELECT ... FOR UPDATE` in a transaction makes
      * it writable (Oracle: `isWritable()` is `true` only for a `FOR UPDATE` query).
      */

@@ -22,7 +22,8 @@ $q->removeBind('limit');           // по имени ('limit' / ':limit') ил�
 
 - Имена `id` и `:id` эквивалентны. Один параметр можно использовать в SQL несколько раз.
 - `$type = null` — автоопределение по значению PHP: `null` → NULL, `bool` → BOOLEAN, `int` → INTEGER,
-  `float` → FLOAT, `string` → STRING, одномерный `array` → ARRAY / COLLECTION (вложенные массивы — ошибка `bind`).
+  `float` → FLOAT, `string` → STRING, одномерный `array` → ARRAY / COLLECTION (вложенные массивы — ошибка `bind`
+  до преобразования элементов, в том числе самоссылающийся массив `$a[] = &$a`).
 - Типы: `INTEGER`, `FLOAT`, `STRING`, `BOOLEAN`, `NULL`, `CLOB`, `BLOB`, `ARRAY`, `COLLECTION`, `CURSOR`.
   Имена общие для обеих СУБД, но смысл разный: `COLLECTION` и `CURSOR` — понятия Oracle (TDO, REF CURSOR);
   на PostgreSQL `COLLECTION` — то же, что `ARRAY` (TDO там нет и игнорируется), `CURSOR` — `refcursor`;
