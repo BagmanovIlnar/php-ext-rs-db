@@ -329,9 +329,17 @@ fn decode_numeric(col: &str, ty: &Type, raw: &[u8]) -> Result<String, Error> {
     if raw.len() < 8 + ndigits * 2 {
         return Err(bad(col, ty, "truncated numeric"));
     }
+    // Base-10000 groups: every group is 0..=9999, anything else is a corrupted value.
     let digits: Vec<i32> = (0..ndigits)
-        .map(|i| i32::from(i16::from_be_bytes([raw[8 + i * 2], raw[9 + i * 2]])))
-        .collect();
+        .map(|i| {
+            let d = i32::from(i16::from_be_bytes([raw[8 + i * 2], raw[9 + i * 2]]));
+            if (0..=9999).contains(&d) {
+                Ok(d)
+            } else {
+                Err(bad(col, ty, "numeric digit out of range"))
+            }
+        })
+        .collect::<Result<_, _>>()?;
 
     let mut int_part = String::new();
     let mut idx = 0usize;
@@ -418,15 +426,16 @@ fn decode_array(col: &str, ty: &Type, elem: &Type, raw: &[u8]) -> Result<DbValue
                 .ok_or_else(|| bad(col, ty, "truncated array"))?,
         )?;
         pos += 4;
-        if l < 0 {
-            out.push(DbValue::Null);
-        } else {
-            let l = l as usize;
-            let cell = raw
-                .get(pos..pos + l)
-                .ok_or_else(|| bad(col, ty, "truncated array"))?;
-            pos += l;
-            out.push(decode_scalar(col, elem, cell)?);
+        match l {
+            -1 => out.push(DbValue::Null),
+            0.. => {
+                let cell = raw
+                    .get(pos..pos + l as usize)
+                    .ok_or_else(|| bad(col, ty, "truncated array"))?;
+                pos += l as usize;
+                out.push(decode_scalar(col, elem, cell)?);
+            }
+            _ => return Err(bad(col, ty, "negative array element length")),
         }
     }
     Ok(DbValue::Array(out))
@@ -496,6 +505,14 @@ mod tests {
         // ndigits = 30000 with no digits behind: truncated, never an allocation by the count
         let raw = [0x75u8, 0x30, 0, 0, 0, 0, 0, 0];
         assert!(decode_numeric("n", &Type::NUMERIC, &raw).is_err());
+        // one digit group outside 0..=9999 is not a number, whatever the bytes look like
+        for d in [-1i16, 10000, 32767] {
+            let mut raw = Vec::new();
+            for v in [1i16, 0, 0, 0, d] {
+                raw.extend_from_slice(&v.to_be_bytes());
+            }
+            assert!(decode_numeric("n", &Type::NUMERIC, &raw).is_err(), "{d}");
+        }
     }
 
     #[test]
@@ -531,6 +548,28 @@ mod tests {
             decode_array("a", &Type::INT4_ARRAY, &elem, &raw),
             Ok(DbValue::Array(v)) if v.is_empty()
         ));
+    }
+
+    #[test]
+    fn array_element_length_minus_one_is_null_below_is_corruption() {
+        let elem = Type::INT4;
+        let header: Vec<u8> = [1i32, 0, 23, 2, 0]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        // {NULL, 7}
+        let mut raw = header.clone();
+        raw.extend_from_slice(&(-1i32).to_be_bytes());
+        raw.extend_from_slice(&4i32.to_be_bytes());
+        raw.extend_from_slice(&7i32.to_be_bytes());
+        assert!(matches!(
+            decode_array("a", &Type::INT4_ARRAY, &elem, &raw),
+            Ok(DbValue::Array(v)) if v == vec![DbValue::Null, DbValue::Integer(7)]
+        ));
+        // an element length of -2 is not NULL: the value is corrupted
+        let mut raw = header;
+        raw.extend_from_slice(&(-2i32).to_be_bytes());
+        assert!(decode_array("a", &Type::INT4_ARRAY, &elem, &raw).is_err());
     }
 
     #[test]

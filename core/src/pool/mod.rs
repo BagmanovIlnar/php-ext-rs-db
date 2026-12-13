@@ -1005,9 +1005,26 @@ mod tests {
         cfg.max_connections_per_process = 1;
         GlobalConfig::set(cfg).unwrap();
 
-        // Without a live DB, we only test registry bookkeeping via snapshots empty.
-        let snaps = connection_snapshots();
-        assert!(snaps.is_empty());
+        // Without waiting (NTS): the second reservation at max = 1 is refused at once.
+        let mut cfg = GlobalConfig::get();
+        cfg.wait_when_exhausted = false;
+        GlobalConfig::set(cfg).unwrap();
+        let dsn = Dsn::parse("pg://u:p@127.0.0.1:1/max").unwrap();
+        let key = dsn.canonical_key();
+        let busy = busy_slot(&dsn);
+        assert!(matches!(
+            reserve_persistent_slot(&key, "m", &dsn, None),
+            Err(Error::PoolExhausted)
+        ));
+        assert_eq!(
+            waiters_of(&key),
+            0,
+            "no waiter is queued when waiting is off"
+        );
+        // The busy slot goes away as broken: the capacity is free again.
+        release(lease_of(busy, &key), true).unwrap();
+        let again = busy_slot(&dsn);
+        release(lease_of(again, &key), true).unwrap();
         GlobalConfig::set(crate::config::Config::default()).unwrap();
     }
 

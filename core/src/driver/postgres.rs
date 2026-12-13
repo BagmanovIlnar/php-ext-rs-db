@@ -608,15 +608,38 @@ impl PgConnection {
         let params = build_params(binds)?;
         let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
             params.iter().map(|p| p.as_ref()).collect();
-        let rows = self
-            .client
-            .query(&stmt, &param_refs)
-            .map_err(map_driver_err)?;
+        // At most two rows are kept: the first for the LOB, the second to prove the query is
+        // ambiguous. The rest of a wrong query is drained, not dropped, so the protocol stays in
+        // sync — O(1) memory, wire time proportional to the result.
+        // ponytail: cancel_token + ROLLBACK TO SAVEPOINT would make a huge wrong result fail fast.
+        let rows: Vec<Row> = {
+            let mut rows = Vec::with_capacity(2);
+            let mut it = self
+                .client
+                .query_raw(&stmt, param_refs)
+                .map_err(map_driver_err)?;
+            loop {
+                match it.next() {
+                    Ok(Some(r)) => {
+                        if rows.len() < 2 {
+                            rows.push(r);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(map_driver_err(e)),
+                }
+            }
+            rows
+        };
         if rows.len() != 1 {
             // More than one row is an ambiguous target: the wrong LOB could be written.
+            let what = if rows.is_empty() {
+                "no row"
+            } else {
+                "more than one row"
+            };
             return Err(Error::Bind(format!(
-                "fetchLobStream(): the query returned {} rows, exactly one is required",
-                rows.len()
+                "fetchLobStream(): the query returned {what}, exactly one is required"
             )));
         }
         let row = &rows[0];

@@ -433,14 +433,24 @@ $row = $q->fetchRow();
 must_true($row['A'] === 'Infinity' && $row['B'] === '-Infinity' && $row['C'] === 'NaN', 'numeric special values: ' . var_export($row, true));
 
 // ---- fetchLobStream() needs exactly one row: an ambiguous query must not open (and let write) the first LOB ----
+$twoRows = 'SELECT 1::oid AS doc UNION ALL SELECT 2::oid AS doc';
+$n = 0;
+$q = $db->prepare($twoRows);
+if ($q->execute()) {
+    while ($q->fetchRow() !== null) {
+        $n++;
+    }
+}
+must_true($n === 2, 'the fixture returns two rows: ' . $n . ' ' . ($db->getErrorMessage() ?? ''));
+$level = $db->getTransactionLevel();
 $lobErr = false;
 try {
-    $db->prepare('SELECT doc FROM smoke_lob UNION ALL SELECT doc FROM smoke_lob')->fetchLobStream('doc');
+    $db->prepare($twoRows)->fetchLobStream('doc');
 } catch (RsDataBaseException $e) {
-    $lobErr = str_contains($e->getMessage(), 'exactly one');
+    $lobErr = str_contains($e->getMessage(), 'more than one row, exactly one is required');
 }
 must_true($lobErr, 'fetchLobStream() on a multi-row query is refused: ' . ($e->getMessage() ?? 'no exception'));
-must_true($db->prepare('SELECT 1 AS x')->execute(), 'connection usable after the refused fetchLobStream: ' . ($db->getErrorMessage() ?? 'ok'));
+must_true($db->getTransactionLevel() === $level && $db->prepare('SELECT 1 AS x')->execute(), 'connection and transaction level intact after the refused fetchLobStream: ' . ($db->getErrorMessage() ?? 'ok'));
 
 // ---- a self-referencing array bind is refused without recursion ----
 $cyc = [];
