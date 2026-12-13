@@ -542,7 +542,7 @@ final class RsDataBasePrepare
     /**
      * Execute with current binds.
      *
-     * @param bool $reconnect Allow reconnect only when no physical transaction and lease not broken
+     * @param bool $reconnect Reconnect when the connection is gone (also one already marked broken); only when no transaction is active
      * @return bool `true` on success, `false` on driver error
      * @throws RsDataBaseException
      * @throws RsDataBaseConnectionException

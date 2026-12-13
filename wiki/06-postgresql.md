@@ -126,7 +126,8 @@ $db->commit();
 - `SET` внутри запроса не утечёт в следующий — но и не переживёт возврат в пул; задавайте параметры
   (`SET LOCAL`, `set_config(..., true)`) в каждом запросе.
 - `call_timeout_ms` → `statement_timeout`; `keepalive_s` → `keepalives_idle`; `application_name` видно
-  в `pg_stat_activity`.
+  в `pg_stat_activity`. `statement_timeout` задаётся в стартовом пакете и переживает `DISCARD ALL` /
+  `RESET`: `RESET` возвращает значение стартового пакета, а не `postgresql.conf`.
 - Реплика только для чтения: DSN `?access_mode=ro` → `default_transaction_read_only=on`.
 
 ## Переподключение

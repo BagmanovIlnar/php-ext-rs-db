@@ -95,7 +95,8 @@ impl DbError {
             code.as_str(),
             "40001" | "40P01" | "55P03" | "53000" | "53100" | "53200" | "57P03"
         );
-        let connection_lost = class == "08" || matches!(code.as_str(), "57P01" | "57P02" | "57P04");
+        let connection_lost =
+            class == "08" || matches!(code.as_str(), "57P01" | "57P02" | "57P04" | "57P05");
         let transaction_aborted = code == "25P02";
         Self {
             kind,
@@ -309,6 +310,11 @@ mod tests {
 
     #[test]
     fn pg_classification() {
+        let e = Error::Db(DbError::pg(
+            "57P05",
+            "terminating connection due to idle-session timeout",
+        ));
+        assert!(e.is_connection_lost() && e.kind() == DbErrorKind::Connection);
         let e = Error::Db(DbError::pg("23505", "duplicate key"));
         assert_eq!(e.kind(), DbErrorKind::Constraint);
         assert_eq!(e.code(), Some("23505"));

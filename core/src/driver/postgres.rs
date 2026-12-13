@@ -548,8 +548,9 @@ impl PgConnection {
         let off = i64::try_from(offset)
             .map_err(|_| Error::Bind("LOB offset too large (max 8 EB)".into()))?;
         self.scalar::<i64>("SELECT lo_lseek64($1, $2, 0) AS pos", &[&fd, &off])?;
+        // `lo_lseek64` accepts offsets past EOF (a write there zero-fills the gap).
         if let Some(l) = self.lob.as_mut() {
-            l.pos = offset.min(l.size);
+            l.pos = offset;
         }
         Ok(())
     }
@@ -581,6 +582,13 @@ impl PgConnection {
             .as_ref()
             .ok_or_else(|| Error::Driver("no open LOB".into()))?;
         Ok(l.pos >= l.size)
+    }
+
+    pub fn lob_position(&self) -> Result<u64, Error> {
+        self.lob
+            .as_ref()
+            .map(|l| l.pos)
+            .ok_or_else(|| Error::Driver("no open LOB".into()))
     }
 
     /// `lo_close` + forget. The server closes descriptors at transaction end anyway.
@@ -719,7 +727,10 @@ impl PgConnection {
         F: FnOnce(&mut Self) -> Result<ExecuteOutcome, Error>,
     {
         // Raw SQL, not the level-tracking API: the statement savepoint is
-        // invisible to `beginTransaction()` nesting (bug.md §12B).
+        // invisible to `beginTransaction()` nesting (bug.md §12B). On failure it
+        // is rolled back *and released*: a surviving savepoint would be destroyed
+        // by the next statement's same-name SAVEPOINT together with every user
+        // savepoint created in between (PostgreSQL semantics), desyncing the levels.
         let sql = format!("SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
         match f(self) {
@@ -729,8 +740,12 @@ impl PgConnection {
                 Ok(v)
             }
             Err(e) => {
-                let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
-                let _ = self.client.batch_execute(&sql);
+                let sp = quote_ident(STMT_SAVEPOINT);
+                // Failure here means a dead connection (caught by the next
+                // validation / error) — the original error is what matters.
+                let _ = self.client.batch_execute(&format!(
+                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+                ));
                 Err(e)
             }
         }

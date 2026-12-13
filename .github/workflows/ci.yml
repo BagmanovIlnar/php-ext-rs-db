@@ -138,7 +138,7 @@ jobs:
           export PHP_CONFIG="$(command -v php-config)"
           echo "PHP_CONFIG=$PHP_CONFIG"
           cargo build --features postgres,oracle
-          php -d extension="$PWD/target/debug/librs_database_connect.so" tests/smoke_pg.php
+          php -d extension="$PWD/target/debug/librs_database_connect.so" -d rs_database_connect.call_timeout_ms=7000 tests/smoke_pg.php
 
   integration-oracle:
     # The full docker stack (bug.md §10): unit tests, PostgreSQL + Oracle smoke,

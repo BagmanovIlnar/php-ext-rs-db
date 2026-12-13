@@ -155,6 +155,12 @@ $okBad = $bad->execute();
 must_true($okBad === false, 'expected failing execute');
 $ok2 = $db->prepare('SELECT 1 AS x');
 must_true($ok2->execute(), 'tx should still work with statement_rollback=on');
+// the failed statement's RSDB_STMT must be gone: a leftover would be destroyed by the next statement's
+// same-name SAVEPOINT together with the user savepoint created in between → commit() of a dead savepoint
+$db->beginTransaction();
+must_true($db->getTransactionLevel() === 2, 'nested level after a failed statement');
+must_true($db->prepare('SELECT 1 AS x')->execute(), 'statement after the nested begin');
+must_true($db->commit() && $db->getTransactionLevel() === 1, 'nested commit after a failed statement: ' . ($db->getErrorMessage() ?? 'ok'));
 
 // ---- executeStreaming: rows pulled in batches (bug.md §9 P3 / §11.1) ----
 $db->prepare('CREATE TABLE IF NOT EXISTS smoke_stream (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text)')->execute();
@@ -250,6 +256,32 @@ $db->beginTransaction(); // must target a fresh savepoint, not the vanished one
 $db->commit();
 must_true($db->getTransactionLevel() === $lvl, 'level after a nested commit following the release');
 
+// ---- execute(reconnect: true) recovers a connection the server killed (level 0) ----
+$r = RsDataBaseConnect::getNewInstance($dsn, true);
+$q = $r->prepare('SELECT 1 AS one');
+$lost = false;
+try { $r->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { $lost = true; }
+must_true($lost && !empty($r->getErrorInfo()['connection_lost']), 'server-closed session reported as lost: ' . var_export($r->getErrorInfo(), true));
+$refused = false;
+try { $q->execute(); } catch (RsDataBaseConnectionException $e) { $refused = str_contains($e->getMessage(), 'broken'); }
+must_true($refused, 'broken connection refuses execute() without reconnect');
+$ok = false;
+try { $ok = $q->execute(true); } catch (Throwable $e) { }
+must_true($ok === true && (int) $q->fetchRow()['ONE'] === 1, 'execute(true) reconnects a broken connection: ' . ($q->getErrorMessage() ?? 'ok'));
+$r->close();
+
+// ---- statement_timeout (call_timeout_ms) survives discard_session() on return to the pool ----
+$t = RsDataBaseConnect::getNewInstance($dsn, true);
+$show = $t->prepare('SHOW statement_timeout');
+$before = $show->execute() ? $show->fetchRow()['STATEMENT_TIMEOUT'] : null;
+$t->close(); // released to the pool: SET statement_timeout=5000 ... DISCARD ALL ... RESET statement_timeout
+$t = RsDataBaseConnect::getNewInstance($dsn, true);
+$show = $t->prepare('SHOW statement_timeout');
+$after = $show->execute() ? $show->fetchRow()['STATEMENT_TIMEOUT'] : null;
+must_true($before !== null && $after === $before, "statement_timeout kept after reset: before=$before after=$after");
+fwrite(STDOUT, "statement_timeout: before=$before after=$after\n");
+$t->close();
+
 // ---- classified errors (bug.md §12C) ----
 $bad = $db->prepare('SELECT * FROM smoke_missing_table_xyz');
 must_true($bad->execute() === false, 'missing table must fail');
@@ -293,6 +325,11 @@ while (($chunk = $lob->read(65536)) !== null) {
 must_true($total === 300000 && $chunks === 5 && $lob->eof(), "lob read $total/$chunks");
 $lob->seek(0);
 must_true(strlen($lob->readAll()) === 300000, 'lob readAll');
+// seek past EOF is legal for a large object: the gap is zero-filled on write
+$lob->seek(300010);
+must_true($lob->eof() && $lob->read(1) === null && $lob->write('X') === 1 && $lob->getSize() === 300011, 'seek past EOF then write: size ' . $lob->getSize());
+$lob->seek(300005);
+must_true($lob->read(6) === "\0\0\0\0\0X" && $lob->getSize() === 300011, 'zero-filled gap: ' . $lob->getSize());
 $lob->close();
 $closedErr = false;
 try {

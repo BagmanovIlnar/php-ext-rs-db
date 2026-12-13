@@ -259,7 +259,8 @@ impl RsDataBasePrepare {
             if s.closed || s.lease.is_none() || s.epoch != self.epoch {
                 return Err(stale_lease_error());
             }
-            if s.broken {
+            // broken + no transaction: `execute(true)` reconnects; otherwise rollBack() is the way.
+            if s.broken && !(reconnect && !s.tx.physical_active && s.tx.level == 0) {
                 return Err(connection_error(
                     "connection is broken; call rollBack() or close()",
                 ));
@@ -985,7 +986,9 @@ impl RsDataBasePrepare {
 
     /// Execute with the current bind values. Returns `true` on success, `false` on a driver
     /// error (see `getErrorCode()` / `getErrorMessage()`). Usage errors and a closed/broken
-    /// connection throw. `execute(true)` may reconnect only when no transaction is active.
+    /// connection throw. `execute(true)` may reconnect only when no transaction is
+    /// active — including a connection already marked broken (inside a transaction
+    /// use `rollBack()`).
     ///
     /// ```php
     /// if (!$q->execute()) { $db->rollBack(); throw new RsDataBaseException($q->getErrorMessage()); }

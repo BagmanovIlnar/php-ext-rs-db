@@ -162,6 +162,10 @@ pub trait DatabaseDriver: Send {
     fn lob_eof(&self) -> Result<bool, Error> {
         Err(Error::Driver("no open LOB".into()))
     }
+    /// Current position in LOB units (bytes; characters for CLOB/NCLOB); `Err` when no LOB is open.
+    fn lob_position(&self) -> Result<u64, Error> {
+        Err(Error::Driver("no open LOB".into()))
+    }
     /// Release the LOB.
     fn close_lob(&mut self) {}
 
@@ -287,6 +291,9 @@ impl DatabaseDriver for postgres::PgConnection {
     fn lob_eof(&self) -> Result<bool, Error> {
         postgres::PgConnection::lob_eof(self)
     }
+    fn lob_position(&self) -> Result<u64, Error> {
+        postgres::PgConnection::lob_position(self)
+    }
     fn close_lob(&mut self) {
         postgres::PgConnection::close_lob(self)
     }
@@ -375,6 +382,9 @@ impl DatabaseDriver for oracle::OracleConnection {
     }
     fn lob_eof(&self) -> Result<bool, Error> {
         oracle::OracleConnection::lob_eof(self)
+    }
+    fn lob_position(&self) -> Result<u64, Error> {
+        oracle::OracleConnection::lob_position(self)
     }
     fn close_lob(&mut self) {
         oracle::OracleConnection::close_lob(self)

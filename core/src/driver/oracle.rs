@@ -652,6 +652,13 @@ impl OracleConnection {
         Ok(l.pos >= l.size)
     }
 
+    pub fn lob_position(&self) -> Result<u64, Error> {
+        self.lob
+            .as_ref()
+            .map(|l| l.pos)
+            .ok_or_else(|| Error::Driver("no open LOB".into()))
+    }
+
     /// Release the LOB (Oracle needs no round trip; the locator is ref-counted).
     pub fn close_lob(&mut self) {
         self.lob.take();
