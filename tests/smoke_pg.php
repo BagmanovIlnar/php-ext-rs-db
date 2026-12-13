@@ -451,6 +451,29 @@ try {
 }
 must_true($lobErr, 'fetchLobStream() on a multi-row query is refused: ' . ($e->getMessage() ?? 'no exception'));
 must_true($db->getTransactionLevel() === $level && $db->prepare('SELECT 1 AS x')->execute(), 'connection and transaction level intact after the refused fetchLobStream: ' . ($db->getErrorMessage() ?? 'ok'));
+$lobErr = false;
+try {
+    $db->prepare('SELECT 1::oid AS doc WHERE false')->fetchLobStream('doc');
+} catch (RsDataBaseException $e) {
+    $lobErr = str_contains($e->getMessage(), 'no row, exactly one is required');
+}
+must_true($lobErr, 'fetchLobStream() on a query without rows is refused: ' . ($e->getMessage() ?? 'no exception'));
+// ...and an ambiguous query over many rows is refused without materialising them (RSS is Linux-only: skipped elsewhere)
+$rss = static function (): int {
+    preg_match('/VmRSS:\s+(\d+)/', (string) @file_get_contents('/proc/self/status'), $m);
+    return (int) ($m[1] ?? 0);
+};
+$before = $rss();
+if ($before > 0) {
+    $lobErr = false;
+    try {
+        $db->prepare('SELECT g::oid AS doc FROM generate_series(1, 300000) AS g')->fetchLobStream('doc');
+    } catch (RsDataBaseException $e) {
+        $lobErr = str_contains($e->getMessage(), 'more than one row');
+    }
+    $grew = $rss() - $before;
+    must_true($lobErr && $grew < 8192, 'a 300k-row ambiguous query is refused without materialising it: grew ' . $grew . ' kB');
+}
 
 // ---- a self-referencing array bind is refused without recursion ----
 $cyc = [];
