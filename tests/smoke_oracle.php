@@ -463,5 +463,37 @@ $q->bindValue('s', "Привет🙂\0x");
 must_true($q->execute() && $q->fetchRow()['S'] === "Привет🙂\0x", 'string bind with NUL and Unicode roundtrips byte-exact');
 $db->commit();
 $db->close();
+
+// ---- audit round 13 ----
+// access_mode=ro + session_reset: the reset must not leave a read-only transaction open on the
+// server (ORA-01453 on the next lease otherwise)
+$dual = function (RsDataBaseConnect $c): int {
+    $s = $c->prepare('SELECT 1 AS n FROM dual');
+    $s->execute();
+    return (int) ($s->fetchRow()['N'] ?? 0);
+};
+$ro1 = RsDataBaseConnect::getNewInstance($dsn . '?access_mode=ro', true);
+$ok1 = $dual($ro1);
+$ro1->close();
+$ro2 = RsDataBaseConnect::getNewInstance($dsn . '?access_mode=ro', true);
+$ok2 = $dual($ro2);
+must_true($ok1 === 1 && $ok2 === 1, 'access_mode=ro: second lease of a reset session: ' . ($ro2->getErrorMessage() ?? 'ok'));
+$ro2->close();
+
+// call timeout: ODPI-C closes the connection (DPI-1080) — reported as a lost connection, not an SQL error
+$ct = RsDataBaseConnect::getNewInstance($dsn . '?call_timeout_ms=500', false);
+$cts = $ct->prepare('BEGIN DBMS_SESSION.SLEEP(2); END;');
+$lost = false;
+try {
+    $cts->execute();
+} catch (RsDataBaseConnectionException $e) {
+    $lost = true;
+}
+must_true($lost && !empty($cts->getErrorInfo()['connection_lost']), 'call timeout classified as connection lost: ' . var_export($cts->getErrorInfo(), true));
+try {
+    $ct->close();
+} catch (Throwable $e) {
+    // the session is gone; close() may report it
+}
 fwrite(STDOUT, "smoke_oracle OK\n");
 exit(0);

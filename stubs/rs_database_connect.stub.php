@@ -634,7 +634,7 @@ final class RsDataBasePrepare
     }
 
     /**
-     * Last error of this statement, classified (see RsDataBaseConnect::getErrorInfo()).
+     * Last error of this statement (cleared at every execute()), classified (see RsDataBaseConnect::getErrorInfo()).
      *
      * @return array{kind: string, code?: string, message: string, retryable: bool, connection_lost: bool, transaction_aborted: bool}|null
      */

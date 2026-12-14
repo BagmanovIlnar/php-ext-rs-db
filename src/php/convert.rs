@@ -56,7 +56,9 @@ pub fn install_panic_hook() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let verbose = std::env::var_os("RSDB_PANIC_VERBOSE").is_some();
+        let previous = std::panic::take_hook(); // another Rust extension may have one: keep it
         std::panic::set_hook(Box::new(move |info| {
+            previous(info);
             let location = info
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -316,10 +318,33 @@ pub fn zval_to_bind_value(zv: &Zval, type_name: Option<&str>) -> Result<BindValu
     }
     match t {
         bind_type::NULL => Ok(BindValue::Null),
-        bind_type::INTEGER => zv
-            .coerce_to_long()
-            .map(BindValue::Integer)
-            .ok_or_else(|| Error::Bind("value cannot be converted to integer".into())),
+        bind_type::INTEGER => {
+            // A string must be a whole number: PHP's `(int)"abc"` is 0 (with a
+            // warning), which would silently bind 0. Other scalars coerce as PHP does.
+            if zv.is_string() {
+                let text = match string_bind_value(zv)? {
+                    BindValue::String(s) => s,
+                    _ => {
+                        return Err(Error::Bind(
+                            "string value is not valid UTF-8; use the BLOB type".into(),
+                        ))
+                    }
+                };
+                return text
+                    .trim()
+                    .parse::<i64>()
+                    .map(BindValue::Integer)
+                    .map_err(|_| {
+                        Error::Bind(format!(
+                            "value '{}' cannot be converted to integer",
+                            text.trim()
+                        ))
+                    });
+            }
+            zv.coerce_to_long()
+                .map(BindValue::Integer)
+                .ok_or_else(|| Error::Bind("value cannot be converted to integer".into()))
+        }
         bind_type::FLOAT => zv
             .coerce_to_double()
             .map(BindValue::Float)

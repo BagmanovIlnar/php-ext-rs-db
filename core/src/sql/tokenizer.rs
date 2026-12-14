@@ -199,13 +199,17 @@ fn find_placeholders(sql: &str) -> Vec<Placeholder> {
                 i += 2;
                 continue;
             }
+            // PostgreSQL array slices: `a[1:n]`, `a[1 : n]`, `a[:n]` — the colon
+            // touches a bracket or a bound, or the name ends before `]`.
+            let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+            let in_slice = prev == b'[' || prev == b']' || is_ident_continue(prev);
             let start = i;
             i += 1;
             let name_start = i;
             while i < bytes.len() && is_ident_continue(bytes[i]) {
                 i += 1;
             }
-            if i > name_start {
+            if i > name_start && !in_slice && !(i < bytes.len() && bytes[i] == b']') {
                 out.push(Placeholder {
                     name: sql[name_start..i].to_string(),
                     start,
@@ -808,12 +812,18 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
     if let Some(adv) = try_skip_comment(sql, i) {
         return Some(adv);
     }
-    // Dollar quoting $tag$...$tag$
-    if bytes[i] == b'$' {
+    // Dollar quoting $tag$...$tag$ — the tag is empty or an identifier
+    // (`$$`, `$fn$`); `$1 + $1` is two parameters, not a `$1 + $`-quoted string.
+    if bytes[i] == b'$' && (i == 0 || !is_ident_continue(bytes[i - 1])) {
         if let Some(tag_end) = sql[i + 1..].find('$') {
             let tag = &sql[i..=i + 1 + tag_end];
-            if let Some(rel) = sql[i + tag.len()..].find(tag) {
-                return Some(tag.len() + rel + tag.len());
+            let name = &tag[1..tag.len() - 1];
+            let valid = name.is_empty()
+                || (is_ident_start(name.as_bytes()[0]) && name.bytes().all(is_ident_continue));
+            if valid {
+                if let Some(rel) = sql[i + tag.len()..].find(tag) {
+                    return Some(tag.len() + rel + tag.len());
+                }
             }
         }
     }
@@ -832,8 +842,14 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
         }
         return Some(bytes.len() - i);
     }
-    // Oracle q'[...]' style
-    if (bytes[i] == b'q' || bytes[i] == b'Q') && i + 2 < bytes.len() && bytes[i + 1] == b'\'' {
+    // Oracle q'[...]' style. The prefix is a token of its own: `ELSE'...'`,
+    // `WHEN'...'` end with an identifier character, so their literal is a plain one.
+    let word_start = i == 0 || !is_ident_continue(bytes[i - 1]);
+    if word_start
+        && (bytes[i] == b'q' || bytes[i] == b'Q')
+        && i + 2 < bytes.len()
+        && bytes[i + 1] == b'\''
+    {
         if let Some(adv) = skip_oracle_q_quote(sql, i) {
             return Some(adv);
         }
@@ -843,7 +859,11 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
         return skip_string_literal(sql, i);
     }
     // PostgreSQL E'...' (backslash escapes, so not `skip_string_literal`)
-    if (bytes[i] == b'e' || bytes[i] == b'E') && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+    if word_start
+        && (bytes[i] == b'e' || bytes[i] == b'E')
+        && i + 1 < bytes.len()
+        && bytes[i + 1] == b'\''
+    {
         return Some(skip_escape_string_literal(sql, i));
     }
     None
@@ -981,6 +1001,51 @@ mod tests {
         assert_eq!(p.placeholders.len(), 2);
         assert!(p.placeholders.iter().any(|ph| ph.name == "v"));
         assert!(p.placeholders.iter().any(|ph| ph.name == "a"));
+    }
+
+    #[test]
+    fn lexer_boundaries() {
+        // `$1 + $1 … $1 + $1`: a repeated fragment between two `$` is not a dollar
+        // quote (the swallowed text would hide FOR UPDATE / placeholders from the lexer)
+        for sql in [
+            "SELECT $1 + $1 AS a, $1 + $1 AS b FROM t FOR UPDATE",
+            "SELECT COALESCE($1, 0) AS a, COALESCE($1, 0) AS b FROM t FOR UPDATE",
+        ] {
+            assert!(has_for_update(sql), "{sql}");
+        }
+        // real dollar quotes still are
+        for sql in ["SELECT $$FOR UPDATE$$", "SELECT $fn$FOR UPDATE$fn$ AS z"] {
+            assert!(!has_for_update(sql), "{sql}");
+        }
+        let p = ParsedSql::parse(DriverKind::Pg, "SELECT $$ :a $$, :b");
+        assert_eq!(p.placeholders.len(), 1);
+        assert_eq!(p.placeholders[0].name, "b");
+        // PostgreSQL array slices are not named placeholders
+        for sql in [
+            "SELECT (ARRAY[1,2,3])[1:2]",
+            "SELECT (ARRAY[1,2,3])[:3]",
+            "SELECT (ARRAY[1,2,3])[1:]",
+            "SELECT (ARRAY[1,2,3])[1 : 2]",
+            "SELECT (ARRAY[1,2,3])[1:2][2:2]",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Pg, sql);
+            assert!(p.placeholders.is_empty(), "{sql}: {:?}", p.placeholders);
+        }
+        // a parameter after a literal glued to a keyword is still found
+        let sql = "SELECT CASE WHEN :a > 0 THEN 'y' ELSE'O''Brien' END AS c, :b::text AS d";
+        let p = ParsedSql::parse(DriverKind::Pg, sql);
+        assert_eq!(p.placeholders.len(), 2, "{:?}", p.placeholders);
+        // a backslash in that literal: still one plain literal, not an E'…' string
+        let sql = r"SELECT CASE WHEN :a > 0 THEN 'y' ELSE'C:\' END AS c, :b::text AS d";
+        let p = ParsedSql::parse(DriverKind::Pg, sql);
+        assert_eq!(p.placeholders.len(), 2, "{:?}", p.placeholders);
+        assert_eq!(
+            p.converted_sql,
+            r"SELECT CASE WHEN $1 > 0 THEN 'y' ELSE'C:\' END AS c, $2::text AS d"
+        );
+        let sql = r"SELECT CASE WHEN :a > 0 THEN 'y' ELSE q'[it's]' END AS c, :b FROM dual";
+        let p = ParsedSql::parse(DriverKind::Oci8, sql);
+        assert_eq!(p.placeholders.len(), 2, "{:?}", p.placeholders);
     }
 
     #[test]

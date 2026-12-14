@@ -23,6 +23,8 @@ pg://user:password@host:port/database
 Неизвестный или повторённый параметр — ошибка `RsDataBaseException` при `getInstance()`.
 Спецсимволы в логине/пароле кодируются percent-encoding (`@` → `%40`, `:` → `%3A`), не-ASCII — UTF-8
 (`пароль` → `%D0%BF%D0%B0%D1%80%D0%BE%D0%BB%D1%8C`). IPv6-хост — в скобках: `pg://u:p@[::1]:5432/db`.
+Значения query-параметров тоже декодируются percent-encoding (`application_name=My%20App`, `sslrootcert=/path/my%20ca.pem`).
+`sslmode=require` / `verify-ca` / `verify-full` не переходят на открытый текст, если сервер без TLS, — только `prefer`.
 
 ## getInstance() и getNewInstance()
 

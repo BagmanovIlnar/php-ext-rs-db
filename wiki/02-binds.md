@@ -25,6 +25,8 @@ $q->removeBind('limit');           // по имени ('limit' / ':limit') ил�
   `float` → FLOAT, `string` → STRING, одномерный `array` → ARRAY / COLLECTION (вложенные массивы — ошибка `bind`
   до преобразования элементов, в том числе самоссылающийся массив `$a[] = &$a`).
 - Типы: `INTEGER`, `FLOAT`, `STRING`, `BOOLEAN`, `NULL`, `CLOB`, `BLOB`, `ARRAY`, `COLLECTION`, `CURSOR`.
+  Явный `INTEGER` для строки принимает только целое число (`"42"`, `" 42 "`); `"abc"` — ошибка `bind`, а не молчаливый 0
+  (как было бы при приведении PHP).
   Имена общие для обеих СУБД, но смысл разный: `COLLECTION` и `CURSOR` — понятия Oracle (TDO, REF CURSOR);
   на PostgreSQL `COLLECTION` — то же, что `ARRAY` (TDO там нет и игнорируется), `CURSOR` — `refcursor`;
   `CLOB`/`BLOB` на PostgreSQL — просто `text`/`bytea`.

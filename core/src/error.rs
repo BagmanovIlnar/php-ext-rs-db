@@ -79,7 +79,7 @@ impl DbError {
             "08" if code != "08P01" => DbErrorKind::Connection,
             "08" => DbErrorKind::Bind, // protocol violation: bind count mismatch etc.
             "28" => DbErrorKind::Authentication,
-            "25" if code == "25P03" => DbErrorKind::Connection, // idle_in_transaction_session_timeout: FATAL, session gone
+            "25" if code == "25P03" || code == "25P04" => DbErrorKind::Connection, // idle_in_transaction_session_timeout / transaction_timeout (PG 17+): FATAL, session gone
             "25" | "3B" => DbErrorKind::Transaction,
             "40" => DbErrorKind::Transaction, // serialization, deadlock
             "55" if code == "55P03" => DbErrorKind::Transaction, // lock not available
@@ -96,10 +96,12 @@ impl DbError {
             code.as_str(),
             "40001" | "40P01" | "55P03" | "53000" | "53100" | "53200" | "57P03"
         );
-        let connection_lost = class == "08"
+        // 08P01 (protocol_violation) is an ERROR, not FATAL: the session survives it
+        // (a bind-count mismatch reported by the server) — kind Bind, not lost.
+        let connection_lost = (class == "08" && code != "08P01")
             || matches!(
                 code.as_str(),
-                "25P03" | "57P01" | "57P02" | "57P04" | "57P05"
+                "25P03" | "25P04" | "57P01" | "57P02" | "57P04" | "57P05"
             );
         let transaction_aborted = code == "25P02";
         Self {
@@ -135,9 +137,14 @@ impl DbError {
             | 1034
             | 1089
             | 1090
-            | 1092 => DbErrorKind::Connection,
+            | 1092
+            | 28 // your session has been killed
+            | 1012 // not logged on: every call after a kill / a lost session
+            | 2396 // exceeded maximum idle time
+            | -1010 // DPI-1010: not connected
+            => DbErrorKind::Connection,
             1017 | 28000..=28099 => DbErrorKind::Authentication,
-            1013 | 3006 | 54 => DbErrorKind::Timeout, // call timeout, wait timeout, NOWAIT
+            1013 | 3006 | 54 | -1067 => DbErrorKind::Timeout, // call timeout, wait timeout, NOWAIT
             60 | 1456 | 1555 | 8176 | 8177 => DbErrorKind::Transaction, // deadlock, DML in a READ ONLY transaction, snapshot, serialize
             1 | 2290..=2292 | 1400 => DbErrorKind::Constraint,
             1722 | 932 | 1438 | 1439 | 1401 | 1489 | 1822 | 1858 => DbErrorKind::TypeConversion,
@@ -160,7 +167,7 @@ impl DbError {
                 | 1092 // instance terminated, disconnection forced
                 | 1034
                 // TNS: on an established session every TNS error is the transport gone
-                | 12150..=12599
+                | 12150..=12599 | 28 | 1012 | 2396 | -1010 | -1067 // DPI-1067: call timeout exceeded — ODPI-C closes the connection
         );
         Self {
             kind,
@@ -366,6 +373,16 @@ mod tests {
             Error::Db(DbError::pg("22P02", "bad int")).kind(),
             DbErrorKind::TypeConversion
         );
+        // 08P01 does not kill the session: kind Bind, connection kept.
+        let e = Error::Db(DbError::pg("08P01", "bind message supplies 3 parameters"));
+        assert!(!e.is_connection_lost());
+        assert_eq!(e.kind(), DbErrorKind::Bind);
+        // transaction_timeout (PG 17+): FATAL like idle_in_transaction_session_timeout.
+        let e = Error::Db(DbError::pg(
+            "25P04",
+            "terminating connection due to transaction timeout",
+        ));
+        assert!(e.is_connection_lost() && e.kind() == DbErrorKind::Connection);
     }
 
     #[test]
@@ -385,6 +402,16 @@ mod tests {
         let e = Error::Db(DbError::oracle(-1080, "closed"));
         assert_eq!(e.code(), Some("DPI-1080"));
         assert!(e.is_connection_lost());
+        // Session killed / not logged on afterwards / idle time exceeded: dead
+        // sessions must never return to the pool. DPI-1010 (not connected) and
+        // DPI-1067 (call timeout: ODPI-C closes the connection) likewise.
+        for code in [28, 1012, 2396, -1010] {
+            let e = Error::Db(DbError::oracle(code, "gone"));
+            assert!(e.is_connection_lost(), "{code}");
+            assert!(e.kind() == DbErrorKind::Connection, "{code}");
+        }
+        let e = Error::Db(DbError::oracle(-1067, "call timeout exceeded"));
+        assert!(e.is_connection_lost() && e.kind() == DbErrorKind::Timeout);
         assert_eq!(
             Error::Db(DbError::oracle(1017, "pw")).kind(),
             DbErrorKind::Authentication

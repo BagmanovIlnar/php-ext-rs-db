@@ -37,6 +37,10 @@ pub struct PgConnection {
     stmt_cache: StmtCache,
     /// `access_mode=ro`: large objects open read-only, `isWritable()` is false.
     read_only: bool,
+    /// Inside `with_statement_savepoint`: a failed statement can be undone with
+    /// `ROLLBACK TO SAVEPOINT` (the statement savepoint is raw SQL, so `tx`
+    /// does not know it).
+    stmt_savepoint_open: bool,
 }
 
 struct PgLob {
@@ -165,6 +169,16 @@ impl PgConnection {
         }
 
         let sslmode = dsn.sslmode.unwrap_or(PgSslMode::Prefer);
+        // tokio-postgres negotiates by *its* ssl_mode (default Prefer: a server
+        // answering "no TLS" to the SSLRequest is accepted in plain text). Our
+        // openssl connector only verifies; the mode must be on the config too,
+        // or `require`/`verify-*` silently downgrade — password included.
+        use postgres::config::SslMode;
+        pg.ssl_mode(match sslmode {
+            PgSslMode::Disable => SslMode::Disable,
+            PgSslMode::Prefer => SslMode::Prefer,
+            PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => SslMode::Require,
+        });
         let client = match sslmode {
             PgSslMode::Disable => pg.connect(NoTls).map_err(map_connect_err(dsn))?,
             _ => {
@@ -216,6 +230,7 @@ impl PgConnection {
             tx: TransactionState::default(),
             statement_rollback: dsn.statement_rollback,
             read_only: dsn.access_mode == crate::dsn::AccessMode::ReadOnly,
+            stmt_savepoint_open: false,
             stmt_cache: StmtCache::new(cfg.stmt_cache_size),
         })
     }
@@ -224,6 +239,11 @@ impl PgConnection {
         self.close_stream();
         match self.client.simple_query("SELECT 1") {
             Ok(_) => Ok(true),
+            // 25P02: the server answered — the connection is alive, only the
+            // transaction is aborted (`statement_rollback=off`). Not a failure.
+            Err(e) if e.code() == Some(&postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                Ok(true)
+            }
             Err(e) => {
                 let msg = Error::sanitize_message(&e.to_string(), None);
                 Err(Error::Connection(msg))
@@ -259,9 +279,14 @@ impl PgConnection {
         self.close_lob();
         self.lob = None; // the server closes large-object descriptors at COMMIT
         if self.tx.physical_active() {
-            self.client
-                .batch_execute("COMMIT")
-                .map_err(map_driver_err)?;
+            // A failed COMMIT (deferred constraint, timeout) left nothing to
+            // commit on the server — it rolled the transaction back. The
+            // bookkeeping must say so, or the next statement runs as autocommit
+            // "inside" a phantom transaction and `beginTransaction()` fails (25P01).
+            self.client.batch_execute("COMMIT").map_err(|e| {
+                self.tx.ended();
+                map_driver_err(e)
+            })?;
         }
         self.tx.ended();
         Ok(())
@@ -272,9 +297,12 @@ impl PgConnection {
         self.close_lob();
         self.lob = None;
         if self.tx.physical_active() {
-            self.client
-                .batch_execute("ROLLBACK")
-                .map_err(map_driver_err)?;
+            // Same as COMMIT: after a failed ROLLBACK the connection is either
+            // dead or clean — never "transaction open".
+            self.client.batch_execute("ROLLBACK").map_err(|e| {
+                self.tx.ended();
+                map_driver_err(e)
+            })?;
         }
         self.tx.ended();
         Ok(())
@@ -775,13 +803,21 @@ impl PgConnection {
         match result {
             Ok(o) => Ok(o),
             Err(e) if allow_retry && is_stale_plan_error(&e) => {
+                // The failed statement aborted the transaction: without the
+                // statement savepoint (`statement_rollback=off`) nothing can be
+                // done inside it — the original error is the honest answer.
+                // With the savepoint: undo the statement (the savepoint survives
+                // in PostgreSQL, the enclosing RELEASE still happens), re-prepare.
+                // Dropped `Statement`s are closed server-side (tokio-postgres),
+                // so no DEALLOCATE is needed.
                 self.stmt_cache.remove(sql);
-                // A failed DEALLOCATE leaves the server state unknown: surface it
-                // (a dead connection is classified as lost and dropped by the pool).
+                if !self.stmt_savepoint_open {
+                    return Err(e);
+                }
+                let sp = quote_ident(STMT_SAVEPOINT);
                 self.client
-                    .batch_execute("DEALLOCATE ALL")
+                    .batch_execute(&format!("ROLLBACK TO SAVEPOINT {sp}"))
                     .map_err(map_driver_err)?;
-                self.stmt_cache.clear();
                 self.execute_cached(sql, binds, column_case, false)
             }
             Err(e) => Err(e),
@@ -915,7 +951,10 @@ impl PgConnection {
         // savepoint created in between (PostgreSQL semantics), desyncing the levels.
         let sql = format!("SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
         self.client.batch_execute(&sql).map_err(map_driver_err)?;
-        match f(self) {
+        self.stmt_savepoint_open = true;
+        let r = f(self);
+        self.stmt_savepoint_open = false;
+        match r {
             Ok(v) => {
                 let sql = format!("RELEASE SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
                 self.client.batch_execute(&sql).map_err(map_driver_err)?;

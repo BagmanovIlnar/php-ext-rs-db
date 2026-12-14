@@ -120,7 +120,7 @@ Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse 
 
 | INI (`rs_database_connect.`) | Default | Meaning |
 | --- | --- | --- |
-| `max_connections_per_process` | `2` | Max simultaneous connections to one DSN **inside one PHP process** (≥ 1). A ceiling, not a preallocated number: connections are opened lazily. Total for a server = `pm.max_children × this × number of distinct DSNs`. |
+| `max_connections_per_process` | `2` | Max simultaneous **persistent** connections to one DSN **inside one PHP process** (≥ 1; non-persistent connections are never pooled and not counted here). A ceiling, not a preallocated number: connections are opened lazily. Total for a server = `pm.max_children × this × number of distinct DSNs`. |
 | `pool_wait_timeout_ms` | `30000` | ZTS only: when all slots of the DSN are busy, threads wait in FIFO up to this long, then `RsDataBasePoolTimeoutException`. NTS fails immediately with `RsDataBasePoolExhaustedException` (one request at a time — waiting would deadlock). `0` = fail immediately. |
 | `idle_validate_ms` | `60000` | A slot idle longer than this is validated (`ping`) before being handed out again; a dead connection is reconnected transparently. `0` disables validation. |
 | `persistent_timeout_s` | `0` | A slot idle longer than this is closed (checked on pool access and at request shutdown). `0` = never (like `oci8.persistent_timeout=−1`). |
@@ -207,9 +207,11 @@ pg://user:password@host:port/database
 | `column_case` | both | Case of column names in result rows: `upper` (default, Oracle style) / `lower` (PostgreSQL style) / `native` (as the server returns them) |
 | `access_mode=ro` | both | Every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOBs open read-only (`isWritable() === false`, `write()` is refused) — pick the DSN per request to route primary/replica |
 
-Unknown or repeated parameters are errors; values are taken literally. Percent-encode special characters in
-user / password (`@` → `%40`, `:` → `%3A`); non-ASCII credentials must be percent-encoded UTF-8 (`пароль` → `%D0%BF...`).
-IPv6 hosts go in brackets: `pg://u:p@[::1]:5432/db`.
+Unknown or repeated parameters are errors. Values are percent-decoded like user / password (`@` → `%40`, `:` → `%3A`,
+space → `%20`: `application_name=My%20App`, `sslrootcert=/path/my%20ca.pem`); non-ASCII must be percent-encoded UTF-8
+(`пароль` → `%D0%BF...`). IPv6 hosts go in brackets: `pg://u:p@[::1]:5432/db`, `oci8://u:p@[::1]:1521/service`.
+`sslmode=require` / `verify-ca` / `verify-full` never fall back to plain text: a server without TLS is a connection
+error (only `prefer` falls back).
 
 ## Quick example
 
@@ -380,8 +382,13 @@ Details: [`docker/test/README.md`](docker/test/README.md).
 | `timestamp` | `string` `YYYY-MM-DD HH:MM:SS[.ffffff]` (server time zone, no zone); `infinity` / `-infinity` verbatim |
 | `timestamptz` | `string` `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` (always UTC, the binary format is UTC) |
 | `time` | `string` `HH:MM:SS[.ffffff]` |
+| `timetz` | `string` `HH:MM:SS[.ffffff]+HH[:MM]` |
+| `interval` | `string` in the server's text form (`1 year 2 mons 3 days 04:05:06.7`, zero is `00:00:00`) |
+| `inet` / `cidr` | `string` (`10.0.0.1/24`; `inet` without a full-length mask) |
+| enum types, domains | as their labels / base types |
+| `citext` | `string` |
 | one-dimensional arrays of the above (incl. NULL elements) | `array` (1-based, `NULL` for SQL NULL) |
-| anything else (`timetz`, `interval`, multi-dimensional arrays, composite, range, `inet`, `xml`, `bit`, hstore) | only with an explicit `::text` cast, else a `TypeConversion` error |
+| anything else (multi-dimensional arrays, composite, range, `xml`, `bit`, hstore) | only with an explicit `::text` cast, else a `TypeConversion` error |
 
 Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/DOUBLE` → `float`; `DATE`/timestamps → `string`; `CLOB`/`BLOB` → `string` (up to `lob_max_bytes`); `REF CURSOR` OUT → materialized result set; collections see Limitations.
 

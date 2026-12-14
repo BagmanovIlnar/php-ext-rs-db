@@ -252,8 +252,18 @@ pub fn acquire(dsn_str: &str, persistent: bool) -> Result<LeaseHandle, Error> {
 
     if !persistent {
         let driver = dsn.driver_kind();
-        // Connect outside the registry lock.
-        let conn = crate::driver::connect(&dsn)?;
+        // Connect outside the registry lock. Counted like pooled connects
+        // (non-persistent connections are never pooled, so no limit applies).
+        let conn = match crate::driver::connect(&dsn) {
+            Ok(c) => {
+                metrics().connects.fetch_add(1, Ordering::Relaxed);
+                c
+            }
+            Err(e) => {
+                metrics().connect_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
         return with_registry(|reg| {
             let id = reg.alloc_id();
             let mut slot =
@@ -327,7 +337,9 @@ fn acquire_persistent_zts(
         match try_take_free_persistent(&canonical_key, my_waiter) {
             Ok(TakeFree::Leased(handle)) => {
                 finish_waiter(&canonical_key, my_waiter);
-                record_wait(&started, false);
+                if my_waiter.is_some() {
+                    record_wait(&started, false); // only a real wait counts
+                }
                 return Ok(handle);
             }
             Ok(TakeFree::Retry) => {
@@ -795,8 +807,10 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
     };
 
     // Phase 3: put the connection back as Free, or drop the slot when the
-    // connection turned out unhealthy.
-    let freed_capacity = with_registry(|reg| {
+    // connection turned out unhealthy. A connection that cannot go back is
+    // returned out of the closure: it is dropped (closed — for Oracle a network
+    // call) *outside* the registry lock, like everywhere else.
+    let (freed_capacity, leftover) = with_registry(|reg| {
         for pool in reg.pools.values_mut() {
             let Some(pos) = pool.slots.iter().position(|s| s.id == lease.slot_id) else {
                 continue;
@@ -806,18 +820,20 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
                 || slot.status != SlotStatus::Busy
                 || slot.connection.is_some()
             {
-                return false; // registry moved on; `conn` is dropped (closed) here
+                return (false, Some(conn)); // registry moved on
             }
             if healthy {
                 slot.connection = Some(conn);
                 slot.mark_free();
             } else {
                 pool.slots.remove(pos);
+                return (true, Some(conn));
             }
-            return true;
+            return (true, None);
         }
-        false
+        (false, Some(conn))
     });
+    drop(leftover);
     if freed_capacity {
         notify_waiters();
     }
@@ -942,26 +958,27 @@ where
     };
 
     // Phase 3: return the connection to its slot; if the slot is gone or serves
-    // another lease, `conn` is dropped here and closed.
-    let _returned = with_registry(|reg| {
+    // another lease, `conn` is handed back and closed outside the lock.
+    let leftover = with_registry(|reg| {
         let slot = if lease.persistent {
             match reg.slot_mut(lease.slot_id) {
                 Some(slot) => slot,
-                None => return false,
+                None => return Some(conn),
             }
         } else {
             match reg.detached.get_mut(&lease.slot_id) {
                 Some(slot) => slot,
-                None => return false,
+                None => return Some(conn),
             }
         };
         if slot.lease_generation == lease.generation && slot.connection.is_none() {
             slot.connection = Some(conn);
-            true
+            None
         } else {
-            false // dropped (closed) at the end of this closure
+            Some(conn)
         }
     });
+    drop(leftover);
     Ok(result)
 }
 
@@ -1308,5 +1325,168 @@ mod tests {
         };
         let r = with_connection(&lease, |c| c.ping());
         assert!(r.is_err());
+    }
+
+    // ---- a connection is never dropped under the registry lock ----
+    use crate::driver::{DatabaseDriver, ExecuteOutcome};
+    use crate::tx::TxSnapshot;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Condvar, Mutex as StdMutex};
+    use std::time::Duration;
+
+    /// A driver whose drop blocks until the test releases it. A connection
+    /// dropped under the registry lock would keep every other thread out of
+    /// `with_registry` for as long as the (network) close takes.
+    struct BlockingDrop {
+        dropping: mpsc::Sender<()>,
+        go: Arc<(StdMutex<bool>, Condvar)>,
+        unhealthy: bool,
+    }
+
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            let _ = self.dropping.send(());
+            let (lock, cvar) = &*self.go;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+    }
+
+    impl DatabaseDriver for BlockingDrop {
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::Pg
+        }
+        fn ping(&mut self) -> Result<bool, Error> {
+            Ok(true)
+        }
+        fn begin(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn commit(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn rollback(&mut self) -> Result<(), Error> {
+            if self.unhealthy {
+                Err(Error::Driver("rollback failed".into()))
+            } else {
+                Ok(())
+            }
+        }
+        fn savepoint(&mut self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn release_savepoint(&mut self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn rollback_to_savepoint(&mut self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn named_savepoint(&mut self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn tx_state(&self) -> TxSnapshot {
+            TxSnapshot::default()
+        }
+        fn execute_simple(&mut self, _: &str) -> Result<ExecuteOutcome, Error> {
+            unimplemented!()
+        }
+        fn prepare_execute_specs(
+            &mut self,
+            _: &str,
+            _: &[crate::bind_value::BindSpec],
+            _: crate::dsn::ColumnCase,
+        ) -> Result<ExecuteOutcome, Error> {
+            unimplemented!()
+        }
+        fn discard_session(&mut self, _: SessionResetMode) -> Result<(), Error> {
+            Ok(())
+        }
+        fn close(self: Box<Self>) {}
+    }
+
+    /// A persistent slot holding a blocking-drop connection, leased.
+    type DropGate = Arc<(StdMutex<bool>, Condvar)>;
+
+    fn leased_blocking_slot(unhealthy: bool) -> (LeaseHandle, mpsc::Receiver<()>, DropGate) {
+        shutdown_all();
+        let dsn = Dsn::parse("pg://u:p@127.0.0.1:1/drop_lock").unwrap();
+        let key = dsn.canonical_key();
+        let slot_id = reserve_persistent_slot(&key, "m", &dsn, None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let go = Arc::new((StdMutex::new(false), Condvar::new()));
+        with_registry(|reg| {
+            reg.slot_mut(slot_id).unwrap().connection = Some(Box::new(BlockingDrop {
+                dropping: tx,
+                go: go.clone(),
+                unhealthy,
+            }));
+        });
+        let lease = with_registry(|reg| {
+            let slot = reg.slot_mut(slot_id).unwrap();
+            slot.touch_busy(); // reserved → leased
+            LeaseHandle {
+                slot_id,
+                generation: slot.lease_generation,
+                persistent: true,
+                canonical_key: key.clone(),
+                masked_address: "m".into(),
+                driver: DriverKind::Pg,
+            }
+        });
+        (lease, rx, go)
+    }
+
+    /// While the drop is blocked, the registry lock must be free.
+    fn assert_registry_free(go: &DropGate) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let n = connection_snapshots().len();
+            let _ = tx.send(n);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a connection is dropped while the registry lock is held"
+        );
+        let (lock, cvar) = &**go;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    #[test]
+    fn with_connection_drops_a_moved_on_connection_outside_the_lock() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let (lease, dropping, go) = leased_blocking_slot(false);
+        let l2 = lease.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = with_connection(&l2, |c| {
+                // The registry "moves on" while the operation runs.
+                with_registry(|reg| reg.slot_mut(l2.slot_id).unwrap().lease_generation += 1);
+                c.ping()
+            });
+            let _ = done_tx.send(r.is_ok());
+        });
+        dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_registry_free(&go);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        waiter_teardown();
+    }
+
+    #[test]
+    fn release_persistent_drops_an_unhealthy_connection_outside_the_lock() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let (lease, dropping, go) = leased_blocking_slot(true);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            release_persistent(lease, false);
+            let _ = done_tx.send(());
+        });
+        dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_registry_free(&go);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(metrics().rollbacks_failed.load(Ordering::Relaxed) > 0);
+        waiter_teardown();
     }
 }

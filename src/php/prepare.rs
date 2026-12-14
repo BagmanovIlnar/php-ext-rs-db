@@ -654,6 +654,7 @@ impl RsDataBasePrepare {
         self.affected = 0;
         self.error_code = None;
         self.error_message = None;
+        self.last_error = None; // getErrorInfo() reports this execution only
 
         let resolved = self.resolve_binds()?;
         if stream_batch.is_some()

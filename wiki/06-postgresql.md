@@ -16,7 +16,11 @@
 | `timestamptz` | `string` `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` — всегда UTC (бинарный формат UTC) |
 | `time` | `string` `HH:MM:SS[.ffffff]` |
 | одномерный массив любого из перечисленных (включая элементы `NULL`) | `array` с индексами **с 1**, `NULL` для SQL `NULL` |
-| всё остальное (`timetz`, `interval`, многомерные массивы, composite, range, `inet`, `xml`, `bit`, hstore) | только с явным `::text` в SQL, иначе ошибка `kind = type_conversion` |
+| `timetz` | `string` `HH:MM:SS[.ffffff]+HH[:MM]` |
+| `interval` | `string` в текстовом виде сервера (`1 year 2 mons 3 days 04:05:06.7`, ноль — `00:00:00`) |
+| `inet` / `cidr` | `string` (`10.0.0.1/24`; `inet` без маски полной длины) |
+| enum-типы, домены, `citext` | как метки / базовые типы / `string` |
+| всё остальное (многомерные массивы, composite, range, `xml`, `bit`, hstore) | только с явным `::text` в SQL, иначе ошибка `kind = type_conversion` |
 
 ```php
 $q = $db->prepare('SELECT id, name, price, active, tags, created FROM rsdb_web_demo WHERE id = :id');

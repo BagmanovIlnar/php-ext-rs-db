@@ -136,7 +136,7 @@ impl OracleConnection {
             // dedicated session.
             service.push_str(":POOLED");
         }
-        let mut connect_string = format!("{}{}:{}/{}", protocol, dsn.host, dsn.port, service);
+        let mut connect_string = easy_connect_string(protocol, &dsn.host, dsn.port, &service);
         if let Some(idle) = dsn.keepalive_s {
             // EXPIRE_TIME is minutes; round up, minimum 1.
             let minutes = idle.div_ceil(60).max(1);
@@ -207,7 +207,12 @@ impl OracleConnection {
         // both end with it (the PHP objects get "no longer active" on the next call).
         self.close_stream();
         self.close_lob();
-        self.conn.commit().map_err(map_err)?;
+        // A failed COMMIT (deferred constraint, cancelled call, lost session)
+        // leaves no transaction to continue: ended either way.
+        self.conn.commit().map_err(|e| {
+            self.tx.ended();
+            map_err(e)
+        })?;
         self.tx.ended();
         Ok(())
     }
@@ -215,7 +220,10 @@ impl OracleConnection {
     pub fn rollback(&mut self) -> Result<(), Error> {
         self.close_stream();
         self.close_lob();
-        self.conn.rollback().map_err(map_err)?;
+        self.conn.rollback().map_err(|e| {
+            self.tx.ended();
+            map_err(e)
+        })?;
         self.tx.ended();
         Ok(())
     }
@@ -733,14 +741,33 @@ impl OracleConnection {
         // may come from the DSN `call_timeout_ms`).
         let saved = self.conn.call_timeout().unwrap_or(None);
         let _ = self.conn.set_call_timeout(Some(Duration::from_secs(5)));
-        let r = self.execute_simple("BEGIN DBMS_SESSION.RESET_PACKAGE; END;");
+        // Not through `execute_simple`: with `access_mode=ro` that would open the
+        // next transaction with `SET TRANSACTION READ ONLY` first, and the
+        // bookkeeping below would end what the server still holds open — the next
+        // lease's `SET TRANSACTION` then fails with ORA-01453. The block does no
+        // DML, so it runs in autocommit and starts no transaction.
+        let r = self
+            .conn
+            .execute("BEGIN DBMS_SESSION.RESET_PACKAGE; END;", &[])
+            .map(|_| ())
+            .map_err(map_err);
         let _ = self.conn.set_call_timeout(saved);
         self.tx.ended();
-        r.map(|_| ())
+        r
     }
 
     pub fn close(self) {
         let _ = self.conn.close();
+    }
+}
+
+/// Easy Connect `host:port/service`; an IPv6 literal host is bracketed
+/// (`//\[::1\]:1521/service` — without brackets OCI reads `::1:1521/service` as a host name).
+fn easy_connect_string(protocol: &str, host: &str, port: u16, service: &str) -> String {
+    if host.contains(':') {
+        format!("{protocol}[{host}]:{port}/{service}")
+    } else {
+        format!("{protocol}{host}:{port}/{service}")
     }
 }
 
@@ -762,6 +789,11 @@ fn out_varchar2_size(size: i64) -> u32 {
 
 fn map_err(e: oracle::Error) -> Error {
     let msg = Error::sanitize_message(&e.to_string(), None);
+    // ODPI-C errors (DPI-nnnn) carry code 0 in `db_error()`: the number is in
+    // the message, and the classification needs it (DPI-1080 = connection closed).
+    if let Some(code) = e.dpi_code() {
+        return Error::Db(DbError::oracle(-code, e.to_string()));
+    }
     match e.db_error() {
         Some(db) => Error::Db(DbError::oracle(db.code(), db.message().to_string())),
         None => Error::Driver(msg),

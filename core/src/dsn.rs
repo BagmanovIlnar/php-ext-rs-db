@@ -455,6 +455,9 @@ fn parse_query_params(
         if key.is_empty() {
             return Err(Error::Dsn("empty query parameter name".into()));
         }
+        // Values are percent-decoded like user / password: an application name
+        // with a space, a certificate path, a service name with `@`.
+        let value = &percent_decode(value)?;
         let key_lc = key.to_ascii_lowercase();
         if seen.contains(&key_lc) {
             // Ambiguous: which value wins? Reject instead of guessing (bug.md §3).
@@ -650,6 +653,17 @@ mod tests {
         let d = Dsn::parse("pg://user%40x:pa%3Ass@host:5432/db").unwrap();
         assert_eq!(d.user, "user@x");
         assert_eq!(d.password, "pa:ss");
+    }
+
+    #[test]
+    fn query_values_are_percent_decoded() {
+        let d = Dsn::parse(
+            "pg://u:p@h:5432/db?application_name=My%20App%20%C3%A9&sslrootcert=/etc/ssl/my%20ca.pem",
+        )
+        .unwrap();
+        assert_eq!(d.application_name.as_deref(), Some("My App é"));
+        assert_eq!(d.sslrootcert.as_deref(), Some("/etc/ssl/my ca.pem"));
+        assert!(Dsn::parse("pg://u:p@h/db?application_name=100%").is_err());
     }
 
     #[test]

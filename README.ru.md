@@ -120,7 +120,7 @@ cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + весь на�
 
 | INI (`rs_database_connect.`) | По умолчанию | Значение |
 | --- | --- | --- |
-| `max_connections_per_process` | `2` | Максимум одновременных соединений к одному DSN **в одном процессе PHP** (≥ 1). Это потолок, а не заранее открытые соединения: они открываются лениво. Итог на сервер = `pm.max_children × это значение × число разных DSN`. |
+| `max_connections_per_process` | `2` | Максимум одновременных **persistent**-соединений к одному DSN **в одном процессе PHP** (≥ 1; непостоянные соединения не пулируются и здесь не учитываются). Это потолок, а не заранее открытые соединения: они открываются лениво. Итог на сервер = `pm.max_children × это значение × число разных DSN`. |
 | `pool_wait_timeout_ms` | `30000` | Только ZTS: когда все слоты DSN заняты, потоки ждут в FIFO не дольше этого, затем `RsDataBasePoolTimeoutException`. NTS падает сразу с `RsDataBasePoolExhaustedException` (один запрос за раз — ожидание привело бы к deadlock). `0` = падать сразу. |
 | `idle_validate_ms` | `60000` | Слот, простаивавший дольше, перед выдачей проверяется (`ping`); мёртвое соединение переподключается прозрачно. `0` — без проверки. |
 | `persistent_timeout_s` | `0` | Слот, простаивавший дольше, закрывается (проверяется при обращении к пулу и при завершении запроса). `0` = никогда (как `oci8.persistent_timeout=-1`). |
@@ -207,8 +207,11 @@ pg://user:password@host:port/database
 | `column_case` | оба | Регистр имён колонок в строках результата: `upper` (по умолчанию, как в Oracle) / `lower` (как в PostgreSQL) / `native` (как возвращает сервер) |
 | `access_mode=ro` | оба | Все транзакции на соединении — только чтение: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOB открываются только на чтение (`isWritable() === false`, `write()` отклоняется); выбирая DSN per request, можно маршрутизировать мастер/реплику |
 
-Неизвестные или повторяющиеся параметры — ошибка; значения берутся буквально. Спецсимволы в пользователе / пароле
-кодируются percent-encoding (`@` → `%40`, `:` → `%3A`); не-ASCII учётные данные — UTF-8 в percent-encoding (`пароль` → `%D0%BF...`).
+Неизвестные или повторяющиеся параметры — ошибка. Значения параметров декодируются percent-encoding, как пользователь / пароль
+(`@` → `%40`, `:` → `%3A`, пробел → `%20`: `application_name=My%20App`, `sslrootcert=/path/my%20ca.pem`); не-ASCII — UTF-8 в percent-encoding
+(`пароль` → `%D0%BF...`). IPv6-хост — в скобках: `pg://u:p@[::1]:5432/db`, `oci8://u:p@[::1]:1521/service`.
+`sslmode=require` / `verify-ca` / `verify-full` никогда не переходят на открытый текст: сервер без TLS — ошибка соединения
+(откатывается на открытый текст только `prefer`).
 IPv6-хост — в скобках: `pg://u:p@[::1]:5432/db`.
 
 ## Быстрый пример
@@ -382,8 +385,13 @@ cargo test --workspace --all-features        # unit + устойчивость (
 | `timestamp` | `string` `YYYY-MM-DD HH:MM:SS[.ffffff]` (часовой пояс сервера, без зоны); `infinity` / `-infinity` как есть |
 | `timestamptz` | `string` `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` (всегда UTC: бинарный формат — UTC) |
 | `time` | `string` `HH:MM:SS[.ffffff]` |
+| `timetz` | `string` `HH:MM:SS[.ffffff]+HH[:MM]` |
+| `interval` | `string` в текстовом виде сервера (`1 year 2 mons 3 days 04:05:06.7`, ноль — `00:00:00`) |
+| `inet` / `cidr` | `string` (`10.0.0.1/24`; `inet` без маски полной длины) |
+| enum-типы, домены | как метки / базовые типы |
+| `citext` | `string` |
 | одномерные массивы перечисленного (включая элементы NULL) | `array` (с 1, `NULL` для SQL NULL) |
-| всё остальное (`timetz`, `interval`, многомерные массивы, composite, range, `inet`, `xml`, `bit`, hstore) | только с явным приведением `::text`, иначе ошибка `TypeConversion` |
+| всё остальное (многомерные массивы, composite, range, `xml`, `bit`, hstore) | только с явным приведением `::text`, иначе ошибка `TypeConversion` |
 
 Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно); `BINARY_FLOAT/DOUBLE` → `float`; `DATE`/timestamps → `string`; `CLOB`/`BLOB` → `string` (до `lob_max_bytes`); OUT `REF CURSOR` → материализованный результат; коллекции — см. Ограничения.
 

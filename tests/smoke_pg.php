@@ -674,6 +674,125 @@ must_true($mixed === ['AAAAA', 'BBBBB', 10, 20, 'AAAAA', 'BBBBBBBBBBBBBBB'], 'tw
 $a->close();
 $b->close();
 
+// ---- audit round 13 ----
+// sslmode=require/verify-* never connects in plain text (tokio-postgres's own default is Prefer)
+$sslOn = q1($db, 'SHOW ssl') === 'on';
+$tlsState = null;
+$tlsErr = null;
+try {
+    $t = RsDataBaseConnect::getNewInstance(preg_replace('/\?.*/', '', $dsn) . '?sslmode=require', false);
+    $tlsState = q1($t, 'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()');
+    $t->close();
+} catch (RsDataBaseConnectionException $e) {
+    $tlsErr = $e->getMessage();
+}
+must_true($sslOn ? $tlsState === true : $tlsErr !== null, 'sslmode=require: ssl=' . var_export($sslOn, true) . ' state=' . var_export($tlsState, true) . ' err=' . var_export($tlsErr, true));
+
+// a failed COMMIT (deferred constraint) ends the transaction: no phantom level, next BEGIN works
+$c = RsDataBaseConnect::getNewInstance($dsn, false);
+$c->beginTransaction();
+$c->prepare('CREATE TABLE IF NOT EXISTS smoke_dc (id int PRIMARY KEY, ref int REFERENCES smoke_dc DEFERRABLE INITIALLY DEFERRED)')->execute();
+$c->commit();
+$c->beginTransaction();
+$c->prepare('INSERT INTO smoke_dc VALUES (1, 2)')->execute();
+$commitFailed = false;
+try {
+    $c->commit();
+} catch (RsDataBaseException $e) {
+    $commitFailed = ($c->getErrorInfo()['code'] ?? null) === '23503';
+}
+must_true($commitFailed && $c->getTransactionLevel() === 0 && !$c->inTransaction(), 'a failed COMMIT ends the transaction: level=' . $c->getTransactionLevel() . ' err=' . var_export($c->getErrorInfo(), true));
+$c->beginTransaction();
+$c->rollBack();
+$c->close();
+
+// ping() inside an aborted transaction (statement_rollback=off): the server answered, the connection is alive
+$p = RsDataBaseConnect::getNewInstance($dsn . (str_contains($dsn, '?') ? '&' : '?') . 'statement_rollback=off', false);
+$p->beginTransaction();
+$bad = $p->prepare('SELECT * FROM smoke_no_such_table_13');
+$bad->execute();
+$aborted = $p->prepare('SELECT 1');
+$aborted->execute();
+must_true(($aborted->getErrorInfo()['transaction_aborted'] ?? false) === true && $p->ping() === true, 'ping() inside an aborted transaction is true (statement: ' . var_export($aborted->getErrorInfo(), true) . ', ping: ' . var_export($p->ping(), true) . ')');
+$p->rollBack();
+must_true((int) q1($p, 'SELECT 1') === 1, 'after the aborted transaction: rollback + SELECT');
+$p->close();
+
+// getErrorInfo() of a statement reports the last execution, not an older failure
+$s = $db->prepare("INSERT INTO smoke_uniq VALUES ('a')");
+must_true($s->execute() === false && $s->getErrorInfo()['code'] === '23505', 'duplicate fails');
+$db->prepare('DELETE FROM smoke_uniq')->execute();
+must_true($s->execute() === true && $s->getErrorInfo() === null && $s->getErrorCode() === null, 'a successful execution clears the stale error: ' . var_export($s->getErrorInfo(), true));
+
+// a stale cached plan is re-prepared and the statement succeeds (statement savepoint kept)
+$r = RsDataBaseConnect::getNewInstance($dsn, false);
+$r->beginTransaction();
+$sp = $r->prepare('SELECT * FROM smoke_ret');
+$sp->execute();
+$sp->free();
+$r->prepare('ALTER TABLE smoke_ret ADD COLUMN c13 int')->execute();
+$sp2 = $r->prepare('SELECT * FROM smoke_ret');
+must_true($sp2->execute() && $sp2->getColumnCount() === 4, 'stale plan retried: ' . var_export($sp2->getErrorInfo(), true));
+$sp2->free();
+$r->rollBack();
+$r->close();
+
+// lexer boundaries: array slices, a literal glued to ELSE, percent-encoded DSN values
+must_true(q1($db, 'SELECT (ARRAY[10,20,30])[2:3]::text AS s') === '{20,30}', 'array slice is not a named placeholder');
+$lb = $db->prepare("SELECT CASE WHEN :a > 0 THEN 'y' ELSE'O''Brien' END AS c, :b AS d");
+$lb->bindValue('a', 1)->bindValue('b', 'x');
+must_true($lb->execute() && $lb->fetchRow() === ['C' => 'y', 'D' => 'x'], 'literal glued to ELSE keeps the placeholders: ' . var_export($lb->getErrorInfo(), true));
+$lb2 = $db->prepare("SELECT CASE WHEN :a > 0 THEN 'y' ELSE'C:\' END AS c, :b AS d");
+$lb2->bindValue('a', 1)->bindValue('b', 'x');
+must_true($lb2->execute() && $lb2->fetchRow() === ['C' => 'y', 'D' => 'x'], 'literal with a backslash glued to ELSE: ' . var_export($lb2->getErrorInfo(), true));
+$pa = RsDataBaseConnect::getNewInstance(preg_replace('/\?.*/', '', $dsn) . '?application_name=My%20App', false);
+must_true(q1($pa, 'SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()') === 'My App', 'query parameter values are percent-decoded');
+$pa->close();
+
+// explicit `integer` type: a numeric string binds, anything else is refused (PHP would cast "abc" to 0)
+$iv = '42 ';
+$ib = $db->prepare('SELECT :v AS v')->bind('v', $iv, -1, 'integer');
+must_true($ib->execute() && (int) $ib->fetchRow()['V'] === 42, 'numeric string as integer');
+$iv = 'abc';
+$ib = $db->prepare('SELECT :v AS v')->bind('v', $iv, -1, 'integer');
+$refused = false;
+try {
+    $ib->execute();
+} catch (RsDataBaseException $e) {
+    $refused = true;
+}
+must_true($refused, '"abc" is refused for the integer type');
+
+// result types decoded from the binary wire format (enum, domain, interval, timetz, inet, citext)
+$t = RsDataBaseConnect::getNewInstance($dsn, false);
+$t->beginTransaction();
+$t->prepare('DROP TYPE IF EXISTS smoke_mood')->execute();
+$t->prepare("CREATE TYPE smoke_mood AS ENUM ('sad','ok','happy')")->execute();
+$t->prepare('DROP DOMAIN IF EXISTS smoke_posint')->execute();
+$t->prepare('CREATE DOMAIN smoke_posint AS int CHECK (VALUE > 0)')->execute();
+$citext = true;
+try {
+    $t->prepare('CREATE EXTENSION IF NOT EXISTS citext')->execute();
+} catch (RsDataBaseException $e) {
+    $citext = false;
+}
+$t->commit();
+$ct = $t->prepare("SELECT 'ok'::smoke_mood AS mood, 5::smoke_posint AS pos, '1 day 02:00:00'::interval AS iv, '12:00+03'::timetz AS tz, '10.0.0.1/24'::inet AS ip, '1 year 2 mons 3 days 04:05:06.7'::interval AS iv2, '-00:00:02.5'::interval AS iv3, '2001:db8::1'::inet AS ip6" . ($citext ? ", 'A'::citext AS ci" : ''));
+must_true($ct->execute(), 'typed select: ' . var_export($ct->getErrorInfo(), true));
+$row = $ct->fetchRow();
+$expect = ['MOOD' => 'ok', 'POS' => 5, 'IV' => '1 day 02:00:00', 'TZ' => '12:00:00+03', 'IP' => '10.0.0.1/24', 'IV2' => '1 year 2 mons 3 days 04:05:06.7', 'IV3' => '-00:00:02.5', 'IP6' => '2001:db8::1'] + ($citext ? ['CI' => 'A'] : []);
+must_true($row === $expect, 'binary decoding of enum/domain/interval/timetz/inet/citext: ' . var_export($row, true));
+$serverText = q1($t, "SELECT '3 mons -2 days 25:00:00.123456'::interval::text");
+$it = $t->prepare("SELECT '3 mons -2 days 25:00:00.123456'::interval AS i");
+$it->execute();
+must_true($it->fetchRow()['I'] === $serverText && $serverText === '3 mons -2 days +25:00:00.123456', 'interval text matches the server: ' . var_export([$it->getErrorInfo(), $serverText], true));
+foreach (['-1 year 2 mons', '-1 days +02:00:00', '1 day -02:00:00', '-3 mons +2 days 25:00:00', '2 years -365 days'] as $lit) {
+    $ix = $t->prepare("SELECT interval '$lit' AS i");
+    $ix->execute();
+    must_true($ix->fetchRow()['I'] === q1($t, "SELECT interval '$lit'::text"), "interval '$lit' text matches the server: " . var_export($ix->getErrorInfo(), true));
+}
+$t->close();
+
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();
 must_true($stats['queries'] >= 200, 'queries=' . $stats['queries']);

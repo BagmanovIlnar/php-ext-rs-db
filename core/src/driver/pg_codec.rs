@@ -189,6 +189,12 @@ fn utf8(col: &str, ty: &Type, raw: &[u8]) -> Result<String, Error> {
 
 fn decode_scalar(col: &str, ty: &Type, raw: &[u8]) -> Result<DbValue, Error> {
     let t = ty;
+    match t.kind() {
+        // An enum travels as its label (text); a domain as its base type.
+        postgres::types::Kind::Enum(_) => return Ok(DbValue::String(utf8(col, t, raw)?)),
+        postgres::types::Kind::Domain(base) => return decode_scalar(col, base, raw),
+        _ => {}
+    }
     if *t == Type::BOOL {
         Ok(DbValue::Boolean(raw.first().copied().unwrap_or(0) != 0))
     } else if *t == Type::INT2 {
@@ -265,6 +271,64 @@ fn decode_scalar(col: &str, ty: &Type, raw: &[u8]) -> Result<DbValue, Error> {
         Ok(DbValue::String(s))
     } else if *t == Type::TIME {
         Ok(DbValue::String(format_time(be_i64(col, t, raw)?)))
+    } else if *t == Type::TIMETZ {
+        // TimeTzADT: i64 local microseconds since midnight, i32 zone in seconds
+        // (positive west of UTC): `12:00+03` is stored as 12:00 with zone -10800.
+        if raw.len() != 12 {
+            return Err(bad(col, t, "bad length"));
+        }
+        let us = be_i64(col, t, &raw[..8])?;
+        let zone = be_i32(col, t, &raw[8..])?;
+        let east = -zone;
+        let mut s = format_time(us);
+        let _ = write!(
+            s,
+            "{}{:02}{}",
+            if east < 0 { "-" } else { "+" },
+            east.abs() / 3600,
+            if east.abs() % 3600 == 0 {
+                String::new()
+            } else {
+                format!(":{:02}", (east.abs() % 3600) / 60)
+            }
+        );
+        Ok(DbValue::String(s))
+    } else if *t == Type::INTERVAL {
+        // IntervalADT: i64 time (microseconds), i32 days, i32 months.
+        if raw.len() != 16 {
+            return Err(bad(col, t, "bad length"));
+        }
+        let time = be_i64(col, t, &raw[..8])?;
+        let days = be_i32(col, t, &raw[8..12])?;
+        let months = be_i32(col, t, &raw[12..])?;
+        Ok(DbValue::String(format_interval(months, days, time)))
+    } else if *t == Type::INET || *t == Type::CIDR {
+        // Wire layout (verified against COPY … FORMAT binary): family byte, mask
+        // bits byte, is_cidr byte, address length byte (4 or 16), then the address.
+        if raw.len() < 4 || raw.len() != 4 + raw[3] as usize {
+            return Err(bad(col, t, "bad length"));
+        }
+        let bits = raw[1];
+        let addr = match &raw[4..] {
+            a if a.len() == 4 => {
+                std::net::IpAddr::from(std::net::Ipv4Addr::new(a[0], a[1], a[2], a[3]))
+            }
+            a if a.len() == 16 => {
+                let o: [u8; 16] = a.try_into().unwrap();
+                std::net::IpAddr::from(std::net::Ipv6Addr::from(o))
+            }
+            _ => return Err(bad(col, t, "bad address length")),
+        };
+        let max_bits = if addr.is_ipv4() { 32 } else { 128 };
+        // `inet` omits a full-length mask, `cidr` always prints it.
+        if *t == Type::INET && bits == max_bits {
+            Ok(DbValue::String(addr.to_string()))
+        } else {
+            Ok(DbValue::String(format!("{addr}/{bits}")))
+        }
+    } else if t.name() == "citext" {
+        // Extension type with a cluster-specific OID: text on the wire.
+        Ok(DbValue::String(utf8(col, t, raw)?))
     } else {
         Err(bad(
             col,
@@ -272,6 +336,60 @@ fn decode_scalar(col: &str, ty: &Type, raw: &[u8]) -> Result<DbValue, Error> {
             "unsupported type; cast it in SQL (e.g. `col::text`)",
         ))
     }
+}
+
+/// PostgreSQL `interval` text output (`IntervalStyle = postgres`, verified
+/// against the server): years and months with different signs are printed as
+/// total months (`-1 year 2 mons` → `-10 mons`); the singular is only for exactly 1
+/// (`-1 days`); a positive part after a negative one gets an explicit `+`
+/// (`-1 days +02:00:00`, `-1 mons +2 days`); a zero time is omitted unless the
+/// interval is zero (`00:00:00`).
+fn format_interval(months: i32, days: i32, mut us: i64) -> String {
+    let plural = |n: i32, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let years = months / 12;
+    let mons = months % 12;
+    let mut parts: Vec<String> = Vec::new();
+    if years != 0 && mons != 0 && (years < 0) != (mons < 0) {
+        parts.push(plural(months, "mon"));
+    } else {
+        if years != 0 {
+            parts.push(plural(years, "year"));
+        }
+        if mons != 0 {
+            parts.push(plural(mons, "mon"));
+        }
+    }
+    if days != 0 {
+        parts.push(if days > 0 && months < 0 {
+            format!("+{}", plural(days, "day"))
+        } else {
+            plural(days, "day")
+        });
+    }
+    let sign = if us < 0 {
+        "-"
+    } else if us > 0 && (days < 0 || (days == 0 && months < 0)) {
+        "+"
+    } else {
+        ""
+    };
+    us = us.abs();
+    let mut time = format!(
+        "{}{:02}:{:02}:{:02}",
+        sign,
+        us / 3_600_000_000,
+        (us / 60_000_000) % 60,
+        (us / 1_000_000) % 60
+    );
+    let frac = us % 1_000_000;
+    if frac != 0 {
+        let _ = write!(time, ".{}", format!("{frac:06}").trim_end_matches('0'));
+    }
+    // The time is printed when non-zero, or as the whole value of a zero interval.
+    if us != 0 || parts.is_empty() {
+        parts.push(time);
+    }
+    parts.join(" ")
 }
 
 /// Days since 2000-01-01 → `YYYY-MM-DD` (proleptic Gregorian).
@@ -548,6 +666,97 @@ mod tests {
             decode_array("a", &Type::INT4_ARRAY, &elem, &raw),
             Ok(DbValue::Array(v)) if v.is_empty()
         ));
+    }
+
+    #[test]
+    fn enum_domain_timetz_interval_inet_citext_decode() {
+        use postgres::types::Kind;
+        let mood = Type::new(
+            "mood".into(),
+            20224,
+            Kind::Enum(vec!["sad".into(), "ok".into()]),
+            "public".into(),
+        );
+        assert_eq!(
+            decode_cell("m", &mood, b"ok").unwrap(),
+            DbValue::String("ok".into())
+        );
+        let dom = Type::new(
+            "posint".into(),
+            20225,
+            Kind::Domain(Type::INT4),
+            "public".into(),
+        );
+        assert_eq!(
+            decode_cell("d", &dom, &42i32.to_be_bytes()).unwrap(),
+            DbValue::Integer(42)
+        );
+        // Byte strings copied from `COPY (SELECT …) TO STDOUT (FORMAT binary)`.
+        let tz: [u8; 12] = [
+            0, 0, 0, 0x0a, 0x0e, 0xeb, 0xb0, 0x00, 0xff, 0xff, 0xd5, 0xd0,
+        ];
+        assert_eq!(
+            decode_cell("t", &Type::TIMETZ, &tz).unwrap(),
+            DbValue::String("12:00:00+03".into())
+        );
+        let iv = |time: i64, days: i32, months: i32| -> Vec<u8> {
+            let mut v = time.to_be_bytes().to_vec();
+            v.extend_from_slice(&days.to_be_bytes());
+            v.extend_from_slice(&months.to_be_bytes());
+            v
+        };
+        for (raw, text) in [
+            (iv(7_200_000_000, 1, 0), "1 day 02:00:00"),
+            (iv(14_706_700_000, 3, 14), "1 year 2 mons 3 days 04:05:06.7"),
+            (iv(-2_500_000, 0, 0), "-00:00:02.5"),
+            (iv(0, -365, 24), "2 years -365 days"),
+            (iv(0, 0, 0), "00:00:00"),
+            // sign rules (all compared with `SELECT …::interval::text`)
+            (iv(10_800_000_000, 2, -1), "-1 mons +2 days 03:00:00"),
+            (iv(90_000_000_000, -2, 3), "3 mons -2 days +25:00:00"),
+            (iv(10_800_000_000, 0, -12), "-1 years +03:00:00"),
+            (iv(0, 0, -10), "-10 mons"),
+            (iv(0, 0, 10), "10 mons"),
+            (iv(7_200_000_000, -1, 0), "-1 days +02:00:00"),
+        ] {
+            assert_eq!(
+                decode_cell("i", &Type::INTERVAL, &raw).unwrap(),
+                DbValue::String(text.into()),
+                "{text}"
+            );
+        }
+        assert!(decode_cell("i", &Type::INTERVAL, &iv(0, 0, 0)[..15]).is_err());
+        let inet = |hdr: [u8; 4], addr: &[u8]| -> Vec<u8> {
+            let mut v = hdr.to_vec();
+            v.extend_from_slice(addr);
+            v
+        };
+        assert_eq!(
+            decode_cell("n", &Type::INET, &inet([2, 24, 0, 4], &[10, 0, 0, 1])).unwrap(),
+            DbValue::String("10.0.0.1/24".into())
+        );
+        assert_eq!(
+            decode_cell(
+                "n",
+                &Type::INET,
+                &inet(
+                    [3, 128, 0, 16],
+                    &[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                )
+            )
+            .unwrap(),
+            DbValue::String("2001:db8::1".into()) // full mask omitted for inet
+        );
+        assert_eq!(
+            decode_cell("n", &Type::CIDR, &inet([2, 24, 1, 4], &[192, 168, 0, 0])).unwrap(),
+            DbValue::String("192.168.0.0/24".into())
+        );
+        assert!(decode_cell("n", &Type::INET, &inet([2, 24, 0, 4], &[10, 0, 0])).is_err());
+        let citext = Type::new("citext".into(), 20235, Kind::Simple, "public".into());
+        assert_eq!(
+            decode_cell("c", &citext, "École".as_bytes()).unwrap(),
+            DbValue::String("École".into())
+        );
     }
 
     #[test]
