@@ -32,6 +32,9 @@ fi
 install -m 0755 "$ARTIFACT" "${EXT_DIR}/rs_database_connect.so"
 
 INI_DIR="$("$PHP_CONFIG" --ini-dir 2>/dev/null || true)"
+if [[ -z "${INI_DIR}" || ! -d "${INI_DIR}" ]]; then
+  echo "warning: php-config --ini-dir gave no directory; add 'extension=rs_database_connect' to php.ini yourself" >&2
+fi
 if [[ -n "${INI_DIR}" && -d "${INI_DIR}" ]]; then
   cat > "${INI_DIR}/rs_database_connect.ini" <<'EOF'
 extension=rs_database_connect
@@ -52,5 +55,12 @@ EOF
   echo "Wrote ${INI_DIR}/rs_database_connect.ini"
 fi
 
-echo "Installed ${EXT_DIR}/rs_database_connect.so"
-php -m | grep -i rs_database_connect || true
+# The PHP that belongs to the php-config in use — not whatever `php` is first in PATH.
+PHP_BIN="$(dirname "$(command -v "$PHP_CONFIG")")/php"
+[[ -x "$PHP_BIN" ]] || PHP_BIN="php"
+if "$PHP_BIN" -r 'exit(extension_loaded("rs_database_connect") ? 0 : 1);'; then
+  echo "Installed rs_database_connect for PHP $("$PHP_BIN" -r 'echo PHP_VERSION;'): ${EXT_DIR}/rs_database_connect.so"
+else
+  echo "rs_database_connect is not loaded by ${PHP_BIN}: check that ${EXT_DIR} is its extension_dir and that the INI file exists" >&2
+  exit 1
+fi

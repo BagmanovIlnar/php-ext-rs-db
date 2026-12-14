@@ -570,8 +570,11 @@ impl PgConnection {
                     Ok(Some(_)) => unread = true,
                     Ok(None) => st.done = true,
                     Err(_) => {
+                        // the server aborted the transaction mid-stream: the
+                        // reader had not seen the end — an error, not EOF
                         st.done = true;
-                        failed = true; // the server aborted the transaction mid-stream
+                        failed = true;
+                        unread = true;
                     }
                 }
             }

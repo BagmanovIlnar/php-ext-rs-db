@@ -53,9 +53,33 @@ impl ParsedSql {
     pub fn parse(driver: DriverKind, sql: &str) -> Self {
         let normalized = normalize_sql(sql);
         let mut placeholders = find_placeholders(&normalized);
+        if driver == DriverKind::Oci8 {
+            // OCI bind names are case-insensitive (`:foo` and `:FOO` are one
+            // placeholder on the server) and at most 30 characters long.
+            for ph in &mut placeholders {
+                ph.name.make_ascii_lowercase();
+            }
+        }
         assign_pg_indices(&mut placeholders);
 
         let mut rejection = None;
+        if driver == DriverKind::Oci8 {
+            if let Some(ph) = placeholders.iter().find(|ph| ph.name.len() > 30) {
+                rejection = Some(format!(
+                    "Oracle bind name ':{}' is longer than 30 characters",
+                    ph.name
+                ));
+            } else if code_words(&normalized).any(|w| w.eq_ignore_ascii_case("DBMS_MONITOR")) {
+                // CLIENT_ID_TRACE_ENABLE, SERV_MOD_ACT_TRACE_ENABLE, *_STAT_ENABLE
+                // … change the *instance*'s trace / statistics settings: they
+                // outlive the connection, so closing it (the session-state
+                // policy) would not undo them.
+                rejection = Some(
+                    "DBMS_MONITOR is not allowed through the extension: its trace and statistics settings are instance-wide and are not undone by closing the connection"
+                        .into(),
+                );
+            }
+        }
         let is_plsql = detect_is_plsql(&normalized, &mut rejection);
         let kind = if rejection.is_some() {
             QueryKind::Rejected
@@ -371,8 +395,6 @@ fn state_word_pair(prev: &str, word: &str, at_start: bool) -> bool {
         // until SESSION_TRACE_DISABLE — not undone by RESET_PACKAGE, so the
         // connection is closed instead of reused.
         ("DBMS_SESSION", w) => w.starts_with("SET_") || w == "SESSION_TRACE_ENABLE",
-        // DBMS_MONITOR: session / client / service-module-action traces, database-wide.
-        ("DBMS_MONITOR", _) => true,
         _ => false,
     }
 }
@@ -381,20 +403,19 @@ fn state_word_pair(prev: &str, word: &str, at_start: bool) -> bool {
 /// string literal (not concatenated) whose words are clean.
 fn dynamic_sql_is_dirty(sql: &str, from: usize) -> bool {
     let i = skip_blank(sql, from);
-    let Some(adv) = try_skip_non_code(sql, i).filter(|adv| *adv > 0) else {
-        return true;
+    // `q'[…]'` / `nq'…'`: the content, not the quote prefix, is the statement.
+    let (adv, text) = match alt_quoted_at(sql, i) {
+        Some((adv, content)) => (adv, content),
+        None => {
+            let Some(adv) = try_skip_non_code(sql, i).filter(|adv| *adv > 0) else {
+                return true;
+            };
+            (adv, sql[i..i + adv].to_string())
+        }
     };
-    let text = &sql[i..i + adv];
     if sql[skip_blank(sql, i + adv)..].starts_with("||") {
         return true;
     }
-    // Statement starts in the dynamic text: its beginning and every nested
-    // `EXECUTE IMMEDIATE`.
-    // `q'[…]'`: the leading q is the quote, not the first word of the statement
-    let text = text
-        .strip_prefix("q'")
-        .or_else(|| text.strip_prefix("Q'"))
-        .unwrap_or(text);
     let mut prev = String::new();
     let mut prev_is_first = false;
     text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
@@ -576,14 +597,18 @@ fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
         // the block itself (`'COMMIT'`, `'BEGIN … COMMIT; END'`) — refused here,
         // like every other transaction control behind the bookkeeping. Checked
         // before the generic skip, which would consume the literal.
-        if prev == "IMMEDIATE" && bytes[i] == b'\'' {
-            if let Some(adv) = skip_string_literal(sql, i) {
-                let text = sql[i + 1..i + adv - 1].replace("''", "'");
-                if let Some(msg) = find_commit_rollback_in_block(&text) {
-                    return Some(format!(
-                        "EXECUTE IMMEDIATE: {msg} (dynamic SQL is judged by its one literal)"
-                    ));
-                }
+        if prev == "IMMEDIATE" {
+            // `'COMMIT'`, `q'[COMMIT]'`, `nq'!COMMIT!'`: one literal of any Oracle
+            // quoting form, judged like the block itself.
+            let text = if bytes[i] == b'\'' {
+                skip_string_literal(sql, i).map(|adv| sql[i + 1..i + adv - 1].replace("''", "'"))
+            } else {
+                alt_quoted_at(sql, i).map(|(_, content)| content)
+            };
+            if let Some(msg) = text.as_deref().and_then(find_commit_rollback_in_block) {
+                return Some(format!(
+                    "EXECUTE IMMEDIATE: {msg} (dynamic SQL is judged by its one literal)"
+                ));
             }
         }
         if let Some(adv) = try_skip_non_code(sql, i) {
@@ -636,6 +661,19 @@ fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
             }
             if word == "ROLLBACK" && !rolls_back_to_savepoint(sql, i) {
                 return Some("ROLLBACK inside an anonymous block is not allowed".into());
+            }
+            // `SAVEPOINT rsdb_1_2` / `ROLLBACK TO SAVEPOINT rsdb_1_2`: the extension's
+            // own savepoints are off limits in SQL too (a same-named SAVEPOINT
+            // moves the point; a user rollback into it undoes part of the level).
+            if word == "SAVEPOINT" || (word == "ROLLBACK" && rolls_back_to_savepoint(sql, i)) {
+                let internal = savepoint_name_after(sql, i)
+                    .is_some_and(|name| name.to_ascii_uppercase().starts_with("RSDB_"));
+                if internal {
+                    return Some(
+                        "savepoint name uses the internal prefix 'RSDB_' and is not allowed in SQL"
+                            .into(),
+                    );
+                }
             }
             if word == "RELEASE" {
                 return Some(
@@ -1021,6 +1059,64 @@ fn skip_string_literal(sql: &str, i: usize) -> Option<usize> {
     Some(bytes.len() - i)
 }
 
+/// Oracle alternative quoting at `i` (`q'[…]'`, `Q'…'`, `nq'…'`, `NQ'…'`): the
+/// advance over the whole literal and its content. `i` must be a word start.
+fn alt_quoted_at(sql: &str, i: usize) -> Option<(usize, String)> {
+    let bytes = sql.as_bytes();
+    if i > 0 && is_ident_continue(bytes[i - 1]) {
+        return None;
+    }
+    let (q_at, prefix) = match (bytes.get(i), bytes.get(i + 1), bytes.get(i + 2)) {
+        (Some(b'q') | Some(b'Q'), Some(b'\''), _) => (i, 0),
+        (Some(b'n') | Some(b'N'), Some(b'q') | Some(b'Q'), Some(b'\'')) => (i + 1, 1),
+        _ => return None,
+    };
+    let adv = skip_oracle_q_quote(sql, q_at)?;
+    let delim_len = sql[q_at + 2..].chars().next()?.len_utf8();
+    let paired = matches!(bytes[q_at + 2], b'[' | b'{' | b'(' | b'<');
+    let start = q_at + 2 + delim_len;
+    let end = q_at + adv - 1 - if paired { 1 } else { delim_len };
+    Some((adv + prefix, sql[start..end].to_string()))
+}
+
+/// The savepoint named after `SAVEPOINT` / `ROLLBACK TO [SAVEPOINT]` at `i`
+/// (identifier or double-quoted identifier), lower-cased prefix aside.
+fn savepoint_name_after(sql: &str, i: usize) -> Option<String> {
+    let mut j = skip_blank(sql, i);
+    let bytes = sql.as_bytes();
+    if bytes.get(j) == Some(&b'T') && bytes.get(j + 1) == Some(&b'O') {
+        j = skip_blank(sql, j + 2);
+    }
+    let bytes = sql.as_bytes();
+    if bytes.get(j) == Some(&b'S')
+        && sql[j..]
+            .get(..9)
+            .is_some_and(|s| s.eq_ignore_ascii_case("SAVEPOINT"))
+    {
+        j = skip_blank(sql, j + 9);
+    }
+    let bytes = sql.as_bytes();
+    if bytes.get(j) == Some(&b'"') {
+        let mut k = j + 1;
+        while k < bytes.len() {
+            if bytes[k] == b'"' {
+                if bytes.get(k + 1) == Some(&b'"') {
+                    k += 2;
+                    continue;
+                }
+                return Some(sql[j + 1..k].replace("\"\"", "\""));
+            }
+            k += 1;
+        }
+        return None;
+    }
+    let start = j;
+    while j < bytes.len() && (is_ident_continue(bytes[j]) || bytes[j] == b'$') {
+        j += 1;
+    }
+    (j > start).then(|| sql[start..j].to_string())
+}
+
 fn skip_oracle_q_quote(sql: &str, i: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     if i + 3 >= bytes.len() {
@@ -1274,12 +1370,119 @@ mod tests {
         assert!(alters_session_state(
             "BEGIN DBMS_SESSION.SESSION_TRACE_ENABLE(waits => TRUE, binds => TRUE); END;"
         ));
-        assert!(alters_session_state(
-            "BEGIN DBMS_MONITOR.SESSION_TRACE_ENABLE; END;"
-        ));
         assert!(!alters_session_state(
             "BEGIN DBMS_SESSION.RESET_PACKAGE; END;"
         ));
+    }
+
+    #[test]
+    fn dbms_monitor_is_refused_not_closed() {
+        // instance-wide trace / statistics settings outlive the connection
+        for sql in [
+            "BEGIN DBMS_MONITOR.CLIENT_ID_TRACE_ENABLE(client_id => 'shared-app', waits => TRUE, binds => TRUE); END;",
+            "begin dbms_monitor.serv_mod_act_stat_enable('a', 'b', 'c'); end;",
+            "CALL DBMS_MONITOR.DATABASE_TRACE_ENABLE()",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Oci8, sql);
+            assert_eq!(p.kind, QueryKind::Rejected, "{sql}");
+            assert!(p.rejection_reason.as_deref().unwrap_or("").contains("DBMS_MONITOR"), "{sql}");
+        }
+        // PostgreSQL has no such package: the word is ordinary there
+        let p = ParsedSql::parse(DriverKind::Pg, "SELECT dbms_monitor FROM t");
+        assert_ne!(p.kind, QueryKind::Rejected);
+    }
+
+    #[test]
+    fn execute_immediate_alternative_quoting_is_judged() {
+        // session state inside an alternative-quoted literal: dirty → connection closed
+        for sql in [
+            "BEGIN EXECUTE IMMEDIATE q'<ALTER SESSION SET SQL_TRACE = TRUE>'; END;",
+            "BEGIN EXECUTE IMMEDIATE nq'<DBMS_SESSION.SET_ROLE(\"R\")>'; END;",
+        ] {
+            assert!(alters_session_state(sql), "{sql}");
+        }
+        for sql in [
+            "BEGIN EXECUTE IMMEDIATE q'[COMMIT]'; END;",
+            "begin execute immediate NQ'!ROLLBACK!'; end;",
+            "BEGIN EXECUTE IMMEDIATE q'я BEGIN NULL; COMMIT; END я'; END;",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Oci8, sql);
+            assert_eq!(p.kind, QueryKind::Rejected, "{sql}");
+        }
+        for sql in [
+            "BEGIN EXECUTE IMMEDIATE q'[TRUNCATE TABLE t]'; END;",
+            "BEGIN EXECUTE IMMEDIATE q'[BEGIN p(); END]'; END;",
+            "DECLARE v VARCHAR2(30); BEGIN EXECUTE IMMEDIATE q'[SELECT :x FROM dual]' INTO v USING 1; END;",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Oci8, sql);
+            assert_ne!(p.kind, QueryKind::Rejected, "{sql}: {:?}", p.rejection_reason);
+        }
+        let (adv, content) = alt_quoted_at("q'[COMMIT]'", 0).unwrap();
+        assert_eq!((adv, content.as_str()), (11, "COMMIT"));
+        let (adv, content) = alt_quoted_at("nq'я it's я' x", 0).unwrap();
+        assert_eq!((adv, content.as_str()), (14, " it's "));
+        assert!(
+            alt_quoted_at("colq'[x]'", 0).is_none(),
+            "not at a word start"
+        );
+        assert!(alt_quoted_at("q'[x]'", 0).unwrap().0 == 6);
+    }
+
+    #[test]
+    fn internal_savepoint_names_are_refused_in_sql() {
+        for sql in [
+            "BEGIN SAVEPOINT RSDB_1_2; END;",
+            "begin savepoint rsdb_1_2; end;",
+            "BEGIN SAVEPOINT \"RSDB_1_2\"; END;",
+            "BEGIN ROLLBACK TO SAVEPOINT RSDB_1_2; END;",
+            "BEGIN ROLLBACK TO RSDB_7_3; END;",
+            "BEGIN SAVEPOINT /* c */ RSDB_x; END;",
+        ] {
+            let msg = find_commit_rollback_in_block(sql);
+            assert!(
+                msg.clone().is_some_and(|m| m.contains("RSDB_")),
+                "{sql}: {msg:?}"
+            );
+        }
+        for sql in [
+            "BEGIN SAVEPOINT sp1; END;",
+            "BEGIN ROLLBACK TO SAVEPOINT sp1; END;",
+            "BEGIN SAVEPOINT MY_RSDB_1; END;",
+            "BEGIN INSERT INTO t (savepoint) VALUES (1); END;",
+        ] {
+            assert!(find_commit_rollback_in_block(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn oracle_bind_names_are_case_insensitive_and_short() {
+        let p = ParsedSql::parse(DriverKind::Oci8, "SELECT :foo, :FOO FROM dual");
+        assert_eq!(p.placeholders.len(), 2);
+        assert!(p.placeholders.iter().all(|ph| ph.name == "foo"));
+        assert_eq!(p.placeholders[0].pg_index, p.placeholders[1].pg_index);
+        let p = ParsedSql::parse(DriverKind::Oci8, "SELECT :Foo FROM dual");
+        assert_eq!(p.placeholders[0].name, "foo");
+        let p = ParsedSql::parse(
+            DriverKind::Oci8,
+            "SELECT :abcdefghijklmnopqrstuvwxyz01234 FROM dual",
+        );
+        assert_eq!(p.kind, QueryKind::Rejected);
+        assert!(p
+            .rejection_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("30 characters"));
+        let p = ParsedSql::parse(
+            DriverKind::Oci8,
+            "SELECT :abcdefghijklmnopqrstuvwxyz01 FROM dual",
+        );
+        assert_ne!(p.kind, QueryKind::Rejected);
+        // PostgreSQL keeps the case and the length
+        let p = ParsedSql::parse(DriverKind::Pg, "SELECT :foo, :FOO");
+        assert_eq!(p.placeholders[0].pg_index, 1);
+        assert_eq!(p.placeholders[1].pg_index, 2);
+        let p = ParsedSql::parse(DriverKind::Pg, "SELECT :abcdefghijklmnopqrstuvwxyz0123");
+        assert_ne!(p.kind, QueryKind::Rejected);
     }
 
     #[test]

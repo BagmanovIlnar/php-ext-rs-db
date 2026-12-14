@@ -25,9 +25,11 @@ git -C "$TMP/wiki" add -A
 if git -C "$TMP/wiki" diff --cached --quiet; then echo "wiki is up to date"; exit 0; fi
 git -C "$TMP/wiki" -c user.name="${GIT_AUTHOR_NAME:-$(git config user.name)}" \
                    -c user.email="${GIT_AUTHOR_EMAIL:-$(git config user.email)}" \
-    commit -quiet -m "$MSG"
+    commit --quiet -m "$MSG"
 if [[ "${1:-}" == "--dry-run" ]]; then
   git -C "$TMP/wiki" show --stat --oneline HEAD; echo "dry run: nothing pushed"; exit 0
 fi
 git -C "$TMP/wiki" push --quiet origin HEAD:main
-echo "wiki pushed: ${WIKU%.git}"
+# never print the URL: with a token in it the log would leak it
+WIKI_REPO="${WIKU#*github.com/}"
+echo "wiki pushed: ${WIKI_REPO%.wiki.git}"

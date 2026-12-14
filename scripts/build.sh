@@ -72,7 +72,7 @@ echo "==> extension loads in PHP $PHP_VERSION $PHP_TS"
 # ---- Dynamic dependencies (what the server needs without a Rust toolchain) -------
 DEPS="$OUT_DIR/rs_database_connect.deps.txt"
 case "$OS" in
-  linux)  ldd "$SRC" | awk '{print $1}' | grep -v '^(linux-vdso|ld-linux|/lib)' | sort -u > "$DEPS" || true ;;
+  linux)  ldd "$SRC" | awk '{print $1}' | grep -Ev '^(linux-vdso|ld-linux|/lib)' | sort -u > "$DEPS" || true ;;
   macos)  otool -L "$SRC" | awk 'NR>1 {print $1}' | sort -u > "$DEPS" ;;
   windows) if command -v objdump >/dev/null 2>&1; then objdump -p "$SRC" | awk '/DLL Name/ {print $3}' | sort -u > "$DEPS"; else echo "(objdump not available)" > "$DEPS"; fi ;;
 esac

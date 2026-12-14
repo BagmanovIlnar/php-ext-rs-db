@@ -1,0 +1,11 @@
+==312== Memcheck, a memory error detector
+==312== Command: php -d extension=/tmp/rsdb-target/debug/librs_database_connect.so tests/smoke_pg.php
+==312== Invalid read of size 8
+==312==    at 0x4A3110: rs_database_connect::php::lob::read (php/lob.rs:88)
+==312==    by 0x5B1A22: ZEND_DO_ICALL_SPEC_RETVAL_USED_HANDLER (zend_vm_execute.h:1320)
+==312==  Address 0x4c5b2a0 is 16 bytes inside a block of size 32 free'd
+==312==    at 0x4841D1F: free (vg_replace_malloc.c:473)
+==312==    by 0x4A2C00: rs_db_core::driver::oracle::drop_lob (driver/oracle.rs:640)
+==312== 
+==312== ERROR SUMMARY: 1 errors from 1 contexts (suppressed: 0 from 0)
+smoke_pg OK

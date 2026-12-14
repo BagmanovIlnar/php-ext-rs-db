@@ -934,6 +934,80 @@ try {
 $db->rollBack();
 must_true($refused, "savepoint name with the internal prefix is refused");
 
+// ---- audit round 16 ----
+// |i64::MIN| microseconds is a valid interval; `abs()` overflowed on it
+$iv = q1($db, "SELECT INTERVAL '-9223372036854775808 microseconds'");
+must_true($iv === '-2562047788:00:54.775808', 'interval i64::MIN: ' . var_export($iv, true));
+
+// every OUT cursor is fetched before any reference changes: a failing second FETCH leaves the first untouched
+$c1 = 'OLD';
+$c2 = 'OLD';
+$oc = $db->prepare('BEGIN OPEN :c1 FOR SELECT 1; OPEN :c2 FOR SELECT 1 / (g - 2) FROM generate_series(1, 3) AS g; END;');
+$oc->bind('c1', $c1, -1, RsDataBasePrepare::CURSOR);
+$oc->bind('c2', $c2, -1, RsDataBasePrepare::CURSOR);
+$ocOk = $oc->execute();
+must_true(!$ocOk && $c1 === 'OLD' && $c2 === 'OLD', 'a failing OUT cursor FETCH leaves every reference untouched: ' . var_export([$ocOk, $c1, $c2, $oc->getErrorInfo()['code'] ?? null], true));
+
+// a stream that errors while another statement closes it is an error for its reader, not a quiet EOF
+$e1 = $db->prepare('SELECT 1 / (i - 3) AS v FROM generate_series(1, 10) AS i');
+$e2 = $db->prepare('SELECT 1 AS v');
+$e1->executeStreaming(2);
+$e1->fetchRow();
+$e1->fetchRow();
+$e2->execute();
+$e1r = null;
+try {
+    $e1r = $e1->fetchRow();
+} catch (RsDataBaseException $ex) {
+    $e1r = 'EX ' . $ex->getMessage();
+}
+must_true(is_string($e1r) && str_contains($e1r, 'closed by another operation'), 'error during auto-close is not EOF: ' . var_export($e1r, true));
+$e1->free();
+
+// after a reconnect the old statement's free() must not touch the new connection's stream (ids start again at 1)
+$pid = (int) q1($db, 'SELECT pg_backend_pid()');
+$r1 = $db->prepare('SELECT i FROM generate_series(1, 50) AS i');
+$r1->executeStreaming(1);
+$db2 = RsDataBaseConnect::getNewInstance($dsn, false);
+$term = $db2->prepare("SELECT pg_terminate_backend($pid) AS t");
+$term->execute();
+must_true((bool) ($term->fetchRow()['T'] ?? false), 'terminate the pooled backend');
+try {
+    $db->prepare('SELECT 1')->execute(); // discovers the dead connection
+} catch (RsDataBaseException $ignored) {
+}
+$db->rollBack(); // broken → a fresh connection on the next operation
+$r2 = $db->prepare("SELECT 'new-' || i AS v FROM generate_series(1, 50) AS i");
+$r2->executeStreaming(1);
+$r1->free();
+$r2r = null;
+try {
+    $r2r = $r2->fetchRow();
+} catch (RsDataBaseException $ex) {
+    $r2r = 'EX ' . $ex->getMessage();
+}
+must_true(($r2r['V'] ?? '') === 'new-1', "an old statement's free() after a reconnect leaves the new stream alone: " . var_export($r2r, true));
+$r2->free();
+$db2->close();
+
+// a bind error on re-execute ends the previous stream before its id is lost (not observable from PHP: the
+// old build kept the portal until the next operation on the connection) — the path is at least exercised
+$L = $db->prepare('SELECT i FROM generate_series(1, 50) AS i WHERE i < :n');
+$L->bindValue('n', 10);
+$L->executeStreaming(1);
+$L->removeBind('n');
+$Lr = false;
+try {
+    $L->execute();
+} catch (RsDataBaseException $ignored) {
+    // "placeholder ':n' has no bind": the path below must still work
+}
+$L->free();
+$L2 = $db->prepare('SELECT 1 AS v');
+$L2->execute();
+$L2r = $L2->fetchRow();
+must_true(!$Lr && ($L2r['V'] ?? 0) == 1, 're-execute with a bind error, then the connection is fine: ' . var_export([$Lr, $L2r], true));
+
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();
 must_true($stats['queries'] >= 200, 'queries=' . $stats['queries']);

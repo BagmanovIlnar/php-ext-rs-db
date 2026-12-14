@@ -9,6 +9,7 @@ Cargo.lock.bak
 .idea/
 .vscode/
 *.log
+!docker/test/valgrind-samples/*.log
 /vendor/
 .phpunit.result.cache
 /tmp/

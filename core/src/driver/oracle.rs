@@ -166,7 +166,7 @@ impl OracleConnection {
         // ODPI-C's statement cache (default 20 = our default): `stmt_cache_size`
         // is documented for both drivers, so it is applied here too.
         let stmt_cache_size = GlobalConfig::get().stmt_cache_size;
-        conn.set_stmt_cache_size(stmt_cache_size as u32)
+        conn.set_stmt_cache_size(stmt_cache_size.min(u32::MAX as usize) as u32)
             .map_err(map_err)?;
 
         let call_ms = dsn
@@ -631,7 +631,8 @@ impl OracleConnection {
     pub fn close_stream(&mut self) {
         if let Some(mut st) = self.stream.take() {
             // Exact: one more row means the reader had not seen the end.
-            let unread = !st.done && matches!(st.rs.next(), Some(Ok(_)));
+            // An error on the probe row is not the end of the data either.
+            let unread = !st.done && st.rs.next().is_some();
             self.closed_stream = Some((st.id, unread));
         }
     }

@@ -329,7 +329,8 @@ fn acquire_persistent_zts(
 ) -> Result<LeaseHandle, Error> {
     let timeout_ms = GlobalConfig::get().pool_wait_timeout_ms;
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(timeout_ms);
+    // None: the timeout does not fit the clock (a huge INI value) — wait indefinitely.
+    let deadline = started.checked_add(Duration::from_millis(timeout_ms));
     let mut my_waiter: Option<u64> = None;
 
     let mut attempts = 0;
@@ -401,7 +402,10 @@ fn acquire_persistent_zts(
             }
         };
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        // No deadline that fits the clock: a year per wait, re-armed by the loop.
+        let remaining = deadline.map_or(Duration::from_secs(365 * 86400), |d| {
+            d.saturating_duration_since(Instant::now())
+        });
         if remaining.is_zero() {
             pool.remove_waiter(wid);
             drop(guard);

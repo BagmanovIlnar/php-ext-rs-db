@@ -55,10 +55,14 @@ pub fn guard<T>(f: impl FnOnce() -> PhpResult<T>) -> PhpResult<T> {
 pub fn install_panic_hook() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
-        let verbose = std::env::var_os("RSDB_PANIC_VERBOSE").is_some();
-        let previous = std::panic::take_hook(); // another Rust extension may have one: keep it
+        let verbose = std::env::var_os("RSDB_PANIC_VERBOSE").is_some_and(|v| v == "1");
+        // Another Rust extension's hook is kept in verbose mode only: the default
+        // hook prints the payload, which quiet mode promises not to log.
+        let previous = verbose.then(std::panic::take_hook);
         std::panic::set_hook(Box::new(move |info| {
-            previous(info);
+            if let Some(previous) = &previous {
+                previous(info);
+            }
             let location = info
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))

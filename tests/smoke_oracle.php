@@ -603,5 +603,74 @@ $s2r = $s2->fetchRow();
 must_true(($s2r['N'] ?? '') === 'q2-1', 'free() of the old statement leaves the newer stream open: ' . var_export($s2r, true));
 $s2->free();
 
+// ---- audit round 16 ----
+// dynamic SQL in every Oracle quoting form is judged; DBMS_MONITOR is refused outright
+foreach (["BEGIN EXECUTE IMMEDIATE q'[COMMIT]'; END;", "begin execute immediate NQ'!ROLLBACK!'; end;"] as $sql) {
+    $refused = false;
+    try {
+        $tx->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'not allowed');
+    }
+    must_true($refused, "refused: $sql");
+}
+foreach (["BEGIN DBMS_MONITOR.CLIENT_ID_TRACE_ENABLE(client_id => 'shared-app', waits => TRUE, binds => TRUE); END;"] as $sql) {
+    $refused = false;
+    try {
+        $tx->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'DBMS_MONITOR');
+    }
+    must_true($refused, "refused: $sql");
+}
+// the internal savepoint prefix is reserved in SQL too (a same-named SAVEPOINT moves the point)
+foreach (['BEGIN SAVEPOINT RSDB_1_2; END;', 'BEGIN ROLLBACK TO SAVEPOINT rsdb_1_2; END;', 'BEGIN SAVEPOINT "RSDB_1_2"; END;'] as $sql) {
+    $refused = false;
+    try {
+        $tx->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), "internal prefix 'RSDB_'");
+    }
+    must_true($refused, "refused: $sql");
+}
+
+// OCI bind names are case-insensitive on the server: one bind covers :Foo and :FOO
+$ci = $tx->prepare('SELECT :Foo AS a, :FOO AS b FROM dual');
+$fortyTwo = 42;
+$ci->bind('fOO', $fortyTwo);
+$ci->execute();
+$ciRow = $ci->fetchRow();
+must_true((int) ($ciRow['A'] ?? 0) === 42 && (int) ($ciRow['B'] ?? 0) === 42, 'case-insensitive Oracle bind names: ' . var_export([$ciRow, $ci->getErrorInfo()], true));
+$tooLong = false;
+try {
+    $tx->prepare('SELECT :abcdefghijklmnopqrstuvwxyz01234 FROM dual');
+} catch (RsDataBaseException $e) {
+    $tooLong = str_contains($e->getMessage(), '30 characters');
+}
+must_true($tooLong, 'a bind name over 30 characters is refused at prepare()');
+
+// a stream that errors while another statement closes it is an error for its reader, not a quiet EOF
+// (ODPI-C prefetches 100 rows per server fetch: the failing row sits past the prefetched window)
+$e1 = $tx->prepare('SELECT CASE WHEN level = 205 THEN 1 / 0 ELSE 0 END AS v, level AS n FROM dual CONNECT BY level <= 300');
+$e2 = $tx->prepare('SELECT 1 AS v FROM dual');
+$e1->executeStreaming(10);
+$n = 0;
+while (($r = $e1->fetchRow()) !== null) {
+    $n = (int) $r['N'];
+    if ($n >= 200) {
+        break;
+    }
+}
+must_true($n === 200, 'stream read up to the prefetched window');
+$e2->execute();
+$e1r = null;
+try {
+    $e1r = $e1->fetchRow();
+} catch (RsDataBaseException $ex) {
+    $e1r = 'EX ' . $ex->getMessage();
+}
+must_true(is_string($e1r) && str_contains($e1r, 'closed by another operation'), 'error during auto-close is not EOF: ' . var_export($e1r, true));
+$e1->free();
+
 fwrite(STDOUT, "smoke_oracle OK\n");
 exit(0);

@@ -344,7 +344,7 @@ fn decode_scalar(col: &str, ty: &Type, raw: &[u8]) -> Result<DbValue, Error> {
 /// (`-1 days`); a positive part after a negative one gets an explicit `+`
 /// (`-1 days +02:00:00`, `-1 mons +2 days`); a zero time is omitted unless the
 /// interval is zero (`00:00:00`).
-fn format_interval(months: i32, days: i32, mut us: i64) -> String {
+fn format_interval(months: i32, days: i32, us: i64) -> String {
     let plural = |n: i32, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
     let years = months / 12;
     let mons = months % 12;
@@ -373,7 +373,7 @@ fn format_interval(months: i32, days: i32, mut us: i64) -> String {
     } else {
         ""
     };
-    us = us.abs();
+    let us = us.unsigned_abs();
     let mut time = format!(
         "{}{:02}:{:02}:{:02}",
         sign,
@@ -726,6 +726,12 @@ mod tests {
                 "{text}"
             );
         }
+        // |i64::MIN| microseconds is a valid interval (the regression tests have
+        // it); `abs()` would overflow. Text compared with the server.
+        assert_eq!(
+            decode_cell("i", &Type::INTERVAL, &iv(i64::MIN, 0, 0)).unwrap(),
+            DbValue::String("-2562047788:00:54.775808".into())
+        );
         assert!(decode_cell("i", &Type::INTERVAL, &iv(0, 0, 0)[..15]).is_err());
         let inet = |hdr: [u8; 4], addr: &[u8]| -> Vec<u8> {
             let mut v = hdr.to_vec();

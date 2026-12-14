@@ -1,0 +1,16 @@
+==314== Memcheck, a memory error detector
+==314== Command: php -d extension=/tmp/rsdb-target/debug/librs_database_connect.so tests/smoke_pg.php
+==314== 
+==314== HEAP SUMMARY:
+==314==     in use at exit: 12,345 bytes in 10 blocks
+==314==   total heap usage: 1,234,567 allocs, 1,234,557 frees, 98,765,432 bytes allocated
+==314== 
+==314== LEAK SUMMARY:
+==314==    definitely lost: 0 bytes in 0 blocks
+==314==    indirectly lost: 0 bytes in 0 blocks
+==314==      possibly lost: 0 bytes in 0 blocks
+==314==    still reachable: 12,345 bytes in 10 blocks
+==314==         suppressed: 0 bytes in 0 blocks
+==314== 
+==314== ERROR SUMMARY: 0 errors from 0 contexts (suppressed: 0 from 0)
+smoke_pg OK

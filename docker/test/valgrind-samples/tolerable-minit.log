@@ -1,0 +1,16 @@
+==312== Memcheck, a memory error detector
+==312== Command: php -d extension=/tmp/rsdb-target/debug/librs_database_connect.so tests/smoke_pg.php
+==312== 96 bytes in 3 blocks are definitely lost in loss record 3 of 3
+==312==    at 0x4841C23: malloc (vg_replace_malloc.c:381)
+==312==    by 0x4A2C101: rs_database_connect::php::lifecycle::minit (php/lifecycle.rs:41)
+==312==    by 0x4A2C150: rs_database_connect::php::lifecycle::register_ini (php/lifecycle.rs:60)
+==312==    by 0x5B1A22: zend_register_ini_entries (zend_ini.c:250)
+==312==    by 0x5C0D31: php_init_config (php_ini.c:500)
+==312== 
+==312== LEAK SUMMARY:
+==312==    definitely lost: 96 bytes in 3 blocks
+==312==    indirectly lost: 0 bytes in 0 blocks
+==312==    possibly lost: 0 bytes in 0 blocks
+==312==    still reachable: 1,204 bytes in 2 blocks
+==312== ERROR SUMMARY: 1 errors from 1 contexts (suppressed: 0 from 0)
+smoke_pg OK

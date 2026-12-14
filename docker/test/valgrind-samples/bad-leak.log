@@ -1,0 +1,15 @@
+==311== Memcheck, a memory error detector
+==311== Command: php -d extension=/tmp/rsdb-target/debug/librs_database_connect.so tests/smoke_pg.php
+==311== 8 bytes in 1 blocks are definitely lost in loss record 1 of 1
+==311==    at 0x4841C23: malloc (vg_replace_malloc.c:381)
+==311==    by 0x4A2B1C: rs_db_core::pool::slot::grow (pool/slot.rs:120)
+==311==    by 0x4A2F00: rs_database_connect::php::connect::get_new_instance (php/connect.rs:300)
+==311==    by 0x5B1A22: ZEND_DO_FCALL_SPEC_RETVAL_UNUSED_HANDLER (zend_vm_execute.h:1300)
+==311== 
+==311== LEAK SUMMARY:
+==311==    definitely lost: 8 bytes in 1 blocks
+==311==    indirectly lost: 0 bytes in 0 blocks
+==311==    possibly lost: 0 bytes in 0 blocks
+==311==    still reachable: 1,204 bytes in 2 blocks
+==311== ERROR SUMMARY: 1 errors from 1 contexts (suppressed: 0 from 0)
+smoke_pg OK

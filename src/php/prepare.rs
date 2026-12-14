@@ -216,6 +216,16 @@ impl RsDataBasePrepare {
         }
     }
 
+    /// The id of this statement's stream, when it still belongs to the current
+    /// connection: after a reconnect the driver (and its id counter) is new, and
+    /// an old id would hit a newer statement's stream.
+    fn own_stream(&self) -> Option<u64> {
+        let s = self.state.borrow();
+        (!s.closed && s.lease.is_some() && s.epoch == self.epoch)
+            .then(|| self.cursor.stream_id())
+            .flatten()
+    }
+
     /// Statement is usable: not freed, lease open, same epoch.
     fn check_lease(&self) -> PhpResult<()> {
         self.check_not_freed()?;
@@ -310,11 +320,21 @@ impl RsDataBasePrepare {
             }
         }
 
+        // OCI bind names are case-insensitive; placeholders arrive lower-cased.
+        let oci = self.state.borrow().driver == DriverKind::Oci8;
         let mut out = Vec::with_capacity(names.len());
         for name in &names {
             let matches: Vec<&&BindEntry> = attached
                 .iter()
-                .filter(|b| b.state.borrow().name.as_deref() == Some(name.as_str()))
+                .filter(|b| {
+                    let st = b.state.borrow();
+                    let n = st.name.as_deref().unwrap_or("");
+                    if oci {
+                        n.eq_ignore_ascii_case(name)
+                    } else {
+                        n == name.as_str()
+                    }
+                })
                 .collect();
             let entry = match matches.len() {
                 0 => return Err(usage_error(format!("placeholder ':{}' has no bind", name))),
@@ -356,7 +376,14 @@ impl RsDataBasePrepare {
         for b in &attached {
             let st = b.state.borrow();
             let n = st.name.as_deref().unwrap_or("");
-            if !names.iter().any(|x| x == n) {
+            let used = names.iter().any(|x| {
+                if oci {
+                    x.eq_ignore_ascii_case(n)
+                } else {
+                    x == n
+                }
+            });
+            if !used {
                 return Err(usage_error(format!("bind ':{}' is not used in the SQL", n)));
             }
         }
@@ -614,18 +641,20 @@ impl RsDataBasePrepare {
         let driver = self.state.borrow().driver;
 
         // Oracle / driver-provided cursor rowsets.
+        let mut pending: Vec<(usize, Zval)> = Vec::new();
         for (name, rowset) in &run.outcome.out_cursors {
-            if let Some(r) = resolved.iter().find(|r| &r.name == name) {
-                if r.by_ref {
-                    let cursor =
-                        RsDataBaseCursor::new_from_rowset(self.state.clone(), rowset.clone());
-                    let z = ZendClassObject::new(cursor)
+            if let Some(idx) = resolved
+                .iter()
+                .position(|r| &r.name == name)
+                .filter(|idx| resolved[*idx].by_ref)
+            {
+                let cursor = RsDataBaseCursor::new_from_rowset(self.state.clone(), rowset.clone());
+                pending.push((
+                    idx,
+                    ZendClassObject::new(cursor)
                         .into_zval(false)
-                        .map_err(|e| Error::Driver(format!("cursor object: {e:?}")))?;
-                    if let Some(dst) = r.state.borrow_mut().value.as_mut() {
-                        write_reference(dst, z);
-                    }
-                }
+                        .map_err(|e| Error::Driver(format!("cursor object: {e:?}")))?,
+                ));
             }
         }
 
@@ -639,9 +668,7 @@ impl RsDataBasePrepare {
                 // A NULL refcursor (or an empty portal name) is a NULL result:
                 // written like a cursor, never left as the previous value.
                 if r.by_ref && !matches!(val, BindValue::String(s) if !s.is_empty()) {
-                    if let Some(dst) = r.state.borrow_mut().value.as_mut() {
-                        write_reference(dst, Zval::null());
-                    }
+                    pending.push((*idx, Zval::null()));
                     continue;
                 }
                 let BindValue::String(portal) = val else {
@@ -651,13 +678,19 @@ impl RsDataBasePrepare {
                     run_on_connection(&self.state, |c| c.fetch_refcursor(portal, column_case))?;
                 if r.by_ref {
                     let cursor = RsDataBaseCursor::new_from_rowset(self.state.clone(), rowset);
-                    let z = ZendClassObject::new(cursor)
-                        .into_zval(false)
-                        .map_err(|e| Error::Driver(format!("cursor object: {e:?}")))?;
-                    if let Some(dst) = r.state.borrow_mut().value.as_mut() {
-                        write_reference(dst, z);
-                    }
+                    pending.push((
+                        *idx,
+                        ZendClassObject::new(cursor)
+                            .into_zval(false)
+                            .map_err(|e| Error::Driver(format!("cursor object: {e:?}")))?,
+                    ));
                 }
+            }
+        }
+        // Every FETCH succeeded: now (and only now) the references change.
+        for (idx, z) in pending {
+            if let Some(dst) = resolved[idx].state.borrow_mut().value.as_mut() {
+                write_reference(dst, z);
             }
         }
         Ok(())
@@ -665,6 +698,15 @@ impl RsDataBasePrepare {
 
     fn execute_impl(&mut self, reconnect: bool, stream_batch: Option<usize>) -> PhpResult<bool> {
         self.prepare_lease(reconnect)?;
+        // A stream left by the previous execution is ended now, while its id is
+        // still known: a bind error below returns before the driver replaces it.
+        if let Some(id) = self.own_stream() {
+            let state = self.state.clone();
+            let _ = run_on_connection(&state, |c| {
+                c.end_stream(id);
+                Ok(())
+            });
+        }
         self.cursor.clear();
         self.executed = false;
         self.affected = 0;
@@ -1205,7 +1247,7 @@ impl RsDataBasePrepare {
             self.freed = true;
             // End this statement's streaming SELECT (by id: a newer statement's
             // stream is not ours to close) so the connection is free.
-            let stream_id = self.cursor.stream_id();
+            let stream_id = self.own_stream();
             self.cursor.clear();
             if let Some(id) = stream_id {
                 let state = self.state.clone();
