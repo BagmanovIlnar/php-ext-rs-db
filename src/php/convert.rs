@@ -509,6 +509,13 @@ pub fn parse_pg_text_array(text: &str) -> Result<Vec<Option<String>>, Error> {
             }
         } else {
             while let Some(&c) = chars.peek() {
+                if c == '{' {
+                    // `{{1,2},{3}}`: a nested array is not a list of strings —
+                    // refuse instead of returning `"{1"`, `"2}"`, ...
+                    return Err(Error::Bind(
+                        "nested arrays are not supported in OUT parameters".into(),
+                    ));
+                }
                 if c == ',' {
                     break;
                 }

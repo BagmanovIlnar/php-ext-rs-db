@@ -259,10 +259,12 @@ impl Dsn {
             );
         }
         if let Some(ref c) = self.sslrootcert {
-            map.insert("sslrootcert", c.clone());
+            // Encoded like the other components: a decoded value with `&` or `=`
+            // must not collide with (or forge) another DSN's key.
+            map.insert("sslrootcert", percent_encode(c));
         }
         if let Some(ref n) = self.application_name {
-            map.insert("application_name", n.clone());
+            map.insert("application_name", percent_encode(n));
         }
         if self.driver == DriverKind::Pg {
             map.insert(
@@ -707,6 +709,15 @@ mod tests {
         assert_ne!(a.canonical_key(), b.canonical_key());
         assert!(!a.canonical_key().contains("one"));
         assert!(!a.canonical_key().contains("two"));
+    }
+
+    #[test]
+    fn canonical_key_encodes_free_form_values() {
+        // A decoded value holding `&` / `=` must not forge another DSN's key
+        // (here: one with a different sslmode).
+        let a = Dsn::parse("pg://u:p@h:5432/db?application_name=x%26sslmode%3Drequire").unwrap();
+        let b = Dsn::parse("pg://u:p@h:5432/db?application_name=x&sslmode=require").unwrap();
+        assert_ne!(a.canonical_key(), b.canonical_key());
     }
 
     #[test]

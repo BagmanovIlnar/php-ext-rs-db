@@ -128,7 +128,7 @@ cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + весь на�
 | `call_timeout_ms` | `0` | Таймаут выполнения: Oracle *call timeout*, PostgreSQL `statement_timeout`. `0` = без ограничения; перекрывается параметром DSN. |
 | `session_reset` | `1` | Чистить ли сессию перед повторной выдачей соединения из пула (см. ниже). |
 | `parse_cache_entries` | `512` | Кеш разбора: максимум закешированных SQL; `0` выключает кеш (каждый оператор разбирается заново). |
-| `parse_cache_max_bytes` | `4194304` | Мягкий лимит памяти кеша разбора (4 МиБ). |
+| `parse_cache_max_bytes` | `4194304` | Мягкий лимит памяти кеша разбора (4 МиБ); `0` = без лимита. |
 | `parse_cache_max_sql_bytes` | `65536` | SQL длиннее этого разбирается, но не кешируется. |
 | `lob_max_bytes` | `16777216` | Максимум байт при чтении `CLOB` / `BLOB` / большого объекта **целиком** в строку (16 МиБ). Для больших значений — `fetchLobStream()` и `read()` кусками. Oracle CLOB / NCLOB / BLOB (колонки и OUT-биныды) проверяются по локатору **до** чтения данных — лимит ограничивает и память; устаревшие `LONG` / `LONG RAW` и PostgreSQL `bytea` передаются вместе со строкой независимо от лимита. |
 | `stmt_cache_size` | `20` | Записи серверного кеша операторов на соединение (ODPI-C для Oracle, prepared statements для PostgreSQL). `0` выключает повторное использование (на сервере ничего не копится: statement, покинувший кеш, освобождается сразу). |
@@ -162,7 +162,7 @@ rs_database_connect.stmt_cache_size=20
 | Значение | Чистит сессию на сервере? | PostgreSQL | Oracle |
 | --- | --- | --- | --- |
 | `0` | нет | ничего — для PgBouncer в transaction-режиме или когда каждый запрос сам задаёт своё состояние | ничего |
-| `1` (по умолчанию) | да | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` (состояние PL/SQL-пакетов); про `ALTER SESSION` — ниже |
+| `1` (по умолчанию) | да | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` (состояние PL/SQL-пакетов) + очистка MODULE / ACTION / CLIENT_INFO (`DBMS_APPLICATION_INFO`); про `ALTER SESSION` — ниже |
 | `2` | да, но prepared statements остаются | `RESET ALL; CLOSE ALL; UNLISTEN *; pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES` | как `1` |
 
 Если сам сброс не удался, соединение закрывается, а не возвращается в пул (`resets_failed`).
@@ -311,7 +311,7 @@ $lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data)
 ```
 
 Коллекции Oracle связываются нативно как nested table / VARRAY, когда `setTdo()` / аргумент `tdo` называет объектный тип Oracle
-(например `'RSDB.NUMBER_TAB_T'`); устаревшие имена `D_CL_ID` / `D_CL_STR` без такого типа остаются списком VARCHAR2 через запятую.
+(например `'RSDB.NUMBER_TAB_T'`); только устаревшие метки `D_CL_ID` / `D_CL_STR` остаются списком VARCHAR2 через запятую (целые, строки и NULL — остальное ошибка бинда). Любое другое `tdo` должно называть существующий тип-коллекцию: опечатка или тип без прав — ошибка бинда, а не список через запятую.
 `TABLE(:ids)` работает в SQL; OUT / IN OUT коллекции не поддерживаются crate `oracle`.
 В PostgreSQL нет TDO: там `COLLECTION` — синоним `ARRAY` (`$tdo` игнорируется), тип элементов задаёт контекст SQL — `id = ANY(:ids)`, `:ids::bigint[]`. В блоке `DO` тип массива берётся из значений PHP: все элементы `int` → `bigint[]`, иначе `text[]` (для остальных типов приводите в блоке); содержимое строк не анализируется — `'007'` остаётся строкой.
 
@@ -400,10 +400,12 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 - Oracle: OUT / IN OUT коллекции не поддерживаются (crate `oracle` не умеет связывать объектные типы OUT); IN-коллекции нативные, если TDO называет тип Oracle.
 - `RsDataBaseLob` — объект с `read()` / `write()` / `seek()` / `eof()`, а не stream-ресурс PHP. `read()` возвращает UTF-8-байты; для Oracle `CLOB`/`NCLOB` `seek()` / `getSize()` / `eof()` считают символы (UTF-16-единицы), для `BLOB` и больших объектов PostgreSQL — байты.
 - `sslmode=verify-ca` / `verify-full` требуют CA (`sslrootcert` или системное хранилище).
-- `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается (`RsDataBaseConnectionException`).
+- `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается — там `rollBack()` (даже первым вызовом) сбрасывает состояние и переподключается.
 - `parse_cache_max_bytes` — мягкий лимит (размер записи оценивается: строки SQL + плоская цена на элемент).
 - Oracle `ALTER SESSION` / `SET ROLE` (в том числе внутри блока): соединение закрывается при возврате, следующий запрос подключается заново — см. раздел про `session_reset` выше.
-- Пока открыт поток или LOB, любой другой оператор или транзакционная операция на том же соединении (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) завершает его; следующий `fetchRow()` вернёт `null`, а старый объект `RsDataBaseLob` отвечает «no longer active» вместо доступа к новому LOB.
+- Имена биндов — ASCII-идентификаторы, как их читает лексер (`[A-Za-z0-9_$]`); остальное отклоняется на `bind()` / `bindValue()` как «invalid bind name». OUT-параметр с литералом вложенного массива (`{{1,2},{3}}`) отклоняется, а не возвращается строками.
+- Управление транзакцией внутри анонимного блока (`COMMIT`, `ROLLBACK`, `RELEASE [SAVEPOINT]`) отклоняется на `prepare()` в **любом регистре** (в том числе `begin commit; end;`); колонки, переменные и поля с именами `commit` / `release` — обычные идентификаторы, они не отклоняются.
+- Пока открыт поток или LOB, любой другой оператор или транзакционная операция на том же соединении (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) завершает его: уже выбранные строки остаются доступными, а следующий `fetchRow()` **бросает** `RsDataBaseException` («the stream was closed by another operation … before all rows were fetched») — цикл `while (fetchRow())`, выполняющий операторы на том же соединении, никогда не обрезается молча; поток, дошедший до конца, возвращает обычный `null`. Старый объект `RsDataBaseLob` отвечает «no longer active» (в том числе после `commit()` / `rollBack()`) вместо доступа к новому LOB.
 - `RsDataBaseLob::write()` в LOB, открытый без права записи (`isWritable() === false`), отклоняется до вызова драйвера.
 - `fetchLobStream()` требует ровно одну строку: 0 или несколько строк — ошибка `bind` (неоднозначный запрос не должен писать в первый LOB).
 - Транзакцией управляет расширение: оператор управления транзакцией отдельным оператором отклоняется на `prepare()` в любой форме — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, с комментариями или без. Используйте `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Внутри анонимного блока `COMMIT`, `ROLLBACK` (кроме `ROLLBACK TO <savepoint>`) и `RELEASE [SAVEPOINT]` отклоняются в любой форме (`COMMIT WRITE IMMEDIATE`, комментарий между словами, …); `SAVEPOINT` и `ROLLBACK TO <savepoint>` допустимы.

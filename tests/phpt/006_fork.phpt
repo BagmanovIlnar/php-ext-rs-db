@@ -1,5 +1,5 @@
 --TEST--
-pcntl_fork(): the child reconnects transparently, the parent keeps its backend (NTS)
+pcntl_fork(): the child reconnects transparently, the parent keeps its backend; rollBack() is a valid first call in a child forked inside a transaction (NTS)
 --SKIPIF--
 <?php
 if (!extension_loaded('rs_database_connect')) {
@@ -60,9 +60,34 @@ if ($db->ping() !== true) { fail('parent ping after fork'); }
 echo 'parent backend ' . (backend_pid($db) === $parentPid ? 'same' : 'CHANGED') . "\n";
 if (backend_pid($db) !== $parentPid) { fail('parent backend changed'); }
 echo "connections " . count(RsDataBaseConnect::getConnections()) . "\n";
+
+// A transaction opened before the fork cannot continue in the child — the error says
+// "call rollBack()", so the *first* rollBack() must perform the recovery.
+$db->beginTransaction();
+$pid = pcntl_fork();
+if ($pid === -1) { fail('second fork failed'); }
+if ($pid === 0) {
+    $child = RsDataBaseConnect::getInstance($dsn, true);
+    try {
+        $child->rollBack();
+        $q = $child->prepare('SELECT 1 AS x');
+        $q->execute();
+        $ok = $q->fetchRow()['X'] == 1 && $child->getTransactionLevel() === 0;
+    } catch (Throwable $e) {
+        fail('first rollBack() in the child failed: ' . $e->getMessage());
+    }
+    echo 'child rollBack ' . ($ok ? 'ok' : 'NO DATA') . "\n";
+    exit($ok ? 0 : 1);
+}
+pcntl_waitpid($pid, $status);
+echo "child exit " . pcntl_wexitstatus($status) . "\n";
+$db->rollBack();
+if ($db->ping() !== true) { fail('parent ping after second fork'); }
 ?>
 --EXPECT--
 child backend own
 child exit 0
 parent backend same
 connections 1
+child rollBack ok
+child exit 0

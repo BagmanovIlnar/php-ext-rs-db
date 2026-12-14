@@ -154,6 +154,19 @@ $blk = $db->prepare('BEGIN :o := ARRAY[4,5,6]::bigint[]; END;');
 $blk->bind('o', $out, -1, RsDataBasePrepare::ARRAY);
 must_true($blk->execute(), $blk->getErrorMessage() ?? 'block OUT int array failed');
 must_true($out === [4, 5, 6], "OUT int array: expected [4,5,6], got " . json_encode($out));
+// a nested array literal in an OUT parameter is refused, not returned as "{1", "2}", ... (audit round 14)
+$out = [];
+$blk = $db->prepare("BEGIN :o := '{{1,2},{3,4}}'::text; END;");
+$blk->bind('o', $out, -1, RsDataBasePrepare::ARRAY);
+$nested = null;
+try {
+    if ($blk->execute() === false) {
+        $nested = (string) $blk->getErrorMessage();
+    }
+} catch (RsDataBaseException $e) {
+    $nested = $e->getMessage();
+}
+must_true($nested !== null && str_contains($nested, 'nested arrays are not supported'), 'nested OUT array refused: ' . var_export([$nested, $out], true));
 
 $clob = $db->prepare('SELECT length(:body) AS n');
 $clob->bindValue('body', str_repeat('я', 100), -1, RsDataBasePrepare::CLOB);
@@ -384,9 +397,9 @@ $outer = $db->getTransactionLevel();
 $st = $db->prepare('SELECT i FROM generate_series(1, 5) AS i');
 must_true($st->executeStreaming(2) && (int) $st->fetchRow()['I'] === 1, 'stream opened');
 $db->beginTransaction();
-$rest = 0;
-while ($st->fetchRow() !== null) { $rest++; }
-must_true($rest === 1, "beginTransaction() closed the stream: only the already fetched batch row remains, got $rest more");
+$rest = 0; $cut = null;
+try { while ($st->fetchRow() !== null) { $rest++; } } catch (RsDataBaseException $e) { $cut = $e->getMessage(); }
+must_true($rest === 1 && $cut !== null && str_contains($cut, 'closed by another operation') && $st->fetchRow() === null, "beginTransaction() closed the stream: the buffered row remains, then an error instead of a silent end (rest=$rest, " . var_export($cut, true) . ')');
 must_true($db->prepare('SELECT 1 AS x')->execute() && $db->getTransactionLevel() === $outer + 1, 'statement works at level + 1: ' . ($db->getErrorMessage() ?? 'ok'));
 $db->commit();
 must_true($db->getTransactionLevel() === $outer && $db->prepare('SELECT 1 AS x')->execute(), 'commit back to the level, no stray savepoint: ' . ($db->getErrorMessage() ?? 'ok'));
@@ -792,6 +805,90 @@ foreach (['-1 year 2 mons', '-1 days +02:00:00', '1 day -02:00:00', '-3 mons +2 
     must_true($ix->fetchRow()['I'] === q1($t, "SELECT interval '$lit'::text"), "interval '$lit' text matches the server: " . var_export($ix->getErrorInfo(), true));
 }
 $t->close();
+
+// ---- audit round 14 ----
+// arrays with NULL elements: the binary wire format has no null bitmap, NULL is the element length -1
+$an = $db->prepare("SELECT ARRAY[1,NULL,3]::int4[] AS a, ARRAY['a',NULL]::text[] AS b, ARRAY[NULL,NULL]::int4[] AS c, '{}'::int[] AS d");
+must_true($an->execute(), 'arrays with NULL execute: ' . var_export($an->getErrorInfo(), true));
+must_true($an->fetchRow() === ['A' => [1, null, 3], 'B' => ['a', null], 'C' => [null, null], 'D' => []], 'arrays with NULL decode: ' . var_export($an->getErrorInfo(), true));
+$md = $db->prepare("SELECT '{{1,2},{3,4}}'::int[][] AS m");
+must_true(!$md->execute() && str_contains((string) $md->getErrorMessage(), 'multi-dimensional'), 'multi-dimensional array refused: ' . var_export($md->getErrorInfo(), true));
+
+// OUT REF CURSOR: the portal is closed after FETCH ALL (a loop of cursor calls inside one transaction does not accumulate portals)
+$db->beginTransaction();
+$cur = null;
+$blk = $db->prepare('BEGIN OPEN :rc FOR SELECT i FROM generate_series(1, 3) AS g(i); END;');
+$blk->bind('rc', $cur, -1, RsDataBasePrepare::CURSOR);
+$cursors = 'SELECT count(*) FROM pg_cursors WHERE statement NOT LIKE ' . "'%pg_cursors%'";
+// the OUT cursor is materialised (FETCH ALL) by execute(); its portal must be closed then, not left until COMMIT
+must_true($blk->execute() && (int) q1($db, $cursors) === 0, 'cursor portal closed after FETCH ALL: ' . var_export([q1($db, $cursors), $blk->getErrorInfo()], true));
+$n = 0;
+while ($cur->fetchRow() !== null) { $n++; }
+must_true($n === 3 && (int) q1($db, $cursors) === 0, "cursor rows read, portal still closed: rows=$n open=" . q1($db, $cursors));
+$db->rollBack();
+
+// bare RETURN with a comment (any letter case) is an EXIT of the wrapped block: the OUT variables are still saved
+foreach (['RETURN /* done */;', "return -- done\n;", 'Return;'] as $form) {
+    $db->beginTransaction();
+    $out = 'untouched';
+    $b = $db->prepare("BEGIN :o := 123; $form END;");
+    $b->bind('o', $out, 4000, RsDataBasePrepare::STRING);
+    $b->execute();
+    $db->commit();
+    must_true($out === '123', "bare RETURN '$form' keeps the OUT value: " . var_export([$out, $b->getErrorInfo()], true));
+}
+
+// COMMIT / ROLLBACK / RELEASE inside a block: refused at prepare() in any letter case, not confused with column names
+$db->prepare('DROP TABLE IF EXISTS rsdb_commits14')->execute();
+$db->prepare('CREATE TABLE rsdb_commits14 (commit int, release text)')->execute();
+foreach (["BEGIN INSERT INTO rsdb_commits14 (commit) VALUES (1); commit; END;", "BEGIN Commit; END;", "begin rollback; end;"] as $sql) {
+    $refused = false;
+    try {
+        $db->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'inside an anonymous block is not allowed');
+    }
+    must_true($refused, "refused: $sql");
+}
+$ci = 0;
+foreach (["BEGIN INSERT INTO rsdb_commits14 (commit, release) VALUES (2, 'r'); END;", "BEGIN INSERT INTO rsdb_commits14 (COMMIT, RELEASE) VALUES (3, 'R'); END;", "DO \$b\$ BEGIN INSERT INTO rsdb_commits14 (commit, release) VALUES (4, 'r2'); END \$b\$"] as $sql) {
+    $ci++;
+    $st = $db->prepare($sql);
+    $ok = $st->execute();
+    $cnt = (int) q1($db, 'SELECT count(*) FROM rsdb_commits14');
+    must_true($ok && $cnt === $ci, "columns named commit / release are ordinary identifiers: $sql " . var_export([$st->getErrorInfo(), $cnt, $db->getTransactionLevel()], true));
+}
+$db->prepare('DROP TABLE rsdb_commits14')->execute();
+
+// a LOB ended by commit() reports "no longer active" (not a driver-level "no open LOB")
+$db->beginTransaction();
+$lob = $db->prepare('SELECT doc FROM smoke_lob WHERE id = 1 FOR UPDATE')->fetchLobStream('doc');
+$db->commit();
+$msg = '';
+try {
+    $lob->read(1);
+} catch (RsDataBaseException $e) {
+    $msg = $e->getMessage();
+}
+must_true(str_contains($msg, 'no longer active'), 'LOB after commit: ' . var_export($msg, true));
+
+// bind names are ASCII identifiers like the lexer's: an invisible name is refused at bind(), not as "not used in the SQL"
+foreach (['a#1', 'имя'] as $name) {
+    $refused = false;
+    try {
+        $db->prepare("SELECT :a AS v")->bind($name, $v);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'invalid bind name');
+    }
+    must_true($refused, "bind name '$name' refused");
+}
+
+// a stream that reached its end before another operation is plain end-of-data (the error is exact)
+$se = $db->prepare('SELECT i FROM generate_series(1, 2) AS i');
+$se->executeStreaming(10);
+while ($se->fetchRow() !== null) { }
+$db->prepare('SELECT 1 AS x')->execute();
+must_true($se->fetchRow() === null, 'a finished stream is end-of-data after another statement');
 
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();

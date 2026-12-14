@@ -91,10 +91,13 @@ impl RsDataBaseLob {
     fn release(state: &StateRef, id: u64) {
         if state.borrow_mut().open_lob == id {
             state.borrow_mut().open_lob = 0;
-            let _ = run_on_connection(state, |c| {
-                c.close_lob();
-                Ok(())
-            });
+            // A fork() child does not hold the LOB: no new connection just to close it.
+            if state.borrow().pid == std::process::id() {
+                let _ = run_on_connection(state, |c| {
+                    c.close_lob();
+                    Ok(())
+                });
+            }
         }
     }
 }

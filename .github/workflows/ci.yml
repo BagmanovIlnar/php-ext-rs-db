@@ -5,6 +5,10 @@ on:
     branches: [main, master]
   pull_request:
 
+# Least privilege: no job here writes to the repository (releases do, in release.yml).
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 

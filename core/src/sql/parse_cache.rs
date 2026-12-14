@@ -132,7 +132,8 @@ impl ParseCacheInner {
         }
 
         let byte_size = Self::entry_bytes(sql, &parsed);
-        if byte_size > self.max_bytes && self.max_entries > 0 {
+        // `max_bytes = 0` is "no byte limit" here as in `evict_for`.
+        if self.max_bytes > 0 && byte_size > self.max_bytes && self.max_entries > 0 {
             return parsed;
         }
 
@@ -248,13 +249,16 @@ pub fn stats() -> ParseCacheStats {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sql::tokenizer::QueryKind;
     use std::sync::Mutex;
 
     /// Global parse cache is process-static; tests must not run concurrently.
-    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    /// Also taken by every other test module that calls `GlobalConfig::set*`:
+    /// that reconfigures this cache, so it must not run in the middle of a
+    /// cache test (pool / config tests run in parallel threads).
+    pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     fn reset_cache(entries: usize, max_bytes: usize, max_sql: usize) {
         configure(entries, max_bytes, max_sql);
@@ -304,7 +308,25 @@ mod tests {
         reset_cache(8, 1024 * 1024, 10);
         let big = "SELECT ".to_string() + &"x".repeat(20);
         parse_cached(DriverKind::Pg, &big);
-        assert_eq!(stats().entries, 0);
+        let misses = stats().misses;
+        parse_cached(DriverKind::Pg, &big);
+        // parsed again, never served from the cache (the count is what matters,
+        // not the total number of entries other tests may have left)
+        assert_eq!(stats().misses, misses + 1);
+    }
+
+    #[test]
+    fn zero_bytes_is_no_byte_limit() {
+        let _guard = TEST_SERIAL.lock().unwrap();
+        reset_cache(8, 0, 65536);
+        parse_cached(DriverKind::Pg, "SELECT 1");
+        let hits = stats().hits;
+        parse_cached(DriverKind::Pg, "SELECT 1");
+        assert_eq!(
+            stats().hits,
+            hits + 1,
+            "max_bytes = 0 caches like `evict_for` assumes"
+        );
     }
 
     #[test]
@@ -332,6 +354,6 @@ mod tests {
     #[test]
     fn parser_version_constant() {
         let _guard = TEST_SERIAL.lock().unwrap();
-        assert_eq!(PARSER_VERSION, 1);
+        assert_eq!(PARSER_VERSION, 2);
     }
 }

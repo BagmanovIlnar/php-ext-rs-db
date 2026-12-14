@@ -29,7 +29,7 @@ services:
       POSTGRES_PASSWORD: rsdb
       POSTGRES_DB: rsdb_test
     ports:
-      - "55432:5432"
+      - "127.0.0.1:55432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -48,7 +48,7 @@ services:
       APP_USER: rsdb
       APP_USER_PASSWORD: rsdb
     ports:
-      - "11521:1521"
+      - "127.0.0.1:11521:1521"
     volumes:
       - oradata:/opt/oracle/oradata
     healthcheck:
@@ -134,7 +134,7 @@ services:
     image: nginx:alpine
     profiles: ["web"]
     ports:
-      - "8085:80"
+      - "127.0.0.1:8085:80"
     volumes:
       - ../web/nginx:/etc/nginx/conf.d:ro
     depends_on:

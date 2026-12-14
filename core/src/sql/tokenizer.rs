@@ -145,7 +145,8 @@ impl ParsedSql {
             if is_word_at(sql, i, "RETURN") {
                 let after_kw = i + 6;
                 if is_bare_return_statement(sql, after_kw) {
-                    out.extend_from_slice(b"EXIT rsdb_main");
+                    // With its `;`: the statement separator is consumed below.
+                    out.extend_from_slice(b"EXIT rsdb_main;");
                     i = skip_after_bare_return(sql, after_kw);
                     continue;
                 }
@@ -158,7 +159,7 @@ impl ParsedSql {
 }
 
 /// Version tag stored with cached parse results.
-pub const PARSER_VERSION: u32 = 1;
+pub const PARSER_VERSION: u32 = 2;
 
 fn normalize_sql(sql: &str) -> String {
     let mut s = sql.replace("\r\n", "\n").replace('\r', "\n");
@@ -561,27 +562,59 @@ fn find_returning_into_start(sql: &str) -> Option<usize> {
 fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
     let mut i = 0;
     let bytes = sql.as_bytes();
+    // The previous code word (`;` after a statement separator) and whether the
+    // word being read is qualified (`:commit` bind, `rec.commit` field).
+    let mut prev = String::new();
+    let mut qualified = false;
     while i < bytes.len() {
         if let Some(adv) = try_skip_non_code(sql, i) {
             i += adv;
             continue;
         }
-        // `COMMIT`/`ROLLBACK`/`RELEASE` are reserved words in PL/SQL and PL/pgSQL:
-        // outside strings and comments (skipped above) they are always statements,
-        // whatever follows (`WORK`, `WRITE IMMEDIATE`, `COMMENT …`, a savepoint name).
-        if is_word_at(sql, i, "COMMIT") {
-            return Some("COMMIT inside an anonymous block is not allowed".into());
+        let b = bytes[i];
+        if b == b';' {
+            prev = ";".into();
+            i += 1;
+            continue;
         }
-        if is_word_at(sql, i, "ROLLBACK") && !rolls_back_to_savepoint(sql, i + 8) {
-            return Some("ROLLBACK inside an anonymous block is not allowed".into());
+        if b == b':' || b == b'.' {
+            qualified = true;
+            i += 1;
+            continue;
         }
-        if is_word_at(sql, i, "RELEASE") {
-            return Some(
-                "RELEASE SAVEPOINT inside an anonymous block is not allowed: the extension owns the savepoints (use nested BEGIN … EXCEPTION)"
-                    .into(),
-            );
+        if !is_ident_start(b) {
+            i += 1;
+            continue;
         }
+        let start = i;
         i += 1;
+        while i < bytes.len() && is_ident_continue(bytes[i]) {
+            i += 1;
+        }
+        let word = sql[start..i].to_ascii_uppercase();
+        // `COMMIT`/`ROLLBACK`/`RELEASE` are statements only at the start of a
+        // statement: after `;` or a block opener (the user block is wrapped in
+        // `BEGIN … END`, so the first word counts). As column, variable or field
+        // names (`SELECT commit FROM commits`, `:commit`, `rec.commit`) they are
+        // ordinary identifiers in PostgreSQL and in SQL inside PL/SQL.
+        let at_start =
+            !qualified && matches!(prev.as_str(), "" | ";" | "BEGIN" | "THEN" | "ELSE" | "LOOP");
+        if at_start {
+            if word == "COMMIT" {
+                return Some("COMMIT inside an anonymous block is not allowed".into());
+            }
+            if word == "ROLLBACK" && !rolls_back_to_savepoint(sql, i) {
+                return Some("ROLLBACK inside an anonymous block is not allowed".into());
+            }
+            if word == "RELEASE" {
+                return Some(
+                    "RELEASE SAVEPOINT inside an anonymous block is not allowed: the extension owns the savepoints (use nested BEGIN … EXCEPTION)"
+                        .into(),
+                );
+            }
+        }
+        qualified = false;
+        prev = word;
     }
     None
 }
@@ -774,8 +807,13 @@ fn word_after_begin(sql: &str) -> Option<String> {
 }
 
 fn is_word_at(sql: &str, i: usize, word: &str) -> bool {
-    // Byte comparison: `i` may sit inside a multi-byte char.
-    if !sql.as_bytes()[i..].starts_with(word.as_bytes()) {
+    // ASCII-case-insensitive byte comparison (`commit;` in a block is a
+    // transaction control as much as `COMMIT;`): `i` may sit inside a
+    // multi-byte char.
+    if !sql.as_bytes()[i..]
+        .get(..word.len())
+        .is_some_and(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+    {
         return false;
     }
     let end = i + word.len();
@@ -970,12 +1008,15 @@ fn skip_oracle_q_quote(sql: &str, i: usize) -> Option<usize> {
 }
 
 fn is_bare_return_statement(sql: &str, after_kw: usize) -> bool {
-    let j = skip_space(sql, after_kw);
+    // Comment-aware: `RETURN /* done */;` and `RETURN -- done\n;` are bare too,
+    // and a RETURN that stays a RETURN leaves the wrapper before the OUT
+    // variables are saved.
+    let j = skip_blank(sql, after_kw);
     j < sql.len() && sql.as_bytes()[j] == b';'
 }
 
 fn skip_after_bare_return(sql: &str, after_kw: usize) -> usize {
-    let mut j = skip_space(sql, after_kw);
+    let mut j = skip_blank(sql, after_kw);
     if j < sql.len() && sql.as_bytes()[j] == b';' {
         j += 1;
     }
@@ -1140,6 +1181,63 @@ mod tests {
         let sql = "BEGIN NULL; COMMIT; END;";
         let p = ParsedSql::parse(DriverKind::Pg, sql);
         assert_eq!(p.kind, QueryKind::Rejected);
+    }
+
+    #[test]
+    fn commit_rollback_in_block_any_case_only_at_statement_start() {
+        // Any letter case: a lowercase `commit;` used to pass the lexer and
+        // commit the transaction behind the extension's bookkeeping.
+        for s in [
+            "begin commit; end;",
+            "BEGIN Commit; END;",
+            "DECLARE n int; begin rollback; end;",
+            "BEGIN IF x THEN COMMIT; END IF; END;",
+            "BEGIN LOOP COMMIT; END LOOP; END;",
+            "BEGIN EXCEPTION WHEN OTHERS THEN ROLLBACK; END;",
+            "BEGIN CASE WHEN x THEN NULL; ELSE COMMIT; END CASE; END;",
+            "begin release savepoint s; end;",
+        ] {
+            assert!(find_commit_rollback_in_block(s).is_some(), "{s}");
+        }
+        // Identifiers named like the keywords are not statements (PostgreSQL
+        // does not reserve them; in SQL inside PL/SQL they are plain columns).
+        for s in [
+            "BEGIN INSERT INTO t (COMMIT, RELEASE) VALUES (1, 2); END;",
+            "begin insert into t (commit) values (1); end;",
+            "DO $b$ BEGIN SELECT commit INTO n FROM commits; END $b$",
+            "BEGIN :commit := 1; END;",
+            "BEGIN rec.commit := 1; END;",
+            "BEGIN UPDATE t SET release = 'x' WHERE commit = 1; END;",
+            "BEGIN ORDER_BY_COMMIT := 1; END;",
+        ] {
+            assert!(find_commit_rollback_in_block(s).is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn bare_return_with_comment_is_rewritten_for_pg_wrap() {
+        for s in [
+            "BEGIN :o := 1; RETURN /* done */; END;",
+            "BEGIN :o := 1; return -- done\n; END;",
+        ] {
+            assert!(
+                ParsedSql::replace_bare_return_for_pg_wrap(s).contains("EXIT rsdb_main"),
+                "{s}"
+            );
+        }
+        assert!(
+            !ParsedSql::replace_bare_return_for_pg_wrap("BEGIN RETURN x; END;")
+                .contains("EXIT rsdb_main")
+        );
+        // the separator is part of the replacement: `EXIT rsdb_main END;` is a syntax error
+        assert_eq!(
+            ParsedSql::replace_bare_return_for_pg_wrap("BEGIN :o := 1; RETURN /* done */; END;"),
+            "BEGIN :o := 1; EXIT rsdb_main; END;"
+        );
+        assert_eq!(
+            ParsedSql::replace_bare_return_for_pg_wrap("BEGIN :o := 1; return -- done\n; END;"),
+            "BEGIN :o := 1; EXIT rsdb_main; END;"
+        );
     }
 
     #[test]

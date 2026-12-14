@@ -17,6 +17,8 @@ var_dump($q->getBinds());          // связанные параметры в �
 $q->removeBind('limit');           // по имени ('limit' / ':limit') или по объекту RsDataBaseBind
 ```
 
+Имена биндов — ASCII-идентификаторы (`[A-Za-z0-9_$]`, как в SQL): `#`, кириллица и прочее отклоняются сразу с «invalid bind name».
+
 Сигнатуры: `bindValue(string $variable_name, mixed $value, int $size = -1, ?string $type = null, ?string $tdo = null)`,
 `bind(string $variable_name, mixed &$value, int $size = -1, ?string $type = null, ?string $tdo = null)`.
 

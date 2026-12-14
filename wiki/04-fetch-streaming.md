@@ -109,7 +109,9 @@ $db->rollBack();                                     // объект удалё�
 - Открыть можно один LOB на соединение; любой другой оператор на этом соединении (и новый `fetchLobStream()`,
   и `beginTransaction()` / `savepoint()` / `rollBackTo()` / `releaseSavepoint()` / `commit()` / `rollBack()`)
   завершает предыдущий. Сначала дочитайте/допишите LOB, потом делайте остальное.
-- Поток `executeStreaming()` закрывается теми же операциями; следующий `fetchRow()` возвращает `null`.
+- Поток `executeStreaming()` закрывается теми же операциями; уже выбранные строки остаются доступными, а следующий
+  `fetchRow()` бросает `RsDataBaseException` «the stream was closed by another operation on this connection before all
+  rows were fetched» — обрыв выборки никогда не происходит молча. Поток, дошедший до конца, возвращает `null`.
 - Один LOB на соединение — это ещё и **один действующий объект**: после нового `fetchLobStream()` старый объект
   `RsDataBaseLob` на любой операции отвечает «the LOB is no longer active», а не читает/пишет новый LOB.
 - `write()` в LOB с `isWritable() === false` отклоняется расширением (Oracle: только `SELECT … FOR UPDATE`,

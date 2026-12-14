@@ -523,10 +523,11 @@ fn decode_array(col: &str, ty: &Type, elem: &Type, raw: &[u8]) -> Result<DbValue
         return Err(bad(col, ty, "negative array length"));
     }
     let len = len as usize;
-    // hasnull != 0: a ceil(len/8)-byte null bitmap follows the header, before
-    // the elements (each element still carries its own length, -1 = NULL).
-    let has_nulls = be_i32(col, ty, &raw[4..8])? != 0;
-    let mut pos = 20 + if has_nulls { len.div_ceil(8) } else { 0 };
+    // Header: ndim, hasnull, element OID, dim, lbound — 20 bytes, then the
+    // elements. There is no null bitmap on the wire (it exists only in the
+    // in-memory ArrayType): a NULL element is the length -1 (`array_send`,
+    // postgres-protocol `array_from_sql`).
+    let mut pos: usize = 20;
     // Every element carries a 4-byte length: a count the buffer cannot hold is
     // a corrupted header, refused before any allocation is sized from it.
     let min_bytes = len
@@ -807,13 +808,13 @@ mod tests {
 
     #[test]
     fn array_with_null_elements() {
-        // int4[] '{1,NULL,3}': ndim=1, hasnull=1, oid=23, dim=3, lbound=1,
-        // bitmap 0b101, then the elements.
+        // int4[] '{1,NULL,3}' as `COPY (SELECT …) TO STDOUT (FORMAT binary)` sends
+        // it: ndim=1, hasnull=1, oid=23, dim=3, lbound=1, then the elements — no
+        // bitmap; NULL is the element length -1.
         let mut raw = Vec::new();
         for v in [1i32, 1, 23, 3, 1] {
             raw.extend_from_slice(&v.to_be_bytes());
         }
-        raw.push(0b101);
         for v in [4i32, 1, -1, 4, 3] {
             raw.extend_from_slice(&v.to_be_bytes());
         }

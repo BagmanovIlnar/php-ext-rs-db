@@ -128,7 +128,7 @@ Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse 
 | `call_timeout_ms` | `0` | Statement / call timeout: Oracle *call timeout*, PostgreSQL `statement_timeout`. `0` = unlimited; the DSN parameter overrides it. |
 | `session_reset` | `1` | Whether the session is cleaned before a pooled connection is handed to the next request (see below). |
 | `parse_cache_entries` | `512` | Parse cache: max cached SQL texts; `0` disables the cache (every statement is lexed again). |
-| `parse_cache_max_bytes` | `4194304` | Soft memory limit of the parse cache (4 MiB). |
+| `parse_cache_max_bytes` | `4194304` | Soft memory limit of the parse cache (4 MiB); `0` = no byte limit. |
 | `parse_cache_max_sql_bytes` | `65536` | SQL texts longer than this are parsed but never cached. |
 | `lob_max_bytes` | `16777216` | Max bytes when a `CLOB` / `BLOB` / large object is read **as a whole** into a string (16 MiB). Larger values need `fetchLobStream()` with chunked `read()`. Oracle CLOB / NCLOB / BLOB (columns and OUT binds) are checked by the locator **before** any data is read, so the limit also bounds the memory; legacy `LONG` / `LONG RAW` columns and PostgreSQL `bytea` are transferred with the row regardless. |
 | `stmt_cache_size` | `20` | Server-side statement cache entries per connection (Oracle ODPI-C / PostgreSQL prepared statements). `0` disables reuse (nothing accumulates on the server: a statement no longer cached is deallocated at once). |
@@ -162,7 +162,7 @@ Two independent switches decide what happens to a connection:
 | Value | Cleans the session on the server? | PostgreSQL | Oracle |
 | --- | --- | --- | --- |
 | `0` | no | nothing — for PgBouncer in transaction mode, or when every request sets its own state | nothing |
-| `1` (default) | yes | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` (PL/SQL package state); `ALTER SESSION` — see below |
+| `1` (default) | yes | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` (PL/SQL package state) + `DBMS_APPLICATION_INFO` MODULE / ACTION / CLIENT_INFO cleared; `ALTER SESSION` — see below |
 | `2` | yes, but prepared statements survive | `RESET ALL; CLOSE ALL; UNLISTEN *; pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES` | same as `1` |
 
 If the cleanup itself fails, the connection is closed instead of pooled (`resets_failed`).
@@ -309,7 +309,7 @@ while (($chunk = $lob->read(65536)) !== null) { echo $chunk; }   // null at the 
 $lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data); $lob->close();
 ```
 
-Oracle collections are bound natively as nested tables / VARRAYs when `setTdo()` / the `tdo` argument names an Oracle object type (e.g. `'RSDB.NUMBER_TAB_T'`); legacy `D_CL_ID` / `D_CL_STR` names without such a type keep the VARCHAR2 comma list. `TABLE(:ids)` works in SQL; OUT / IN OUT collections are not supported by the `oracle` crate.
+Oracle collections are bound natively as nested tables / VARRAYs when `setTdo()` / the `tdo` argument names an Oracle object type (e.g. `'RSDB.NUMBER_TAB_T'`); only the legacy labels `D_CL_ID` / `D_CL_STR` keep the VARCHAR2 comma list (integers, strings and NULL — anything else is a bind error). Any other `tdo` must name an existing collection type: a typo or a type without privileges is a bind error, never a comma list. `TABLE(:ids)` works in SQL; OUT / IN OUT collections are not supported by the `oracle` crate.
 PostgreSQL has no TDO: there `COLLECTION` is an alias of `ARRAY` (`$tdo` is ignored) and the element type comes from the SQL context — `id = ANY(:ids)`, `:ids::bigint[]`. Inside a `DO` block the array variable is typed from the PHP values: all-`int` → `bigint[]`, anything else → `text[]` (cast in the block for other element types); string contents are never sniffed, so `'007'` stays a string.
 
 ## Tests
@@ -397,10 +397,12 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - Oracle: OUT / IN OUT collections are not supported (the `oracle` crate cannot bind object types OUT); IN collections are native when the TDO names an Oracle type.
 - `RsDataBaseLob` is an object with `read()` / `write()` / `seek()` / `eof()`, not a PHP stream resource. `read()` returns UTF-8 bytes; for Oracle `CLOB`/`NCLOB` `seek()` / `getSize()` / `eof()` count characters (UTF-16 units), for `BLOB` and PostgreSQL large objects — bytes.
 - `sslmode=verify-ca` / `verify-full` need a CA (`sslrootcert` or the system store).
-- `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child (`RsDataBaseConnectionException`).
+- `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child — there `rollBack()` (even as the child's first call) resets the state and reconnects.
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
 - Oracle `ALTER SESSION` / `SET ROLE` (also inside a block): the connection is closed at release and the next request reconnects — see the `session_reset` section above.
-- While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first; a later `fetchRow()` returns `null`, and an older `RsDataBaseLob` object answers "no longer active" instead of addressing the newer LOB.
+- Bind names are ASCII identifiers as the lexer reads them (`[A-Za-z0-9_$]`); anything else is refused at `bind()` / `bindValue()` as "invalid bind name". OUT parameters holding a nested array literal (`{{1,2},{3}}`) are refused, not returned as strings.
+- Transaction control inside an anonymous block (`COMMIT`, `ROLLBACK`, `RELEASE [SAVEPOINT]`) is refused at `prepare()` in **any letter case** (`begin commit; end;` too); columns, variables and fields named `commit` / `release` are ordinary identifiers and are not refused.
+- While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first: the rows already fetched stay readable, the next `fetchRow()` **throws** `RsDataBaseException` ("the stream was closed by another operation … before all rows were fetched") — a `while (fetchRow())` loop that runs statements on the same connection is never cut short silently; a stream that had reached its end is plain `null`. An older `RsDataBaseLob` object answers "no longer active" (also after `commit()` / `rollBack()`) instead of addressing the newer LOB.
 - `RsDataBaseLob::write()` on a LOB that is not writable (`isWritable() === false`) is refused before the driver is called.
 - `fetchLobStream()` requires exactly one row: 0 or several rows is a `bind` error (an ambiguous query must not write the first LOB).
 - The transaction belongs to the extension: a transaction-control statement as such is refused at `prepare()` in every form — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, with or without comments. Use `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Inside an anonymous block `COMMIT`, `ROLLBACK` (other than `ROLLBACK TO <savepoint>`) and `RELEASE [SAVEPOINT]` are refused in any form (`COMMIT WRITE IMMEDIATE`, a comment between the words, …); `SAVEPOINT` and `ROLLBACK TO <savepoint>` are allowed.

@@ -220,12 +220,22 @@ pub fn run_on_connection<R>(
             .clone()
             .ok_or_else(|| Error::Connection("connection is closed".into()))?
     };
-    let (r, tx) = pool::with_connection(&lease, |c| {
+    let (r, tx, lob_open) = pool::with_connection(&lease, |c| {
         let r = f(c);
-        // The driver is the single source of truth for the transaction state.
-        (r, c.tx_state())
+        // The driver is the single source of truth for the transaction and LOB state.
+        (r, c.tx_state(), c.lob_open())
     })?;
-    state.borrow_mut().tx = tx;
+    {
+        let mut s = state.borrow_mut();
+        s.tx = tx;
+        // The operation ended the LOB (commit, ...): the object reports "no
+        // longer active" instead of a driver "no open LOB". After a failure the
+        // LOB object keeps its state, so a read() still reaches the driver and
+        // reports what really happened (a lost connection, not an inactive LOB).
+        if r.is_ok() && !lob_open {
+            s.open_lob = 0;
+        }
+    }
     r
 }
 
@@ -329,7 +339,7 @@ pub fn begin_tx(state: &StateRef) -> Result<(), Error> {
 /// `commit()` logic: level <= 1 commits the physical transaction; level >= 2 releases the
 /// savepoint (PostgreSQL) or only decrements the level (Oracle).
 pub fn commit_tx(state: &StateRef) -> Result<(), Error> {
-    let (level, name, driver) = {
+    let (level, name) = {
         let s = state.borrow();
         s.ensure_usable()?;
         if s.tx.failed {
@@ -337,17 +347,12 @@ pub fn commit_tx(state: &StateRef) -> Result<(), Error> {
                 "cannot commit: transaction is in a failed state (25P02); call rollBack()".into(),
             ));
         }
-        (s.tx.level, s.savepoint_name(s.tx.level), s.driver)
+        (s.tx.level, s.savepoint_name(s.tx.level))
     };
     if level >= 2 {
-        if driver == DriverKind::Pg {
-            run_on_connection(state, |c| c.release_savepoint(&name))
-                .map_err(|e| note_failure(state, e))?;
-        } else {
-            // Oracle has no RELEASE SAVEPOINT: only the driver bookkeeping changes.
-            run_on_connection(state, |c| c.release_savepoint(&name))
-                .map_err(|e| note_failure(state, e))?;
-        }
+        // Oracle has no RELEASE SAVEPOINT: only the driver bookkeeping changes.
+        run_on_connection(state, |c| c.release_savepoint(&name))
+            .map_err(|e| note_failure(state, e))?;
     } else {
         run_on_connection(state, |c| c.commit()).map_err(|e| note_failure(state, e))?;
     }
@@ -365,7 +370,10 @@ pub fn rollback_tx(state: &StateRef) -> Result<(), Error> {
         if s.closed || s.lease.is_none() {
             return Err(Error::Connection("connection is closed".into()));
         }
-        if s.broken {
+        // Also a fork() child with a transaction opened before the fork: the
+        // inherited connection is unusable and `run_on_connection` would refuse
+        // it — `rollBack()` is what that error tells the child to call.
+        if s.broken || s.pid != std::process::id() {
             s.tx = TxSnapshot::default();
             drop(s);
             return reconnect_state(state);

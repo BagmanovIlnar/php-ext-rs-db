@@ -168,6 +168,10 @@ pub trait DatabaseDriver: Send {
     }
     /// Release the LOB.
     fn close_lob(&mut self) {}
+    /// A LOB is open on this connection.
+    fn lob_open(&self) -> bool {
+        false
+    }
 
     fn execute_simple(&mut self, sql: &str) -> Result<ExecuteOutcome, Error>;
     fn prepare_execute_specs(
@@ -297,6 +301,9 @@ impl DatabaseDriver for postgres::PgConnection {
     fn close_lob(&mut self) {
         postgres::PgConnection::close_lob(self)
     }
+    fn lob_open(&self) -> bool {
+        postgres::PgConnection::lob_open(self)
+    }
     fn execute_simple(&mut self, sql: &str) -> Result<ExecuteOutcome, Error> {
         postgres::PgConnection::execute_simple(self, sql)
     }
@@ -388,6 +395,9 @@ impl DatabaseDriver for oracle::OracleConnection {
     }
     fn close_lob(&mut self) {
         oracle::OracleConnection::close_lob(self)
+    }
+    fn lob_open(&self) -> bool {
+        oracle::OracleConnection::lob_open(self)
     }
     fn execute_simple(&mut self, sql: &str) -> Result<ExecuteOutcome, Error> {
         oracle::OracleConnection::execute_simple(self, sql)

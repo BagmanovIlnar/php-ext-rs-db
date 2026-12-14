@@ -23,6 +23,9 @@ pub struct OracleConnection {
     access_mode: AccessMode,
     /// Open row stream (bug.md §9 P3 / §11.1), at most one per connection.
     stream: Option<OraStream>,
+    /// `close_stream()` found rows the reader had not fetched: the next fetch is
+    /// an error, not a silent end of data.
+    stream_interrupted: bool,
     /// Open LOB (bug.md §5.3 / §11.5): ODPI-C locators are ref-counted handles
     /// independent of the statement, so they are plain owned values here.
     lob: Option<OraLob>,
@@ -122,6 +125,9 @@ struct OraStream {
     stmt: Box<oracle::Statement>,
 }
 
+const STREAM_INTERRUPTED: &str =
+    "the stream was closed by another operation on this connection before all rows were fetched";
+
 impl OracleConnection {
     pub fn connect(dsn: &Dsn) -> Result<Self, Error> {
         let protocol = match dsn.protocol.unwrap_or(OracleProtocol::Tcp) {
@@ -177,6 +183,7 @@ impl OracleConnection {
             tx: TransactionState::default(),
             access_mode: dsn.access_mode,
             stream: None,
+            stream_interrupted: false,
             lob: None,
             session_dirty: false,
         })
@@ -510,6 +517,7 @@ impl OracleConnection {
         if has_for_update(sql) {
             self.tx.statement_executed();
         }
+        self.stream_interrupted = false;
         self.stream = Some(OraStream {
             rs,
             kinds,
@@ -527,8 +535,11 @@ impl OracleConnection {
     /// Fetch up to `batch` rows of the open stream; `Ok(None)` when exhausted.
     pub fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
         let Some(st) = self.stream.as_mut() else {
-            // Closed by another operation (`beginTransaction()`, `commit()`, ...):
-            // end of data for the reader.
+            if std::mem::take(&mut self.stream_interrupted) {
+                return Err(Error::Driver(STREAM_INTERRUPTED.into()));
+            }
+            // Closed by another operation (`beginTransaction()`, `commit()`, ...)
+            // after the end was reached: end of data for the reader.
             return Ok(None);
         };
         if st.done {
@@ -582,7 +593,10 @@ impl OracleConnection {
 
     /// Drop the open stream (if any); the statement handle is released.
     pub fn close_stream(&mut self) {
-        self.stream.take();
+        if let Some(mut st) = self.stream.take() {
+            // Exact: one more row means the reader had not seen the end.
+            self.stream_interrupted = !st.done && matches!(st.rs.next(), Some(Ok(_)));
+        }
     }
 
     /// Run the one-row `sql` and keep the LOB of column `column` (first column
@@ -728,6 +742,10 @@ impl OracleConnection {
     }
 
     /// Release the LOB (Oracle needs no round trip; the locator is ref-counted).
+    pub fn lob_open(&self) -> bool {
+        self.lob.is_some()
+    }
+
     pub fn close_lob(&mut self) {
         self.lob.take();
     }
@@ -746,9 +764,18 @@ impl OracleConnection {
         // bookkeeping below would end what the server still holds open — the next
         // lease's `SET TRANSACTION` then fails with ORA-01453. The block does no
         // DML, so it runs in autocommit and starts no transaction.
+        // RESET_PACKAGE undoes package state only: MODULE / ACTION / CLIENT_INFO
+        // (DBMS_APPLICATION_INFO) are session attributes the next lease would
+        // otherwise inherit. `SET_MODULE(NULL, NULL)` / `SET_CLIENT_INFO(NULL)`
+        // clear them.
         let r = self
             .conn
-            .execute("BEGIN DBMS_SESSION.RESET_PACKAGE; END;", &[])
+            .execute(
+                "BEGIN DBMS_APPLICATION_INFO.SET_MODULE(NULL, NULL); \
+                 DBMS_APPLICATION_INFO.SET_CLIENT_INFO(NULL); \
+                 DBMS_SESSION.RESET_PACKAGE; END;",
+                &[],
+            )
             .map(|_| ())
             .map_err(map_err);
         let _ = self.conn.set_call_timeout(saved);
@@ -841,6 +868,10 @@ fn native_collection(
     Ok(coll)
 }
 
+fn is_legacy_collection_label(tdo: &str) -> bool {
+    tdo.trim().eq_ignore_ascii_case("D_CL_ID") || tdo.trim().eq_ignore_ascii_case("D_CL_STR")
+}
+
 fn bind_to_box(
     conn: &Connection,
     v: &BindValue,
@@ -869,23 +900,28 @@ fn bind_to_box(
         | (bind_type::COLLECTION, BindValue::Collection { items, .. }) => {
             let tdo =
                 tdo.ok_or_else(|| Error::Bind("Oracle COLLECTION requires setTdo()".into()))?;
-            // Native nested table / VARRAY when `tdo` is an Oracle object type
-            // (e.g. "RSDB.NUMBER_TAB_T"); legacy names without such a type keep
-            // the VARCHAR2 comma list.
-            if let Ok(coll) = native_collection(conn, tdo, items) {
+            // The legacy extension's `D_CL_ID` / `D_CL_STR` labels are a VARCHAR2
+            // comma list (documented). Every other name must be an Oracle
+            // collection type: a typo or a type the user cannot see is a bind
+            // error, never a comma list built from `{:?}` of the elements.
+            if !is_legacy_collection_label(tdo) {
+                let coll = native_collection(conn, tdo, items)?;
                 return Ok(Box::new(coll));
             }
-            let joined = items
-                .iter()
-                .map(|i| match i {
+            let mut parts = Vec::with_capacity(items.len());
+            for i in items {
+                parts.push(match i {
                     BindValue::Null => String::new(),
                     BindValue::Integer(n) => n.to_string(),
                     BindValue::String(s) => s.clone(),
-                    other => format!("{:?}", other),
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            Ok(Box::new(joined))
+                    other => {
+                        return Err(Error::Bind(format!(
+                            "a comma-list collection ({tdo}) binds integers, strings and NULL only, got {other:?}"
+                        )))
+                    }
+                });
+            }
+            Ok(Box::new(parts.join(",")))
         }
         (_, BindValue::Integer(i)) => Ok(Box::new(*i)),
         (_, BindValue::Float(f)) => Ok(Box::new(*f)),

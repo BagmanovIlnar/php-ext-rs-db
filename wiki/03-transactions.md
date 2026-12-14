@@ -55,7 +55,8 @@ $db->rollBack();                               // всё отменено
   на `prepare()` в любой форме — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`,
   `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, с комментариями
   или без. Внутри блока отклоняются `COMMIT`, `ROLLBACK` (кроме `ROLLBACK TO <savepoint>`) и `RELEASE [SAVEPOINT]`
-  в любой форме (`COMMIT WRITE IMMEDIATE`, комментарий между словами) — иначе `rollBack()` не смог бы отменить
+  в любой форме и в любом регистре (`commit;`, `Commit WORK IMMEDIATE`, комментарий между словами); колонки,
+  переменные и поля с именами `commit` / `release` — обычные идентификаторы — иначе `rollBack()` не смог бы отменить
   уже зафиксированное, а `rollBackTo()` ссылался бы на исчезнувший savepoint. `SAVEPOINT` и `ROLLBACK TO <savepoint>`
   внутри блока — допустимы. Невидимо и потому запрещено соглашением: управление транзакцией в динамическом SQL
   (`EXECUTE IMMEDIATE 'COMMIT'`, `DBMS_SQL`) — `getTransactionLevel()` разойдётся с сервером.

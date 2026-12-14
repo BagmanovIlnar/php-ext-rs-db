@@ -87,11 +87,16 @@ pub fn normalize_bind_name(raw: &str) -> Result<String, Error> {
     if name.is_empty() {
         return Err(Error::Bind("bind name must not be empty".into()));
     }
+    // The lexer reads ASCII identifiers (`[A-Za-z0-9_$]`): a name it cannot
+    // see in the SQL would only fail later as "bind not used in the SQL".
     if !name
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '#')
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
     {
-        return Err(Error::Bind(format!("invalid bind name '{}'", raw)));
+        return Err(Error::Bind(format!(
+            "invalid bind name '{}' (ASCII letters, digits, '_', '$')",
+            raw
+        )));
     }
     Ok(name.to_string())
 }

@@ -179,13 +179,13 @@ $lobA->close();
 $db->beginTransaction();
 $lob = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
 $db->commit();
-$afterCommit = false;
+$afterCommit = '';
 try {
     $lob->read(10);
 } catch (RsDataBaseException $e) {
-    $afterCommit = true;
+    $afterCommit = $e->getMessage();
 }
-must_true($afterCommit && $db->getTransactionLevel() === 0, 'LOB is inactive after commit()');
+must_true(str_contains($afterCommit, 'no longer active') && $db->getTransactionLevel() === 0, 'LOB is inactive after commit(): ' . var_export($afterCommit, true));
 // a stream is one operation too: the open LOB ends when it starts
 $lob = $db->prepare($lobSql)->bindValue('id', 7)->fetchLobStream('doc');
 $st = $db->prepare('SELECT level AS n FROM dual CONNECT BY level <= 3');
@@ -325,11 +325,15 @@ $st = $db->prepare('SELECT level AS n FROM dual CONNECT BY level <= 5');
 $st->executeStreaming(2);
 $st->fetchRow();
 $db->rollBack();
-$rest = 0;
-while ($st->fetchRow() !== null) {
-    $rest++;
+$rest = 0; $cut = null;
+try {
+    while ($st->fetchRow() !== null) {
+        $rest++;
+    }
+} catch (RsDataBaseException $e) {
+    $cut = $e->getMessage();
 }
-must_true($rest <= 1 && $db->getTransactionLevel() === 0, "stream ends after rollBack(): $rest rows left");
+must_true($rest === 1 && $cut !== null && str_contains($cut, 'closed by another operation') && $st->fetchRow() === null && $db->getTransactionLevel() === 0, "stream closed by rollBack(): the buffered row remains, then an error instead of a silent end (rest=$rest, " . var_export($cut, true) . ')');
 
 // ---- lob_max_bytes: a CLOB fetched as a whole (regular SELECT, OUT bind) is refused beyond the limit; it still streams ----
 $db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 8')->execute();
@@ -495,5 +499,60 @@ try {
 } catch (Throwable $e) {
     // the session is gone; close() may report it
 }
+
+// ---- audit round 14 ----
+// DBMS_APPLICATION_INFO (MODULE / ACTION / CLIENT_INFO) is session state the reset clears: nothing leaks into the next lease
+$readAppInfo = function (RsDataBaseConnect $c): string {
+    $m = str_repeat(' ', 64);
+    $a = str_repeat(' ', 64);
+    $ci = str_repeat(' ', 64);
+    $s = $c->prepare('BEGIN DBMS_APPLICATION_INFO.READ_MODULE(:m, :a); END;');
+    $s->bind('m', $m, 64, RsDataBasePrepare::STRING)->bind('a', $a, 64, RsDataBasePrepare::STRING);
+    $ok1 = $s->execute();
+    $s = $c->prepare('BEGIN DBMS_APPLICATION_INFO.READ_CLIENT_INFO(:c); END;');
+    $s->bind('c', $ci, 64, RsDataBasePrepare::STRING);
+    $ok2 = $s->execute();
+    if (!$ok1 || !$ok2) {
+        return 'READ failed: ' . json_encode([$ok1, $ok2, $s->getErrorInfo()]);
+    }
+    return trim((string) $m) . '/' . trim((string) $a) . '/' . trim((string) $ci);
+};
+$ai1 = RsDataBaseConnect::getNewInstance($dsn, true);
+$set = $ai1->prepare("BEGIN DBMS_APPLICATION_INFO.SET_MODULE('m14', 'a14'); DBMS_APPLICATION_INFO.SET_CLIENT_INFO('c14'); END;");
+must_true($set->execute(), 'SET_MODULE executes: ' . var_export($set->getErrorInfo(), true));
+must_true($readAppInfo($ai1) === 'm14/a14/c14', 'application info set: ' . var_export($readAppInfo($ai1), true));
+$ai1->close();
+$ai2 = RsDataBaseConnect::getNewInstance($dsn, true);
+must_true($readAppInfo($ai2) === '//', 'application info cleared by the session reset: ' . var_export($readAppInfo($ai2), true));
+$ai2->close();
+
+$tx = RsDataBaseConnect::getNewInstance($dsn, false);
+
+// COMMIT inside a block is refused at prepare() in any letter case: a lowercase `commit;` used to pass the lexer and
+// commit the transaction behind the extension's bookkeeping (level stays 1, rollBack() undoes nothing)
+foreach (['begin commit; end;', 'BEGIN Commit; END;', 'begin rollback; end;', 'DECLARE n NUMBER; begin release savepoint s; end;'] as $sql) {
+    $refused = false;
+    try {
+        $tx->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'inside an anonymous block is not allowed');
+    }
+    must_true($refused, "refused: $sql");
+}
+
+// COLLECTION: a TDO that is not an Oracle type is a bind error, never a comma list; the legacy D_CL_* labels bind integers, strings and NULL only
+// (a bind error is reported like a driver error: execute() returns false, getErrorInfo() has the details)
+$q = $tx->prepare('SELECT :c AS v FROM dual');
+$q->bindValue('c', [1, 2], -1, RsDataBasePrepare::COLLECTION, 'RSDB_NO_SUCH_TAB_T');
+$ok = $q->execute();
+must_true($ok === false && str_contains((string) $q->getErrorInfo()['message'], 'RSDB_NO_SUCH_TAB_T'), 'unknown TDO is a bind error: ' . var_export($q->getErrorInfo(), true));
+$q = $tx->prepare('SELECT :c AS v FROM dual');
+$q->bindValue('c', [1.5, true], -1, RsDataBasePrepare::COLLECTION, 'D_CL_ID');
+$ok = $q->execute();
+must_true($ok === false && str_contains((string) $q->getErrorInfo()['message'], 'integers, strings and NULL only'), 'legacy comma list refuses floats and booleans: ' . var_export($q->getErrorInfo(), true));
+$q = $tx->prepare('SELECT :c AS v FROM dual');
+$q->bindValue('c', [10, '20', null], -1, RsDataBasePrepare::COLLECTION, 'D_CL_STR');
+must_true($q->execute() && $q->fetchRow()['V'] === '10,20,', 'legacy comma list of integers, strings and NULL: ' . var_export([$q->getErrorInfo(), $q->fetchRow()], true));
+
 fwrite(STDOUT, "smoke_oracle OK\n");
 exit(0);

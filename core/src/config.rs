@@ -220,6 +220,8 @@ mod tests {
             "rs_database_connect.max_connections_per_process".into(),
             "5".into(),
         );
+        // `set*` reconfigures the parse cache: serialise with the parse-cache tests.
+        let _pc = crate::sql::parse_cache::tests::TEST_SERIAL.lock().unwrap();
         GlobalConfig::set_from_ini_map(&m, false).unwrap();
         assert_eq!(GlobalConfig::get().max_connections_per_process, 5);
         GlobalConfig::set(Config::default()).unwrap();

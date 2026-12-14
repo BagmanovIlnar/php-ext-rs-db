@@ -785,25 +785,36 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
     let cfg = GlobalConfig::get();
     let m = metrics();
     // Reuse or close is the code's decision (`getInstance($dsn, $persistent)`):
-    // here a reused connection is only cleaned, never second-guessed.
-    let healthy = if conn.rollback().is_ok() {
-        if cfg.session_reset != SessionResetMode::Off && !conn.session_reusable() {
-            // The application altered Oracle session state RESET_PACKAGE cannot
-            // undo (ALTER SESSION, SET ROLE): only this connection is closed,
-            // the rest of the pool keeps reusing (bug.md §5.1).
-            m.dirty_sessions_closed.fetch_add(1, Ordering::Relaxed);
-            false
-        } else if cfg.session_reset == SessionResetMode::Off
-            || conn.discard_session(cfg.session_reset).is_ok()
-        {
-            true
+    // here a reused connection is only cleaned, never second-guessed. A panic
+    // in the driver must still reach phase 3: a slot left Busy without a
+    // connection would never be leased again (two of them exhaust a limit of 2).
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> bool {
+        if conn.rollback().is_ok() {
+            if cfg.session_reset != SessionResetMode::Off && !conn.session_reusable() {
+                // The application altered Oracle session state RESET_PACKAGE cannot
+                // undo (ALTER SESSION, SET ROLE): only this connection is closed,
+                // the rest of the pool keeps reusing (bug.md §5.1).
+                m.dirty_sessions_closed.fetch_add(1, Ordering::Relaxed);
+                false
+            } else if cfg.session_reset == SessionResetMode::Off
+                || conn.discard_session(cfg.session_reset).is_ok()
+            {
+                true
+            } else {
+                m.resets_failed.fetch_add(1, Ordering::Relaxed);
+                false
+            }
         } else {
-            m.resets_failed.fetch_add(1, Ordering::Relaxed);
+            m.rollbacks_failed.fetch_add(1, Ordering::Relaxed);
             false
         }
-    } else {
-        m.rollbacks_failed.fetch_add(1, Ordering::Relaxed);
-        false
+    }));
+    let healthy = match &outcome {
+        Ok(h) => *h,
+        Err(_) => {
+            m.panics.fetch_add(1, Ordering::Relaxed);
+            false
+        }
     };
 
     // Phase 3: put the connection back as Free, or drop the slot when the
@@ -836,6 +847,9 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
     drop(leftover);
     if freed_capacity {
         notify_waiters();
+    }
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
     }
 }
 
@@ -1014,18 +1028,25 @@ mod tests {
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// `GlobalConfig::set` reconfigures the parse cache: serialise with the
+    /// parse-cache tests (they run in parallel threads).
+    fn set_cfg(cfg: crate::config::Config) {
+        let _pc = crate::sql::parse_cache::tests::TEST_SERIAL.lock().unwrap();
+        GlobalConfig::set(cfg).unwrap();
+    }
+
     #[test]
     fn pool_exhausted_when_at_max_without_free() {
         let _g = TEST_LOCK.lock().unwrap();
         shutdown_all();
         let mut cfg = GlobalConfig::get();
         cfg.max_connections_per_process = 1;
-        GlobalConfig::set(cfg).unwrap();
+        set_cfg(cfg);
 
         // Without waiting (NTS): the second reservation at max = 1 is refused at once.
         let mut cfg = GlobalConfig::get();
         cfg.wait_when_exhausted = false;
-        GlobalConfig::set(cfg).unwrap();
+        set_cfg(cfg);
         let dsn = Dsn::parse("pg://u:p@127.0.0.1:1/max").unwrap();
         let key = dsn.canonical_key();
         let busy = busy_slot(&dsn);
@@ -1042,7 +1063,7 @@ mod tests {
         release(lease_of(busy, &key), true).unwrap();
         let again = busy_slot(&dsn);
         release(lease_of(again, &key), true).unwrap();
-        GlobalConfig::set(crate::config::Config::default()).unwrap();
+        set_cfg(crate::config::Config::default());
     }
 
     #[test]
@@ -1123,12 +1144,12 @@ mod tests {
         cfg.max_connections_per_process = 1;
         cfg.pool_wait_timeout_ms = 300;
         cfg.wait_when_exhausted = true;
-        GlobalConfig::set(cfg).unwrap();
+        set_cfg(cfg);
     }
 
     fn waiter_teardown() {
         shutdown_all();
-        GlobalConfig::set(crate::config::Config::default()).unwrap();
+        set_cfg(crate::config::Config::default());
     }
 
     fn waiters_of(key: &str) -> usize {
@@ -1247,7 +1268,7 @@ mod tests {
         waiter_setup();
         let mut cfg = GlobalConfig::get();
         cfg.pool_wait_timeout_ms = 1000;
-        GlobalConfig::set(cfg).unwrap();
+        set_cfg(cfg);
         let url = "pg://u:p@127.0.0.1:1/fifo";
         let dsn = Dsn::parse(url).unwrap();
         let key = dsn.canonical_key();
@@ -1341,6 +1362,7 @@ mod tests {
         dropping: mpsc::Sender<()>,
         go: Arc<(StdMutex<bool>, Condvar)>,
         unhealthy: bool,
+        panic: bool,
     }
 
     impl Drop for BlockingDrop {
@@ -1368,6 +1390,9 @@ mod tests {
             Ok(())
         }
         fn rollback(&mut self) -> Result<(), Error> {
+            if self.panic {
+                panic!("rollback boom");
+            }
             if self.unhealthy {
                 Err(Error::Driver("rollback failed".into()))
             } else {
@@ -1409,7 +1434,10 @@ mod tests {
     /// A persistent slot holding a blocking-drop connection, leased.
     type DropGate = Arc<(StdMutex<bool>, Condvar)>;
 
-    fn leased_blocking_slot(unhealthy: bool) -> (LeaseHandle, mpsc::Receiver<()>, DropGate) {
+    fn leased_blocking_slot(
+        unhealthy: bool,
+        panic: bool,
+    ) -> (LeaseHandle, mpsc::Receiver<()>, DropGate) {
         shutdown_all();
         let dsn = Dsn::parse("pg://u:p@127.0.0.1:1/drop_lock").unwrap();
         let key = dsn.canonical_key();
@@ -1421,6 +1449,7 @@ mod tests {
                 dropping: tx,
                 go: go.clone(),
                 unhealthy,
+                panic,
             }));
         });
         let lease = with_registry(|reg| {
@@ -1457,7 +1486,7 @@ mod tests {
     #[test]
     fn with_connection_drops_a_moved_on_connection_outside_the_lock() {
         let _g = TEST_LOCK.lock().unwrap();
-        let (lease, dropping, go) = leased_blocking_slot(false);
+        let (lease, dropping, go) = leased_blocking_slot(false, false);
         let l2 = lease.clone();
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -1477,7 +1506,7 @@ mod tests {
     #[test]
     fn release_persistent_drops_an_unhealthy_connection_outside_the_lock() {
         let _g = TEST_LOCK.lock().unwrap();
-        let (lease, dropping, go) = leased_blocking_slot(true);
+        let (lease, dropping, go) = leased_blocking_slot(true, false);
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
             release_persistent(lease, false);
@@ -1487,6 +1516,35 @@ mod tests {
         assert_registry_free(&go);
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(metrics().rollbacks_failed.load(Ordering::Relaxed) > 0);
+        waiter_teardown();
+    }
+
+    #[test]
+    fn release_persistent_survives_a_panicking_rollback() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let (lease, dropping, go) = leased_blocking_slot(false, true);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = catch_unwind(AssertUnwindSafe(|| release_persistent(lease, false)));
+            let _ = done_tx.send(r.is_err());
+        });
+        // The connection was dropped (outside the lock) and no Busy slot without a
+        // connection is left behind.
+        dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_registry_free(&go);
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "the panic propagates after the cleanup"
+        );
+        std::panic::set_hook(prev);
+        assert!(
+            connection_snapshots().is_empty(),
+            "{:?}",
+            connection_snapshots()
+        );
+        assert!(metrics().panics.load(Ordering::Relaxed) > 0);
         waiter_teardown();
     }
 }

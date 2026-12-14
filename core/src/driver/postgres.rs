@@ -11,12 +11,13 @@ use crate::dsn::{ColumnCase, Dsn, PgSslMode};
 use crate::error::{DbError, Error};
 use crate::tx::{TransactionState, TxSnapshot};
 use fallible_iterator::FallibleIterator;
-use postgres::types::Type;
 use postgres::{Client, NoTls, Row, RowIter, Statement};
 use postgres_openssl::MakeTlsConnector;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
+const STREAM_INTERRUPTED: &str =
+    "the stream was closed by another operation on this connection before all rows were fetched";
 const STMT_SAVEPOINT: &str = "RSDB_STMT";
 /// Hard timeout for session reset on release (plan: 5s).
 const SESSION_RESET_TIMEOUT_MS: u64 = 5_000;
@@ -41,6 +42,9 @@ pub struct PgConnection {
     /// `ROLLBACK TO SAVEPOINT` (the statement savepoint is raw SQL, so `tx`
     /// does not know it).
     stmt_savepoint_open: bool,
+    /// `close_stream()` drained rows the reader had not fetched: the next fetch
+    /// is an error, not a silent end of data.
+    stream_interrupted: bool,
 }
 
 struct PgLob {
@@ -215,7 +219,6 @@ impl PgConnection {
                         // TLS, handshake error) — retry without TLS. A server
                         // that *answered* (SQLSTATE: wrong password, db missing)
                         // proves TLS works, so that is never downgraded.
-                        let _ = &e;
                         pg.connect(NoTls).map_err(map_connect_err(dsn))?
                     }
                     other => other.map_err(map_connect_err(dsn))?,
@@ -231,6 +234,7 @@ impl PgConnection {
             statement_rollback: dsn.statement_rollback,
             read_only: dsn.access_mode == crate::dsn::AccessMode::ReadOnly,
             stmt_savepoint_open: false,
+            stream_interrupted: false,
             stmt_cache: StmtCache::new(cfg.stmt_cache_size),
         })
     }
@@ -491,6 +495,7 @@ impl PgConnection {
             })
             .collect();
         self.tx.statement_executed();
+        self.stream_interrupted = false;
         self.stream = Some(PgStream {
             iter,
             stmt,
@@ -503,8 +508,11 @@ impl PgConnection {
     /// Fetch up to `batch` rows of the open stream; `Ok(None)` when exhausted.
     pub fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
         let Some(st) = self.stream.as_mut() else {
-            // Closed by another operation (`beginTransaction()`, `commit()`, ...):
-            // end of data for the reader.
+            if std::mem::take(&mut self.stream_interrupted) {
+                return Err(Error::Driver(STREAM_INTERRUPTED.into()));
+            }
+            // Closed by another operation (`beginTransaction()`, `commit()`, ...)
+            // after the end was reached: end of data for the reader.
             return Ok(None);
         };
         if st.done {
@@ -544,7 +552,7 @@ impl PgConnection {
             let mut failed = false;
             while !st.done {
                 match st.iter.next() {
-                    Ok(Some(_)) => {}
+                    Ok(Some(_)) => self.stream_interrupted = true,
                     Ok(None) => st.done = true,
                     Err(_) => {
                         st.done = true;
@@ -779,6 +787,10 @@ impl PgConnection {
     }
 
     /// `lo_close` + forget. The server closes descriptors at transaction end anyway.
+    pub fn lob_open(&self) -> bool {
+        self.lob.is_some()
+    }
+
     pub fn close_lob(&mut self) {
         if let Some(l) = self.lob.take() {
             let _ = self.scalar::<i32>("SELECT lo_close($1) AS r", &[&l.fd]);
@@ -928,16 +940,12 @@ impl PgConnection {
         let sql = format!("FETCH ALL FROM {}", quote_ident(portal_name));
         let stmt = self.client.prepare(&sql).map_err(map_driver_err)?;
         let rows = self.client.query(&stmt, &[]).map_err(map_driver_err)?;
+        // FETCH ALL moves the cursor to the end but keeps the portal (and its
+        // resources) until the transaction ends: close it, or a loop of
+        // cursor calls inside one transaction accumulates portals.
+        let close = format!("CLOSE {}", quote_ident(portal_name));
+        self.client.batch_execute(&close).map_err(map_driver_err)?;
         rows_to_set(&rows, stmt.columns(), column_case)
-    }
-
-    /// Resolve a portal name string into a RowSet (used by PHP after OUT text bind).
-    pub fn materialize_refcursor_name(
-        &mut self,
-        name: &str,
-        column_case: ColumnCase,
-    ) -> Result<RowSet, Error> {
-        self.fetch_refcursor(name, column_case)
     }
 
     fn with_statement_savepoint<T>(
@@ -993,8 +1001,12 @@ impl PgConnection {
                 // that DISCARD would otherwise remove — Soft intentionally skips DEALLOCATE ALL.
                 self.client
                     .batch_execute(
-                        "RESET ALL; CLOSE ALL; UNLISTEN *; \
-                         SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES",
+                        // `SET SESSION AUTHORIZATION DEFAULT` is the statement of
+                        // DISCARD ALL that RESET ALL does not cover: a committed
+                        // `SET ROLE` would otherwise survive into the next lease.
+                        "SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL; \
+                         UNLISTEN *; SELECT pg_advisory_unlock_all(); \
+                         DISCARD TEMP; DISCARD SEQUENCES",
                     )
                     .map_err(map_driver_err)
             }
@@ -1108,7 +1120,6 @@ fn apply_column_case(name: &str, case: ColumnCase) -> String {
 }
 
 fn read_cell(row: &Row, idx: usize, col: &postgres::Column) -> Result<DbValue, Error> {
-    let _ = Type::TEXT;
     let raw: Option<Raw<'_>> = row
         .try_get(idx)
         .map_err(|e| Error::Driver(format!("column '{}': {}", col.name(), e)))?;
