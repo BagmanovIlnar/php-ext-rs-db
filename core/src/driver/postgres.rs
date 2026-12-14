@@ -16,8 +16,10 @@ use postgres_openssl::MakeTlsConnector;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-const STREAM_INTERRUPTED: &str =
+const STREAM_CLOSED: &str =
     "the stream was closed by another operation on this connection before all rows were fetched";
+const STREAM_REPLACED: &str =
+    "this statement's stream was replaced by another statement on this connection";
 const STMT_SAVEPOINT: &str = "RSDB_STMT";
 /// Hard timeout for session reset on release (plan: 5s).
 const SESSION_RESET_TIMEOUT_MS: u64 = 5_000;
@@ -42,9 +44,12 @@ pub struct PgConnection {
     /// `ROLLBACK TO SAVEPOINT` (the statement savepoint is raw SQL, so `tx`
     /// does not know it).
     stmt_savepoint_open: bool,
-    /// `close_stream()` drained rows the reader had not fetched: the next fetch
-    /// is an error, not a silent end of data.
-    stream_interrupted: bool,
+    /// Id of the next stream (never 0): a fetch names the stream it reads, so
+    /// an old statement never reads (or ends) a newer stream.
+    next_stream_id: u64,
+    /// The stream `close_stream()` closed last and whether rows were left
+    /// unread: its reader gets an error, not a silent end of data.
+    closed_stream: Option<(u64, bool)>,
 }
 
 struct PgLob {
@@ -63,6 +68,7 @@ const LO_RO: i32 = 0x4_0000;
 /// `Client`; nothing else may touch the client while the stream is open
 /// (`close_stream` runs first in every other statement path).
 struct PgStream {
+    id: u64,
     iter: RowIter<'static>,
     /// Keeps the column metadata (types, names) for the batches.
     stmt: Statement,
@@ -234,7 +240,8 @@ impl PgConnection {
             statement_rollback: dsn.statement_rollback,
             read_only: dsn.access_mode == crate::dsn::AccessMode::ReadOnly,
             stmt_savepoint_open: false,
-            stream_interrupted: false,
+            next_stream_id: 1,
+            closed_stream: None,
             stmt_cache: StmtCache::new(cfg.stmt_cache_size),
         })
     }
@@ -451,7 +458,7 @@ impl PgConnection {
         sql: &str,
         binds: &[BindSpec],
         column_case: ColumnCase,
-    ) -> Result<Vec<ColumnInfo>, Error> {
+    ) -> Result<(Vec<ColumnInfo>, u64), Error> {
         self.close_stream();
         self.close_lob();
         self.ensure_physical_tx()?;
@@ -468,7 +475,7 @@ impl PgConnection {
         sql: &str,
         binds: &[BindSpec],
         column_case: ColumnCase,
-    ) -> Result<Vec<ColumnInfo>, Error> {
+    ) -> Result<(Vec<ColumnInfo>, u64), Error> {
         for b in binds {
             b.check_lob_limit()?;
         }
@@ -495,26 +502,33 @@ impl PgConnection {
             })
             .collect();
         self.tx.statement_executed();
-        self.stream_interrupted = false;
+        let id = self.next_stream_id;
+        self.next_stream_id += 1;
         self.stream = Some(PgStream {
+            id,
             iter,
             stmt,
             column_case,
             done: false,
         });
-        Ok(info)
+        Ok((info, id))
     }
 
-    /// Fetch up to `batch` rows of the open stream; `Ok(None)` when exhausted.
-    pub fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
+    /// Fetch up to `batch` rows of the stream `id`; `Ok(None)` when exhausted.
+    pub fn fetch_stream(&mut self, id: u64, batch: usize) -> Result<Option<RowSet>, Error> {
         let Some(st) = self.stream.as_mut() else {
-            if std::mem::take(&mut self.stream_interrupted) {
-                return Err(Error::Driver(STREAM_INTERRUPTED.into()));
-            }
-            // Closed by another operation (`beginTransaction()`, `commit()`, ...)
-            // after the end was reached: end of data for the reader.
-            return Ok(None);
+            return match self.closed_stream {
+                // Closed by another operation (`beginTransaction()`, `commit()`, ...)
+                // before its end: an error, not a silent end of data.
+                Some((closed, true)) if closed == id => Err(Error::Driver(STREAM_CLOSED.into())),
+                // ... after the end was reached: end of data for the reader.
+                Some((closed, false)) if closed == id => Ok(None),
+                _ => Err(Error::Driver(STREAM_REPLACED.into())),
+            };
         };
+        if st.id != id {
+            return Err(Error::Driver(STREAM_REPLACED.into()));
+        }
         if st.done {
             return Ok(None);
         }
@@ -550,9 +564,10 @@ impl PgConnection {
     pub fn close_stream(&mut self) {
         if let Some(mut st) = self.stream.take() {
             let mut failed = false;
+            let mut unread = false;
             while !st.done {
                 match st.iter.next() {
-                    Ok(Some(_)) => self.stream_interrupted = true,
+                    Ok(Some(_)) => unread = true,
                     Ok(None) => st.done = true,
                     Err(_) => {
                         st.done = true;
@@ -560,11 +575,19 @@ impl PgConnection {
                     }
                 }
             }
+            self.closed_stream = Some((st.id, unread));
             if failed {
                 self.fail_op_savepoint();
             } else {
                 self.close_op_savepoint();
             }
+        }
+    }
+
+    /// `close_stream()` when `id` is the open stream (a statement's `free()`).
+    pub fn end_stream(&mut self, id: u64) {
+        if self.stream.as_ref().is_some_and(|st| st.id == id) {
+            self.close_stream();
         }
     }
 

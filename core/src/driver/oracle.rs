@@ -23,9 +23,12 @@ pub struct OracleConnection {
     access_mode: AccessMode,
     /// Open row stream (bug.md §9 P3 / §11.1), at most one per connection.
     stream: Option<OraStream>,
-    /// `close_stream()` found rows the reader had not fetched: the next fetch is
-    /// an error, not a silent end of data.
-    stream_interrupted: bool,
+    /// Id of the next stream (never 0): a fetch names the stream it reads, so
+    /// an old statement never reads (or ends) a newer stream.
+    next_stream_id: u64,
+    /// The stream `close_stream()` closed last and whether rows were left
+    /// unread: its reader gets an error, not a silent end of data.
+    closed_stream: Option<(u64, bool)>,
     /// Open LOB (bug.md §5.3 / §11.5): ODPI-C locators are ref-counted handles
     /// independent of the statement, so they are plain owned values here.
     lob: Option<OraLob>,
@@ -116,6 +119,7 @@ impl OracleLobKind {
 /// A lazily fetched SELECT. `rs` borrows `stmt`: the statement is boxed so its
 /// address never moves, and `rs` is declared first so it is dropped first.
 struct OraStream {
+    id: u64,
     rs: oracle::ResultSet<'static, Row>,
     kinds: Vec<ColKind>,
     columns: Vec<ColumnInfo>,
@@ -125,8 +129,10 @@ struct OraStream {
     stmt: Box<oracle::Statement>,
 }
 
-const STREAM_INTERRUPTED: &str =
+const STREAM_CLOSED: &str =
     "the stream was closed by another operation on this connection before all rows were fetched";
+const STREAM_REPLACED: &str =
+    "this statement's stream was replaced by another statement on this connection";
 
 impl OracleConnection {
     pub fn connect(dsn: &Dsn) -> Result<Self, Error> {
@@ -183,7 +189,8 @@ impl OracleConnection {
             tx: TransactionState::default(),
             access_mode: dsn.access_mode,
             stream: None,
-            stream_interrupted: false,
+            next_stream_id: 1,
+            closed_stream: None,
             lob: None,
             session_dirty: false,
         })
@@ -448,6 +455,27 @@ impl OracleConnection {
                     stmt.bind(bind_name, &OutString(s, out_varchar2_size(b.size)))
                         .map_err(map_err)?;
                 }
+                // IN/OUT LOB *with a value*: no temporary locator is created — the
+                // value travels as VARCHAR2 / RAW (PL/SQL converts), sized with the
+                // `setSize()` headroom like IN/OUT strings, and the OUT side is
+                // read back as text / bytes (see `read_out_bind`).
+                bind_type::CLOB if b.is_out && matches!(b.value, BindValue::String(_)) => {
+                    let BindValue::String(s) = &b.value else {
+                        unreachable!()
+                    };
+                    stmt.bind(bind_name, &OutString(s.as_str(), out_varchar2_size(b.size)))
+                        .map_err(map_err)?;
+                }
+                bind_type::BLOB if b.is_out && matches!(b.value, BindValue::Bytes(_)) => {
+                    let BindValue::Bytes(bts) = &b.value else {
+                        unreachable!()
+                    };
+                    stmt.bind(
+                        bind_name,
+                        &OutBytes(bts.as_slice(), out_varchar2_size(b.size)),
+                    )
+                    .map_err(map_err)?;
+                }
                 // Numeric OUT with a NULL input: bind a typed zero placeholder,
                 // the OUT assignment overwrites it.
                 bind_type::INTEGER if b.is_out && null => {
@@ -488,7 +516,7 @@ impl OracleConnection {
         sql: &str,
         binds: &[BindSpec],
         column_case: ColumnCase,
-    ) -> Result<Vec<ColumnInfo>, Error> {
+    ) -> Result<(Vec<ColumnInfo>, u64), Error> {
         self.close_stream();
         self.close_lob();
         for b in binds {
@@ -517,31 +545,39 @@ impl OracleConnection {
         if has_for_update(sql) {
             self.tx.statement_executed();
         }
-        self.stream_interrupted = false;
+        let id = self.next_stream_id;
+        self.next_stream_id += 1;
         self.stream = Some(OraStream {
+            id,
             rs,
             kinds,
             columns,
             done: false,
             stmt,
         });
-        Ok(self
+        let columns = self
             .stream
             .as_ref()
             .map(|s| s.columns.clone())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok((columns, id))
     }
 
-    /// Fetch up to `batch` rows of the open stream; `Ok(None)` when exhausted.
-    pub fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
+    /// Fetch up to `batch` rows of the stream `id`; `Ok(None)` when exhausted.
+    pub fn fetch_stream(&mut self, id: u64, batch: usize) -> Result<Option<RowSet>, Error> {
         let Some(st) = self.stream.as_mut() else {
-            if std::mem::take(&mut self.stream_interrupted) {
-                return Err(Error::Driver(STREAM_INTERRUPTED.into()));
-            }
-            // Closed by another operation (`beginTransaction()`, `commit()`, ...)
-            // after the end was reached: end of data for the reader.
-            return Ok(None);
+            return match self.closed_stream {
+                // Closed by another operation (`beginTransaction()`, `commit()`, ...)
+                // before its end: an error, not a silent end of data.
+                Some((closed, true)) if closed == id => Err(Error::Driver(STREAM_CLOSED.into())),
+                // ... after the end was reached: end of data for the reader.
+                Some((closed, false)) if closed == id => Ok(None),
+                _ => Err(Error::Driver(STREAM_REPLACED.into())),
+            };
         };
+        if st.id != id {
+            return Err(Error::Driver(STREAM_REPLACED.into()));
+        }
         if st.done {
             return Ok(None);
         }
@@ -595,7 +631,15 @@ impl OracleConnection {
     pub fn close_stream(&mut self) {
         if let Some(mut st) = self.stream.take() {
             // Exact: one more row means the reader had not seen the end.
-            self.stream_interrupted = !st.done && matches!(st.rs.next(), Some(Ok(_)));
+            let unread = !st.done && matches!(st.rs.next(), Some(Ok(_)));
+            self.closed_stream = Some((st.id, unread));
+        }
+    }
+
+    /// `close_stream()` when `id` is the open stream (a statement's `free()`).
+    pub fn end_stream(&mut self, id: u64) {
+        if self.stream.as_ref().is_some_and(|st| st.id == id) {
+            self.close_stream();
         }
     }
 
@@ -935,6 +979,18 @@ fn bind_to_box(
     }
 }
 
+/// IN/OUT RAW bind with an explicit buffer size (a BLOB-typed bind that carries a value).
+struct OutBytes<'a>(&'a [u8], u32);
+
+impl ToSql for OutBytes<'_> {
+    fn oratype(&self, _conn: &Connection) -> oracle::Result<OracleType> {
+        Ok(OracleType::Raw(self.1.max(self.0.len() as u32)))
+    }
+    fn to_sql(&self, val: &mut oracle::SqlValue) -> oracle::Result<()> {
+        val.set(&self.0.to_vec())
+    }
+}
+
 /// IN/OUT VARCHAR2 bind with an explicit buffer size (see [`oracle::sql_type::ToSql`]).
 struct OutString<'a>(&'a str, u32);
 
@@ -973,26 +1029,40 @@ fn read_out_bind(
             })
         }
         bind_type::BLOB => {
-            let v: Option<oracle::sql_type::Blob> = stmt.bind_value(name).map_err(map_err)?;
-            match v {
-                None => Ok(BindValue::Null),
-                Some(b) => Ok(BindValue::Bytes(read_whole_lob(
+            // A locator bind (NULL input) is read as the LOB; a RAW bind (a value
+            // input, see `build_statement`) comes back as bytes.
+            let locator: Result<Option<oracle::sql_type::Blob>, _> = stmt.bind_value(name);
+            match locator {
+                Ok(Some(b)) => Ok(BindValue::Bytes(read_whole_lob(
                     OracleLobKind::Blob(b),
                     max,
                     name,
                 )?)),
+                Ok(None) => Ok(BindValue::Null),
+                Err(_) => {
+                    let v: Option<Vec<u8>> = stmt.bind_value(name).map_err(map_err)?;
+                    Ok(v.map(BindValue::Bytes).unwrap_or(BindValue::Null))
+                }
             }
         }
         bind_type::CLOB => {
-            let v: Option<oracle::sql_type::Clob> = stmt.bind_value(name).map_err(map_err)?;
-            let Some(c) = v else {
-                return Ok(BindValue::Null);
-            };
-            let bytes = read_whole_lob(OracleLobKind::Clob(c), max, name)?;
-            Ok(match String::from_utf8(bytes) {
-                Ok(s) => BindValue::String(s),
-                Err(e) => BindValue::Bytes(e.into_bytes()),
-            })
+            // A locator bind (NULL input) is read as the LOB; a VARCHAR2 bind (a
+            // value input) comes back as text.
+            let locator: Result<Option<oracle::sql_type::Clob>, _> = stmt.bind_value(name);
+            match locator {
+                Ok(None) => Ok(BindValue::Null),
+                Ok(Some(c)) => {
+                    let bytes = read_whole_lob(OracleLobKind::Clob(c), max, name)?;
+                    Ok(match String::from_utf8(bytes) {
+                        Ok(s) => BindValue::String(s),
+                        Err(e) => BindValue::Bytes(e.into_bytes()),
+                    })
+                }
+                Err(_) => {
+                    let v: Option<String> = stmt.bind_value(name).map_err(map_err)?;
+                    Ok(v.map(BindValue::String).unwrap_or(BindValue::Null))
+                }
+            }
         }
         _ => {
             let v: Option<String> = stmt.bind_value(name).map_err(map_err)?;

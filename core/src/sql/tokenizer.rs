@@ -367,7 +367,12 @@ fn state_word_pair(prev: &str, word: &str, at_start: bool) -> bool {
     match (prev, word) {
         ("ALTER", "SESSION") => true,
         ("SET", "ROLE" | "CONSTRAINT" | "CONSTRAINTS") => at_start,
-        ("DBMS_SESSION", w) => w.starts_with("SET_"),
+        // SESSION_TRACE_ENABLE: SQL trace (optionally with bind values) stays on
+        // until SESSION_TRACE_DISABLE — not undone by RESET_PACKAGE, so the
+        // connection is closed instead of reused.
+        ("DBMS_SESSION", w) => w.starts_with("SET_") || w == "SESSION_TRACE_ENABLE",
+        // DBMS_MONITOR: session / client / service-module-action traces, database-wide.
+        ("DBMS_MONITOR", _) => true,
         _ => false,
     }
 }
@@ -567,6 +572,20 @@ fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
     let mut prev = String::new();
     let mut qualified = false;
     while i < bytes.len() {
+        // `EXECUTE IMMEDIATE '<one string literal>'`: the literal is judged like
+        // the block itself (`'COMMIT'`, `'BEGIN … COMMIT; END'`) — refused here,
+        // like every other transaction control behind the bookkeeping. Checked
+        // before the generic skip, which would consume the literal.
+        if prev == "IMMEDIATE" && bytes[i] == b'\'' {
+            if let Some(adv) = skip_string_literal(sql, i) {
+                let text = sql[i + 1..i + adv - 1].replace("''", "'");
+                if let Some(msg) = find_commit_rollback_in_block(&text) {
+                    return Some(format!(
+                        "EXECUTE IMMEDIATE: {msg} (dynamic SQL is judged by its one literal)"
+                    ));
+                }
+            }
+        }
         if let Some(adv) = try_skip_non_code(sql, i) {
             i += adv;
             continue;
@@ -592,6 +611,18 @@ fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
             i += 1;
         }
         let word = sql[start..i].to_ascii_uppercase();
+        // `DBMS_TRANSACTION.COMMIT` and the other procedures are COMMIT/ROLLBACK/
+        // SAVEPOINT by package (Oracle documents COMMIT as the equivalent of the
+        // SQL statement) — anywhere in the block; only the two read-only functions
+        // are left through.
+        if prev == "DBMS_TRANSACTION"
+            && qualified
+            && !matches!(word.as_str(), "LOCAL_TRANSACTION_ID" | "TRANSACTION_ID")
+        {
+            return Some(format!(
+                "DBMS_TRANSACTION.{word} inside an anonymous block is not allowed: it ends or splits the transaction the extension owns"
+            ));
+        }
         // `COMMIT`/`ROLLBACK`/`RELEASE` are statements only at the start of a
         // statement: after `;` or a block opener (the user block is wrapped in
         // `BEGIN … END`, so the first word counts). As column, variable or field
@@ -892,6 +923,17 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
             return Some(adv);
         }
     }
+    // Oracle `nq'…'` (national-character q-quote): the prefix is `n` + `q'…'`.
+    if word_start
+        && (bytes[i] == b'n' || bytes[i] == b'N')
+        && i + 2 < bytes.len()
+        && (bytes[i + 1] == b'q' || bytes[i + 1] == b'Q')
+        && bytes[i + 2] == b'\''
+    {
+        if let Some(adv) = skip_oracle_q_quote(sql, i + 1) {
+            return Some(adv + 1);
+        }
+    }
     // String literal '
     if bytes[i] == b'\'' {
         return skip_string_literal(sql, i);
@@ -989,18 +1031,20 @@ fn skip_oracle_q_quote(sql: &str, i: usize) -> Option<usize> {
         return None;
     }
     // Paired delimiters close with their partner: q'[...]' q'{...}' q'(...)' q'<...>';
-    // any other byte closes with itself (q'x...x').
-    let close = match delim {
-        b'[' => b']',
-        b'{' => b'}',
-        b'(' => b')',
-        b'<' => b'>',
-        other => other,
+    // any other character — single- or multi-byte (Oracle allows both, e.g.
+    // q'я…я') — closes with itself.
+    let delim_len = sql[i + 2..].chars().next()?.len_utf8();
+    let close: &[u8] = match delim {
+        b'[' => b"]",
+        b'{' => b"}",
+        b'(' => b")",
+        b'<' => b">",
+        _ => &bytes[i + 2..i + 2 + delim_len],
     };
-    let mut j = i + 3;
+    let mut j = i + 2 + delim_len;
     while j < bytes.len() {
-        if bytes[j] == close && j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-            return Some(j + 2 - i);
+        if bytes[j..].starts_with(close) && bytes[j + close.len()..].starts_with(b"'") {
+            return Some(j + close.len() + 1 - i);
         }
         j += 1;
     }
@@ -1181,6 +1225,61 @@ mod tests {
         let sql = "BEGIN NULL; COMMIT; END;";
         let p = ParsedSql::parse(DriverKind::Pg, sql);
         assert_eq!(p.kind, QueryKind::Rejected);
+    }
+
+    #[test]
+    fn transaction_control_by_package_or_dynamic_sql_is_refused() {
+        for s in [
+            "BEGIN DBMS_TRANSACTION.COMMIT; END;",
+            "begin dbms_transaction.commit; end;",
+            "BEGIN DBMS_TRANSACTION.ROLLBACK; END;",
+            "BEGIN DBMS_TRANSACTION.COMMIT_COMMENT('x'); END;",
+            "BEGIN DBMS_TRANSACTION.SAVEPOINT('s'); END;",
+            "BEGIN EXECUTE IMMEDIATE 'COMMIT'; END;",
+            "begin execute immediate 'BEGIN INSERT INTO t VALUES (1); COMMIT; END'; end;",
+            "BEGIN EXECUTE IMMEDIATE 'ROLLBACK'; END;",
+        ] {
+            let msg = find_commit_rollback_in_block(s).unwrap_or_default();
+            assert!(!msg.is_empty(), "{s}");
+            let p = ParsedSql::parse(DriverKind::Oci8, s);
+            assert_eq!(p.kind, QueryKind::Rejected, "{s}");
+        }
+        // read-only functions of the package, and the allowed savepoint form in dynamic SQL
+        for s in [
+            "BEGIN :id := DBMS_TRANSACTION.LOCAL_TRANSACTION_ID; END;",
+            "BEGIN EXECUTE IMMEDIATE 'ROLLBACK TO SAVEPOINT s'; END;",
+        ] {
+            assert!(find_commit_rollback_in_block(s).is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn oracle_nq_and_multibyte_q_delimiters() {
+        for s in [
+            "SELECT nq'!it's :not_a_bind!' AS s, :id AS i FROM dual",
+            "SELECT q'я it's я' AS s, :id AS i FROM dual",
+            "SELECT Q'≤ a '' b ≥' AS s, :id AS i FROM dual",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Oci8, s);
+            assert_eq!(p.placeholders.len(), 1, "{s}");
+            assert_eq!(p.placeholders[0].name, "id", "{s}");
+        }
+        // an identifier starting with nq is not a literal prefix
+        let p = ParsedSql::parse(DriverKind::Oci8, "SELECT nq_value, :id FROM dual");
+        assert_eq!(p.placeholders.len(), 1);
+    }
+
+    #[test]
+    fn sql_trace_is_session_state_the_reset_cannot_undo() {
+        assert!(alters_session_state(
+            "BEGIN DBMS_SESSION.SESSION_TRACE_ENABLE(waits => TRUE, binds => TRUE); END;"
+        ));
+        assert!(alters_session_state(
+            "BEGIN DBMS_MONITOR.SESSION_TRACE_ENABLE; END;"
+        ));
+        assert!(!alters_session_state(
+            "BEGIN DBMS_SESSION.RESET_PACKAGE; END;"
+        ));
     }
 
     #[test]

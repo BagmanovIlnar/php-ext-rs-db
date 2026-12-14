@@ -112,6 +112,9 @@ $db->rollBack();                                     // объект удалё�
 - Поток `executeStreaming()` закрывается теми же операциями; уже выбранные строки остаются доступными, а следующий
   `fetchRow()` бросает `RsDataBaseException` «the stream was closed by another operation on this connection before all
   rows were fetched» — обрыв выборки никогда не происходит молча. Поток, дошедший до конца, возвращает `null`.
+- Поток принадлежит оператору, который его открыл: после нового `executeStreaming()` на том же соединении
+  `fetchRow()` старого оператора бросает «this statement's stream was replaced by another statement on this
+  connection» (он никогда не читает строки чужого запроса), а `free()` старого оператора новый поток не закрывает.
 - Один LOB на соединение — это ещё и **один действующий объект**: после нового `fetchLobStream()` старый объект
   `RsDataBaseLob` на любой операции отвечает «the LOB is no longer active», а не читает/пишет новый LOB.
 - `write()` в LOB с `isWritable() === false` отклоняется расширением (Oracle: только `SELECT … FOR UPDATE`,

@@ -111,6 +111,8 @@ struct RunOutput {
     out_values: Vec<(usize, BindValue)>,
     /// `false` for kinds whose rowset is internal (blocks, RETURNING INTO).
     expose_rows: bool,
+    /// The driver's id of the stream a streaming SELECT opened (`None` otherwise).
+    stream_id: Option<u64>,
 }
 
 /// PHP class `RsDataBasePrepare` (final). Created only by `RsDataBaseConnect::prepare()`.
@@ -142,7 +144,9 @@ impl RsDataBasePrepare {
             return Ok(());
         }
         let batch = self.cursor.batch();
-        match run_on_connection(&self.state, |c| c.fetch_stream(batch)) {
+        // `None` cannot happen here (`needs_refill` is streaming-only); 0 is never a real id.
+        let id = self.cursor.stream_id().unwrap_or(0);
+        match run_on_connection(&self.state, |c| c.fetch_stream(id, batch)) {
             Ok(Some(rs)) => {
                 crate::metrics::metrics()
                     .rows_returned
@@ -378,7 +382,7 @@ impl RsDataBasePrepare {
                 // `refill()` pulls batches on demand.
                 let specs: Vec<BindSpec> = resolved.iter().map(|r| r.to_spec()).collect();
                 let sql_text = parsed.converted_sql.clone();
-                let columns = run_on_connection(&self.state, |c| {
+                let (columns, stream_id) = run_on_connection(&self.state, |c| {
                     c.open_stream(&sql_text, &specs, column_case)
                 })?;
                 Ok(RunOutput {
@@ -391,6 +395,7 @@ impl RsDataBasePrepare {
                     ),
                     out_values: Vec::new(),
                     expose_rows: true,
+                    stream_id: Some(stream_id),
                 })
             }
             QueryKind::Select | QueryKind::Dml => {
@@ -403,6 +408,7 @@ impl RsDataBasePrepare {
                     outcome,
                     out_values: Vec::new(),
                     expose_rows: true,
+                    stream_id: None,
                 })
             }
             QueryKind::ReturningInto if driver == DriverKind::Pg => {
@@ -428,6 +434,7 @@ impl RsDataBasePrepare {
                     outcome,
                     out_values,
                     expose_rows: false,
+                    stream_id: None,
                 })
             }
         }
@@ -519,6 +526,7 @@ impl RsDataBasePrepare {
             outcome,
             out_values,
             expose_rows: false,
+            stream_id: None,
         })
     }
 
@@ -594,6 +602,7 @@ impl RsDataBasePrepare {
             outcome: ExecuteOutcome::empty_ok(0),
             out_values,
             expose_rows: false,
+            stream_id: None,
         })
     }
 
@@ -627,12 +636,19 @@ impl RsDataBasePrepare {
                 if r.type_name != bind_type::CURSOR {
                     continue;
                 }
-                let portal = match val {
-                    BindValue::String(s) if !s.is_empty() => s.clone(),
-                    _ => continue,
+                // A NULL refcursor (or an empty portal name) is a NULL result:
+                // written like a cursor, never left as the previous value.
+                if r.by_ref && !matches!(val, BindValue::String(s) if !s.is_empty()) {
+                    if let Some(dst) = r.state.borrow_mut().value.as_mut() {
+                        write_reference(dst, Zval::null());
+                    }
+                    continue;
+                }
+                let BindValue::String(portal) = val else {
+                    continue;
                 };
                 let rowset =
-                    run_on_connection(&self.state, |c| c.fetch_refcursor(&portal, column_case))?;
+                    run_on_connection(&self.state, |c| c.fetch_refcursor(portal, column_case))?;
                 if r.by_ref {
                     let cursor = RsDataBaseCursor::new_from_rowset(self.state.clone(), rowset);
                     let z = ZendClassObject::new(cursor)
@@ -691,8 +707,10 @@ impl RsDataBasePrepare {
                 if run.expose_rows {
                     self.cursor.set(run.outcome.rowset.clone());
                 }
-                if let (Some(batch), Some(rs)) = (stream_batch, run.outcome.rowset.as_ref()) {
-                    self.cursor.start_stream(rs.columns.clone(), batch);
+                if let (Some(batch), Some(rs), Some(id)) =
+                    (stream_batch, run.outcome.rowset.as_ref(), run.stream_id)
+                {
+                    self.cursor.start_stream(rs.columns.clone(), batch, id);
                 }
                 // OUT scalar values (non-cursor) after complete success (REF
                 // CURSORs are already resolved above).
@@ -1185,13 +1203,17 @@ impl RsDataBasePrepare {
     pub fn free(&mut self) -> PhpResult<()> {
         guard(|| {
             self.freed = true;
+            // End this statement's streaming SELECT (by id: a newer statement's
+            // stream is not ours to close) so the connection is free.
+            let stream_id = self.cursor.stream_id();
             self.cursor.clear();
-            // End a streaming SELECT so the connection is free for the next statement.
-            let state = self.state.clone();
-            let _ = run_on_connection(&state, |c| {
-                c.close_stream();
-                Ok(())
-            });
+            if let Some(id) = stream_id {
+                let state = self.state.clone();
+                let _ = run_on_connection(&state, |c| {
+                    c.end_stream(id);
+                    Ok(())
+                });
+            }
             self.executed = false;
             for b in self.binds.drain(..) {
                 b.state.borrow_mut().invalidate();

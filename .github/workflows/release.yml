@@ -5,8 +5,9 @@ on:
     tags:
       - 'v*'
 
+# Least privilege: only the publish job writes to the repository.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,6 +24,8 @@ jobs:
         ts: [nts, zts]
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: shivammathur/setup-php@v2
         with:
@@ -69,6 +72,8 @@ jobs:
         ts: [nts, zts]
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       # ext-php-rs needs nightly on Windows (vectorcall ABI).
       - uses: dtolnay/rust-toolchain@nightly
@@ -119,8 +124,12 @@ jobs:
     name: GitHub Release
     needs: [build-unix, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
         uses: actions/download-artifact@v5

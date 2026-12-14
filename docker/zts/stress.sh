@@ -24,13 +24,18 @@ echo '== PHPT suite on ZTS =='
 export RSDB_STUB="${RSDB_STUB:-/src/stubs/rs_database_connect.stub.php}"   # 007_stub_sync.phpt: skipped without it
 RT=/tmp/run-tests.php
 PHP_BRANCH="PHP-$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
-if ! curl -fsSL --max-time 30 "https://raw.githubusercontent.com/php/php-src/${PHP_BRANCH}/run-tests.php" -o "$RT"; then
-  # A skipped PHPT suite must never pass CI: only an explicit offline run may skip it.
+# A missing, empty or broken run-tests.php must never pass as a green PHPT run:
+# only an explicit offline run may skip the suite.
+if ! curl -fsSL --max-time 30 "https://raw.githubusercontent.com/php/php-src/${PHP_BRANCH}/run-tests.php" -o "$RT" \
+  || ! php -l "$RT" >/dev/null 2>&1 \
+  || ! grep -q '^function run_test' "$RT"; then
+  rm -f "$RT"
   if [ "${RSDB_PHPT_OFFLINE:-0}" = 1 ]; then
-    echo "note: could not fetch run-tests.php (offline), PHPT skipped (RSDB_PHPT_OFFLINE=1)"
+    echo "note: could not fetch a valid run-tests.php (offline), PHPT skipped (RSDB_PHPT_OFFLINE=1)"
+  else
+    echo "error: could not fetch a valid run-tests.php; set RSDB_PHPT_OFFLINE=1 to skip PHPT explicitly" >&2
+    exit 1
   fi
-  echo "error: could not fetch run-tests.php; set RSDB_PHPT_OFFLINE=1 to skip PHPT explicitly" >&2
-  exit 1
 fi
 if [ -s "$RT" ]; then
   rm -rf /tmp/phpt && mkdir -p /tmp/phpt && cp tests/phpt/*.phpt /tmp/phpt/ && cd /tmp/phpt

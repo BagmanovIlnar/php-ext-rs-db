@@ -108,24 +108,29 @@ pub trait DatabaseDriver: Send {
     /// Snapshot of the driver-owned transaction state (level, physical, aborted).
     fn tx_state(&self) -> TxSnapshot;
 
-    /// Open a streaming SELECT (bug.md §9 P3, §11.1); returns the column list.
-    /// One stream per connection; any other statement closes it first.
+    /// Open a streaming SELECT (bug.md §9 P3, §11.1); returns the column list and
+    /// the id of the new stream. One stream per connection; any other statement
+    /// closes it first.
     fn open_stream(
         &mut self,
         _sql: &str,
         _binds: &[BindSpec],
         _column_case: ColumnCase,
-    ) -> Result<Vec<ColumnInfo>, Error> {
+    ) -> Result<(Vec<ColumnInfo>, u64), Error> {
         Err(Error::Driver(
             "streaming is not supported by this driver".into(),
         ))
     }
-    /// Fetch up to `batch` rows; `Ok(None)` when exhausted.
-    fn fetch_stream(&mut self, _batch: usize) -> Result<Option<RowSet>, Error> {
+    /// Fetch up to `batch` rows of the stream `id`; `Ok(None)` when exhausted.
+    /// An error when that stream was closed by another operation before its end
+    /// or replaced by a newer stream: a statement never reads another statement's rows.
+    fn fetch_stream(&mut self, _id: u64, _batch: usize) -> Result<Option<RowSet>, Error> {
         Err(Error::Driver("no open stream".into()))
     }
-    /// Drop the open stream (if any).
+    /// Drop the open stream (if any): every other operation on the connection calls this first.
     fn close_stream(&mut self) {}
+    /// Drop the open stream only if it is `id`: a statement's `free()` must not end a newer stream.
+    fn end_stream(&mut self, _id: u64) {}
     /// Whether the pool may hand this connection to the next lease after the
     /// session reset (false: the application changed state the reset undoes not).
     fn session_reusable(&self) -> bool {
@@ -268,14 +273,17 @@ impl DatabaseDriver for postgres::PgConnection {
         sql: &str,
         binds: &[BindSpec],
         cc: ColumnCase,
-    ) -> Result<Vec<ColumnInfo>, Error> {
+    ) -> Result<(Vec<ColumnInfo>, u64), Error> {
         postgres::PgConnection::open_stream(self, sql, binds, cc)
     }
-    fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
-        postgres::PgConnection::fetch_stream(self, batch)
+    fn fetch_stream(&mut self, id: u64, batch: usize) -> Result<Option<RowSet>, Error> {
+        postgres::PgConnection::fetch_stream(self, id, batch)
     }
     fn close_stream(&mut self) {
         postgres::PgConnection::close_stream(self)
+    }
+    fn end_stream(&mut self, id: u64) {
+        postgres::PgConnection::end_stream(self, id)
     }
     fn open_lob(&mut self, sql: &str, binds: &[BindSpec], column: &str) -> Result<LobInfo, Error> {
         postgres::PgConnection::open_lob(self, sql, binds, column)
@@ -363,14 +371,17 @@ impl DatabaseDriver for oracle::OracleConnection {
         sql: &str,
         binds: &[BindSpec],
         cc: ColumnCase,
-    ) -> Result<Vec<ColumnInfo>, Error> {
+    ) -> Result<(Vec<ColumnInfo>, u64), Error> {
         oracle::OracleConnection::open_stream(self, sql, binds, cc)
     }
-    fn fetch_stream(&mut self, batch: usize) -> Result<Option<RowSet>, Error> {
-        oracle::OracleConnection::fetch_stream(self, batch)
+    fn fetch_stream(&mut self, id: u64, batch: usize) -> Result<Option<RowSet>, Error> {
+        oracle::OracleConnection::fetch_stream(self, id, batch)
     }
     fn close_stream(&mut self) {
         oracle::OracleConnection::close_stream(self)
+    }
+    fn end_stream(&mut self, id: u64) {
+        oracle::OracleConnection::end_stream(self, id)
     }
     fn open_lob(&mut self, sql: &str, binds: &[BindSpec], column: &str) -> Result<LobInfo, Error> {
         oracle::OracleConnection::open_lob(self, sql, binds, column)

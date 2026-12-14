@@ -890,6 +890,50 @@ while ($se->fetchRow() !== null) { }
 $db->prepare('SELECT 1 AS x')->execute();
 must_true($se->fetchRow() === null, 'a finished stream is end-of-data after another statement');
 
+// ---- audit round 15 ----
+// streams belong to the statement that opened them: an old statement never reads a newer stream, nor closes it
+$q1 = $db->prepare('SELECT i AS n FROM generate_series(1, 50) AS i');
+$q2 = $db->prepare("SELECT 'q2-' || i AS n FROM generate_series(1, 50) AS i");
+$q1->executeStreaming(1);
+$q2->executeStreaming(1);
+$q1r = null;
+try {
+    $q1r = $q1->fetchRow();
+} catch (RsDataBaseException $e) {
+    $q1r = $e->getMessage();
+}
+must_true(is_string($q1r) && str_contains($q1r, 'replaced by another statement'), 'an old statement does not read the newer stream: ' . var_export($q1r, true));
+$q1->free();
+$q2r = $q2->fetchRow();
+$q2r2 = null;
+try {
+    $q2r2 = $q2->fetchRow();
+} catch (RsDataBaseException $e) {
+    $q2r2 = $e->getMessage();
+}
+must_true(($q2r['N'] ?? '') === 'q2-1' && ($q2r2['N'] ?? '') === 'q2-2', 'free() of the old statement leaves the newer stream open: ' . var_export([$q2r, $q2r2], true));
+$q2->free();
+
+// OUT CURSOR that comes back NULL is written as null, not left as the previous value
+$db->beginTransaction();
+$cur = 'OLD';
+$nc = $db->prepare('BEGIN :rc := NULL; END;');
+$nc->bind('rc', $cur, -1, RsDataBasePrepare::CURSOR);
+$nc->execute();
+$db->rollBack();
+must_true($cur === null, 'NULL OUT cursor writes null: ' . var_export($cur, true));
+
+// the internal savepoint prefix is reserved
+$refused = false;
+$db->beginTransaction();
+try {
+    $db->savepoint('rsdb_1_2');
+} catch (RsDataBaseException $e) {
+    $refused = str_contains($e->getMessage(), "internal prefix 'RSDB_'");
+}
+$db->rollBack();
+must_true($refused, "savepoint name with the internal prefix is refused");
+
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();
 must_true($stats['queries'] >= 200, 'queries=' . $stats['queries']);

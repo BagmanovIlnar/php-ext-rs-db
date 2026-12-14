@@ -554,5 +554,54 @@ $q = $tx->prepare('SELECT :c AS v FROM dual');
 $q->bindValue('c', [10, '20', null], -1, RsDataBasePrepare::COLLECTION, 'D_CL_STR');
 must_true($q->execute() && $q->fetchRow()['V'] === '10,20,', 'legacy comma list of integers, strings and NULL: ' . var_export([$q->getErrorInfo(), $q->fetchRow()], true));
 
+// ---- audit round 15 ----
+// transaction control by package or by a literal dynamic SQL call is refused at prepare(): both committed behind the
+// bookkeeping (level stayed 1, rollBack() undid nothing)
+foreach (['BEGIN DBMS_TRANSACTION.COMMIT; END;', 'begin dbms_transaction.rollback; end;', "BEGIN EXECUTE IMMEDIATE 'COMMIT'; END;", "begin execute immediate 'BEGIN NULL; COMMIT; END'; end;"] as $sql) {
+    $refused = false;
+    try {
+        $tx->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'not allowed');
+    }
+    must_true($refused, "refused: $sql");
+}
+// Oracle alternative quoting: nq'…' and a multi-byte q'…' delimiter keep the placeholders right
+foreach (["SELECT nq'!it's :not_a_bind!' AS s, :id AS i FROM dual", "SELECT q'я it's я' AS s, :id AS i FROM dual"] as $sql) {
+    $lq = $tx->prepare($sql);
+    $lq->bindValue('id', 5);
+    $lq->execute();
+    $row = $lq->fetchRow();
+    must_true(($row['I'] ?? 0) === 5 && str_contains((string) ($row['S'] ?? ''), "it's"), "alternative quoting keeps :id: $sql " . var_export([$row, $lq->getErrorInfo()], true));
+}
+
+// IN/OUT CLOB / BLOB with a value: travels as VARCHAR2 / RAW with the setSize() headroom, read back as text / bytes
+// (the OUT read used to fail with "invalid type conversion from NVARCHAR2 to Clob")
+$v = 'abc';
+$io = $tx->prepare("DECLARE l CLOB; BEGIN :c := :c || '_tail'; END;");
+$io->bind('c', $v, 4000, RsDataBasePrepare::CLOB);
+must_true($io->execute() && $v === 'abc_tail', 'IN/OUT CLOB with a value: ' . var_export([$v, $io->getErrorInfo()], true));
+$bv = hex2bin('00ff');
+$io = $tx->prepare('BEGIN :b := :b || :b; END;');
+$io->bind('b', $bv, 4000, RsDataBasePrepare::BLOB);
+must_true($io->execute() && $bv === hex2bin('00ff00ff'), 'IN/OUT BLOB with a value: ' . var_export([$bv, $io->getErrorInfo()], true));
+
+// streams belong to the statement that opened them (same contract as PostgreSQL)
+$s1 = $tx->prepare('SELECT level AS n FROM dual CONNECT BY level <= 50');
+$s2 = $tx->prepare("SELECT 'q2-' || level AS n FROM dual CONNECT BY level <= 50");
+$s1->executeStreaming(1);
+$s2->executeStreaming(1);
+$s1r = null;
+try {
+    $s1r = $s1->fetchRow();
+} catch (RsDataBaseException $e) {
+    $s1r = $e->getMessage();
+}
+must_true(is_string($s1r) && str_contains($s1r, 'replaced by another statement'), 'an old statement does not read the newer stream: ' . var_export($s1r, true));
+$s1->free();
+$s2r = $s2->fetchRow();
+must_true(($s2r['N'] ?? '') === 'q2-1', 'free() of the old statement leaves the newer stream open: ' . var_export($s2r, true));
+$s2->free();
+
 fwrite(STDOUT, "smoke_oracle OK\n");
 exit(0);

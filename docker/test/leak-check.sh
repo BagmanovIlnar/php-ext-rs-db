@@ -28,15 +28,19 @@ analyze() {
 # extension frames must be reported, MINIT INI allocations and a clean log must
 # not (valgrind-samples/*.log). A green run with a dead pattern proved nothing once.
 self_test() {
-  local f name
+  local f name n=0
   for f in "$(dirname "$0")"/valgrind-samples/*.log; do
+    [ -f "$f" ] || continue
+    n=$((n + 1))
     name="$(basename "$f" .log)"
     case "$name" in
       bad-*) analyze "$f" | grep -q . || { echo "LEAK CHECK FAILED: analyzer self-test: $name.log not reported"; exit 1; } ;;
       *)     analyze "$f" | grep -q . && { echo "LEAK CHECK FAILED: analyzer self-test: $name.log reported"; exit 1; } ;;
     esac
   done
-  echo 'analyzer self-test OK'
+  # No fixtures, no proof: a loop over a literal glob matched nothing.
+  [ "$n" -ge 4 ] || { echo "LEAK CHECK FAILED: analyzer self-test: $n fixture(s) found, 4 expected"; exit 1; }
+  echo "analyzer self-test OK ($n fixtures)"
 }
 if [ "${1:-}" = --self-test ]; then self_test; exit 0; fi
 self_test

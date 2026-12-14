@@ -33,6 +33,8 @@ pub struct RowCursor {
     pos: usize,
     /// `Some(batch_size)` while rows are still expected from the server.
     stream: Option<usize>,
+    /// The driver's id of that stream: every fetch names it.
+    stream_id: Option<u64>,
 }
 
 impl RowCursor {
@@ -51,16 +53,23 @@ impl RowCursor {
     /// Drop the held result and end streaming.
     pub fn clear(&mut self) {
         self.stream = None;
+        self.stream_id = None;
         self.set(None);
     }
 
-    /// Start streaming: `batch` rows are pulled per refill.
-    pub fn start_stream(&mut self, columns: Vec<crate::driver::ColumnInfo>, batch: usize) {
+    /// Start streaming: `batch` rows are pulled per refill, from the driver's stream `id`.
+    pub fn start_stream(&mut self, columns: Vec<crate::driver::ColumnInfo>, batch: usize, id: u64) {
         self.set(Some(RowSet {
             columns,
             rows: Vec::new(),
         }));
         self.stream = Some(batch.max(1));
+        self.stream_id = Some(id);
+    }
+
+    /// The driver's id of the open stream (`None` when not streaming).
+    pub fn stream_id(&self) -> Option<u64> {
+        self.stream_id
     }
 
     /// Streaming active and more rows may come from the server.

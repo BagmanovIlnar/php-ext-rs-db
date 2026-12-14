@@ -312,7 +312,7 @@ pub fn reconnect_state(state: &StateRef) -> Result<(), Error> {
 /// `beginTransaction()` logic: level 1 sends nothing (PostgreSQL ensures `BEGIN`),
 /// level >= 2 creates `SAVEPOINT RSDB_{slot}_{level}`.
 pub fn begin_tx(state: &StateRef) -> Result<(), Error> {
-    let (new_level, name, driver) = {
+    let (new_level, name) = {
         let s = state.borrow();
         s.ensure_usable()?;
         if s.tx.failed {
@@ -321,9 +321,8 @@ pub fn begin_tx(state: &StateRef) -> Result<(), Error> {
             ));
         }
         let level = s.tx.level + 1;
-        (level, s.savepoint_name(level), s.driver)
+        (level, s.savepoint_name(level))
     };
-    let _ = driver;
     run_on_connection(state, |c| {
         if new_level == 1 {
             c.begin()
@@ -395,14 +394,19 @@ pub fn rollback_tx(state: &StateRef) -> Result<(), Error> {
 }
 
 fn check_savepoint_name(name: &str) -> Result<(), Error> {
+    // `RSDB_<slot>_<level>` are the extension's own savepoints: a user savepoint
+    // with the name of the current level would be released by commit() instead
+    // of the internal one (PostgreSQL releases the newest of a name), leaving
+    // the bookkeeping and the server out of step.
     let ok = !name.is_empty()
         && name.len() <= 128
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.to_ascii_uppercase().starts_with("RSDB_");
     if ok {
         Ok(())
     } else {
         Err(Error::Bind(
-            "savepoint name must be 1..128 of [A-Za-z0-9_]".into(),
+            "savepoint name must be 1..128 of [A-Za-z0-9_] and must not start with the internal prefix 'RSDB_'".into(),
         ))
     }
 }
