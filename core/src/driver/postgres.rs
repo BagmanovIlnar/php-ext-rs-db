@@ -7,8 +7,9 @@ use crate::bind_value::{bind_type, BindSpec, BindValue};
 use crate::config::{GlobalConfig, SessionResetMode};
 use crate::driver::pg_codec::{bind_to_text_param, decode_cell, Raw};
 use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
-use crate::dsn::{ColumnCase, Dsn, PgSslMode};
+use crate::dsn::{ColumnCase, DriverKind, Dsn, PgSslMode};
 use crate::error::{DbError, Error};
+use crate::sql::tokenizer::alters_session_state;
 use crate::tx::{TransactionState, TxSnapshot};
 use fallible_iterator::FallibleIterator;
 use postgres::{Client, NoTls, Row, RowIter, Statement};
@@ -50,6 +51,10 @@ pub struct PgConnection {
     /// The stream `close_stream()` closed last and whether rows were left
     /// unread: its reader gets an error, not a silent end of data.
     closed_stream: Option<(u64, bool)>,
+    /// The application changed session state a reset cannot undo (session-level
+    /// advisory locks) or dropped the cached prepared statements (`DISCARD`,
+    /// `DEALLOCATE`): closed at release instead of reused.
+    session_dirty: bool,
 }
 
 struct PgLob {
@@ -242,6 +247,7 @@ impl PgConnection {
             stmt_savepoint_open: false,
             next_stream_id: 1,
             closed_stream: None,
+            session_dirty: false,
             stmt_cache: StmtCache::new(cfg.stmt_cache_size),
         })
     }
@@ -370,6 +376,7 @@ impl PgConnection {
         binds: &[BindSpec],
         column_case: ColumnCase,
     ) -> Result<ExecuteOutcome, Error> {
+        self.note_session_state(sql);
         self.close_stream();
         self.close_lob();
         self.ensure_physical_tx()?;
@@ -459,6 +466,7 @@ impl PgConnection {
         binds: &[BindSpec],
         column_case: ColumnCase,
     ) -> Result<(Vec<ColumnInfo>, u64), Error> {
+        self.note_session_state(sql);
         self.close_stream();
         self.close_lob();
         self.ensure_physical_tx()?;
@@ -1004,6 +1012,17 @@ impl PgConnection {
                 Err(e)
             }
         }
+    }
+
+    /// Flagged even if the statement then fails: the session may be half-altered.
+    fn note_session_state(&mut self, sql: &str) {
+        if alters_session_state(DriverKind::Pg, sql) {
+            self.session_dirty = true;
+        }
+    }
+
+    pub fn session_reusable(&self) -> bool {
+        !self.session_dirty
     }
 
     pub fn discard_session(&mut self, mode: SessionResetMode) -> Result<(), Error> {

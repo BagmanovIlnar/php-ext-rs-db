@@ -354,6 +354,6 @@ pub(crate) mod tests {
     #[test]
     fn parser_version_constant() {
         let _guard = TEST_SERIAL.lock().unwrap();
-        assert_eq!(PARSER_VERSION, 2);
+        assert_eq!(PARSER_VERSION, 3);
     }
 }

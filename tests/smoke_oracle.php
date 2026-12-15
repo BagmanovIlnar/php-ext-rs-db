@@ -672,5 +672,44 @@ try {
 must_true(is_string($e1r) && str_contains($e1r, 'closed by another operation'), 'error during auto-close is not EOF: ' . var_export($e1r, true));
 $e1->free();
 
+// ---- audit round 17: one lexer, every spelling of the same statement ----
+foreach ([
+    'BEGIN "DBMS_TRANSACTION".COMMIT; END;',
+    'BEGIN dbms_transaction /* c */ . COMMIT; END;',
+    "BEGIN /* a /* b */ COMMIT; -- */\n END;",
+    "BEGIN EXECUTE IMMEDIATE 'COM' || 'MIT'; END;",
+    "BEGIN EXECUTE IMMEDIATE ('COMMIT'); END;",
+    "BEGIN DBMS_SESSION.EXECUTE_DDL_STATEMENT('COMMIT'); END;",
+    'BEGIN "DBMS_MONITOR".SESSION_TRACE_ENABLE(TRUE); END;',
+    'ALTER SYSTEM SET open_cursors = 200',
+] as $sql) {
+    $refused = false;
+    try {
+        $tx->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'not allowed');
+    }
+    must_true($refused, 'refused: ' . str_replace("\n", ' ', $sql));
+}
+// `"dbms_transaction"` in lower case is a user identifier, not the package: not refused
+$notPkg = true;
+try {
+    $tx->prepare('BEGIN "dbms_transaction".commit_now; END;');
+} catch (RsDataBaseException $e) {
+    $notPkg = false;
+}
+must_true($notPkg, 'a lower-case quoted identifier is not the package');
+// session state through a quoted package: the connection is closed at release
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+$before = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+try {
+    $p->prepare('BEGIN "DBMS_SESSION".SET_SQL_TRACE(TRUE); END;')->execute(); // ORA-01031 without the privilege
+} catch (RsDataBaseException $e) {
+    // the attempt alone is enough
+}
+$p->close();
+$after = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+must_true($after === $before + 1, 'session state through a quoted package closes the connection: ' . var_export([$before, $after], true));
+
 fwrite(STDOUT, "smoke_oracle OK\n");
 exit(0);

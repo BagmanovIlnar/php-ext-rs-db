@@ -1008,6 +1008,28 @@ $L2->execute();
 $L2r = $L2->fetchRow();
 must_true(!$Lr && ($L2r['V'] ?? 0) == 1, 're-execute with a bind error, then the connection is fine: ' . var_export([$Lr, $L2r], true));
 
+// ---- audit round 17: one lexer, every spelling ----
+foreach (['ALTER SYSTEM SET rsdb_x = 1', '/* c */ ALTER SYSTEM CHECKPOINT', 'BEGIN'] as $sql) {
+    $refused = false;
+    try {
+        $db->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = true;
+    }
+    must_true($refused, "refused: $sql");
+}
+// a session-level advisory lock survives every reset, DISCARD drops the cached statements: not reused
+$before = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+$p->prepare('SELECT pg_advisory_lock(1234567) AS l')->execute();
+$p->close();
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+$p->prepare('DISCARD ALL')->execute();
+$p->close();
+$after = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+$locks = q1($db, "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 1234567");
+must_true($after === $before + 2 && $locks == 0, 'advisory lock and DISCARD close the connection, the lock is gone: ' . var_export([$before, $after, $locks], true));
+
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();
 must_true($stats['queries'] >= 200, 'queries=' . $stats['queries']);

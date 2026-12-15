@@ -149,3 +149,10 @@ var_dump($db->prepare('SELECT 1 AS one')->execute()); // true — уже нов�
 ```
 
 Если сессию убили внутри транзакции — `RsDataBaseConnectionException`, транзакцию нужно повторить целиком.
+
+Управление транзакцией внутри `DO`-блока (`COMMIT`, `EXECUTE 'COMMIT'`) запрещает сам сервер
+(`invalid transaction termination`), несколько операторов в одном `prepare()` — протокол. Сессионные
+advisory-блокировки (`pg_advisory_lock`, `pg_advisory_lock_shared`, `pg_try_advisory_lock[_shared]`)
+переживают любой сброс, а `DISCARD` / `DEALLOCATE` удаляют кэш prepared statements соединения — после
+такого оператора соединение закрывается при возврате. `ALTER SYSTEM` отклоняется. Вызов `CALL proc()`
+с `COMMIT` внутри процедуры — вне гарантии (тело процедуры не читается).

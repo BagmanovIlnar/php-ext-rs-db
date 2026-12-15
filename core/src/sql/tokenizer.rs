@@ -52,7 +52,7 @@ impl ParsedSql {
     /// Parse and classify SQL for the given driver.
     pub fn parse(driver: DriverKind, sql: &str) -> Self {
         let normalized = normalize_sql(sql);
-        let mut placeholders = find_placeholders(&normalized);
+        let mut placeholders = find_placeholders(driver, &normalized);
         if driver == DriverKind::Oci8 {
             // OCI bind names are case-insensitive (`:foo` and `:FOO` are one
             // placeholder on the server) and at most 30 characters long.
@@ -62,6 +62,7 @@ impl ParsedSql {
         }
         assign_pg_indices(&mut placeholders);
 
+        let tokens = lex(driver, &normalized);
         let mut rejection = None;
         if driver == DriverKind::Oci8 {
             if let Some(ph) = placeholders.iter().find(|ph| ph.name.len() > 30) {
@@ -69,30 +70,34 @@ impl ParsedSql {
                     "Oracle bind name ':{}' is longer than 30 characters",
                     ph.name
                 ));
-            } else if code_words(&normalized).any(|w| w.eq_ignore_ascii_case("DBMS_MONITOR")) {
-                // CLIENT_ID_TRACE_ENABLE, SERV_MOD_ACT_TRACE_ENABLE, *_STAT_ENABLE
-                // … change the *instance*'s trace / statistics settings: they
-                // outlive the connection, so closing it (the session-state
-                // policy) would not undo them.
-                rejection = Some(
-                    "DBMS_MONITOR is not allowed through the extension: its trace and statistics settings are instance-wide and are not undone by closing the connection"
-                        .into(),
-                );
             }
         }
-        let is_plsql = detect_is_plsql(&normalized, &mut rejection);
+        let is_plsql = detect_is_plsql(&tokens, &mut rejection);
         let kind = if rejection.is_some() {
             QueryKind::Rejected
         } else {
-            classify_kind(&normalized, is_plsql, &placeholders, &mut rejection)
+            classify_kind(
+                driver,
+                &normalized,
+                &tokens,
+                is_plsql,
+                &placeholders,
+                &mut rejection,
+            )
+        };
+        let kind = if rejection.is_some() {
+            QueryKind::Rejected
+        } else {
+            kind
         };
 
-        if kind == QueryKind::Block && rejection.is_none() {
-            if let Some(msg) = find_commit_rollback_in_block(&normalized) {
-                rejection = Some(msg);
-            }
+        // One analysis over the token stream: transaction control behind the
+        // bookkeeping and instance-wide statements are refused, session state a
+        // reset cannot undo marks the connection.
+        let analysis = analyze(driver, &tokens, kind == QueryKind::Block, 0);
+        if rejection.is_none() {
+            rejection = analysis.rejection;
         }
-
         let kind = if rejection.is_some() {
             QueryKind::Rejected
         } else {
@@ -108,7 +113,8 @@ impl ParsedSql {
         // outside the stripped INTO clause. By position, so a literal `'$2'`
         // is not a reference and `:a` used as input *and* target stays an input.
         let returning_into_inputs = if kind == QueryKind::ReturningInto {
-            let range = returning_into_range(&normalized).expect("RETURNING INTO without INTO");
+            let range =
+                returning_into_range(driver, &normalized).expect("RETURNING INTO without INTO");
             placeholders
                 .iter()
                 .filter(|ph| !range.contains(&ph.start))
@@ -156,7 +162,7 @@ impl ParsedSql {
         let bytes = sql.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            if let Some(adv) = try_skip_non_code(sql, i) {
+            if let Some(adv) = try_skip_non_code(DriverKind::Pg, sql, i) {
                 if adv == 0 {
                     out.push(bytes[i]);
                     i += 1;
@@ -183,7 +189,7 @@ impl ParsedSql {
 }
 
 /// Version tag stored with cached parse results.
-pub const PARSER_VERSION: u32 = 2;
+pub const PARSER_VERSION: u32 = 3;
 
 fn normalize_sql(sql: &str) -> String {
     let mut s = sql.replace("\r\n", "\n").replace('\r', "\n");
@@ -206,12 +212,12 @@ fn normalize_sql(sql: &str) -> String {
     s.trim_end().to_string()
 }
 
-fn find_placeholders(sql: &str) -> Vec<Placeholder> {
+fn find_placeholders(driver: DriverKind, sql: &str) -> Vec<Placeholder> {
     let mut out = Vec::new();
     let mut i = 0;
     let bytes = sql.as_bytes();
     while i < bytes.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
+        if let Some(adv) = try_skip_non_code(driver, sql, i) {
             i += adv;
             continue;
         }
@@ -266,20 +272,31 @@ fn assign_pg_indices(placeholders: &mut [Placeholder]) {
     }
 }
 
-fn detect_is_plsql(sql: &str, rejection: &mut Option<String>) -> bool {
-    let Some(kw) = first_significant_word(sql) else {
+fn detect_is_plsql(tokens: &[Token], rejection: &mut Option<String>) -> bool {
+    let Some(first) = tokens.first() else {
         return false;
     };
-    match kw.as_str() {
-        "DECLARE" => true,
-        "BEGIN" => {
-            if is_begin_transaction(sql) {
+    match first.keyword().as_deref() {
+        Some("DECLARE") => true,
+        Some("BEGIN") => {
+            let second = tokens.get(1);
+            // PostgreSQL `BEGIN [WORK|TRANSACTION] [ISOLATION LEVEL …] [READ WRITE|ONLY]
+            // [NOT] DEFERRABLE`; a PL/SQL block never starts with one of these words.
+            if second.is_some_and(|t| {
+                t.keyword().is_some_and(|w| {
+                    matches!(
+                        w.as_str(),
+                        "TRANSACTION" | "WORK" | "ISOLATION" | "READ" | "DEFERRABLE" | "NOT"
+                    )
+                })
+            }) {
                 *rejection = Some(
                     "use RsDataBaseConnect::beginTransaction() instead of BEGIN TRANSACTION/WORK"
                         .into(),
                 );
                 false
-            } else if is_begin_semicolon_only(sql) {
+            } else if second.is_none_or(|t| t.is_symbol(";")) {
+                // PostgreSQL: the transaction statement, with nothing after it.
                 *rejection = Some("use beginTransaction() instead of standalone BEGIN;".into());
                 false
             } else {
@@ -288,15 +305,14 @@ fn detect_is_plsql(sql: &str, rejection: &mut Option<String>) -> bool {
         }
         // The extension owns the transaction: its bookkeeping (level, savepoints,
         // what a later commit()/rollBack() means) must not diverge from the server.
-        "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END" | "ABORT" => {
+        Some(kw @ ("COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END" | "ABORT")) => {
             *rejection = Some(format!(
-                "standalone {} is not allowed; use beginTransaction(), commit(), rollBack(), savePoint(), rollBackTo(), releaseSavePoint()",
-                kw
+                "standalone {kw} is not allowed; use beginTransaction(), commit(), rollBack(), savePoint(), rollBackTo(), releaseSavePoint()"
             ));
             false
         }
-        "START" => {
-            if matches!(second_significant_word(sql).as_deref(), Some("TRANSACTION")) {
+        Some("START") => {
+            if tokens.get(1).is_some_and(|t| t.is_kw("TRANSACTION")) {
                 *rejection = Some("use beginTransaction() instead of START TRANSACTION".into());
             }
             false
@@ -306,7 +322,9 @@ fn detect_is_plsql(sql: &str, rejection: &mut Option<String>) -> bool {
 }
 
 fn classify_kind(
+    driver: DriverKind,
     sql: &str,
+    tokens: &[Token],
     is_plsql: bool,
     placeholders: &[Placeholder],
     rejection: &mut Option<String>,
@@ -317,13 +335,13 @@ fn classify_kind(
     if is_plsql {
         return QueryKind::Block;
     }
-    let Some(kw) = first_significant_word(sql) else {
+    let Some(kw) = tokens.iter().find_map(|t| t.keyword()) else {
         return QueryKind::Rejected;
     };
-    match kw.to_ascii_uppercase().as_str() {
+    match kw.as_str() {
         "SELECT" | "WITH" => QueryKind::Select,
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
-            if has_returning_into(sql) {
+            if has_returning_into(driver, sql) {
                 QueryKind::ReturningInto
             } else {
                 QueryKind::Dml
@@ -339,150 +357,556 @@ fn classify_kind(
     }
 }
 
-/// Whether `sql` changes Oracle session state that `DBMS_SESSION.RESET_PACKAGE`
-/// cannot undo, so the connection must not be reused: `ALTER SESSION …`,
-/// `SET ROLE …`, `SET CONSTRAINT[S] …`, `DBMS_SESSION.SET_*` — as a statement
-/// or inside a PL/SQL block. Judged by words outside comments, string literals
-/// and quoted identifiers: `:result := 'ALTER SESSION'` assigns a value and
-/// keeps the connection reusable.
-///
-/// Dynamic SQL (`EXECUTE IMMEDIATE`, `DBMS_SQL`): the text is known only when
-/// it is one string literal — then its words decide. Anything else (a variable,
-/// a bind, `'ALTER ' || 'SESSION …'`) may change the session and is dirty.
-/// Still invisible, and forbidden by the contract: a nested `EXECUTE IMMEDIATE`
-/// running a variable inside a clean-looking literal.
-pub fn alters_session_state(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let mut prev = String::new();
-    let mut prev_is_first = false;
+/// A lexical token with its byte span in the SQL text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TokenKind {
+    /// Unquoted identifier or keyword, as written.
+    Word(String),
+    /// `"…"` identifier with `""` decoded.
+    QuotedIdent(String),
+    /// String literal of the dialect with its content: `'…'` (`''` decoded),
+    /// PostgreSQL `E'…'` and `$tag$…$tag$`, Oracle `q'…'` / `nq'…'`.
+    String(String),
+    /// `:name`.
+    Bind(String),
+    /// Punctuation, one character per token, except `:=` `::` `||` `=>`.
+    Symbol(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Token {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Token {
+    /// The keyword or word this token is, upper-cased; quoted identifiers,
+    /// strings, binds and symbols are never words.
+    fn keyword(&self) -> Option<String> {
+        match &self.kind {
+            TokenKind::Word(w) => Some(w.to_ascii_uppercase()),
+            _ => None,
+        }
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        self.keyword().is_some_and(|w| w == kw)
+    }
+
+    fn is_symbol(&self, s: &str) -> bool {
+        matches!(&self.kind, TokenKind::Symbol(x) if x == s)
+    }
+
+    /// Whether this token names the identifier `name`. An unquoted word compares
+    /// ASCII-case-insensitively; a quoted identifier is that name only when the
+    /// server folds unquoted names to the quoted spelling — Oracle folds to
+    /// upper case, so `"DBMS_TRANSACTION"` is the package and
+    /// `"dbms_transaction"` is not.
+    fn names(&self, driver: DriverKind, name: &str) -> bool {
+        match &self.kind {
+            TokenKind::Word(w) => w.eq_ignore_ascii_case(name),
+            TokenKind::QuotedIdent(q) => match driver {
+                DriverKind::Oci8 => q == name,
+                DriverKind::Pg => q.eq_ignore_ascii_case(name),
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Tokenize `sql` by the dialect's rules: comments and whitespace disappear,
+/// literals keep their content. An unterminated comment, string or identifier
+/// runs to the end of the text — the server rejects the statement anyway; what
+/// matters is that nothing inside it is taken for code. PostgreSQL nests
+/// `/* */`, Oracle does not: there the comment ends at the first `*/`.
+fn lex(driver: DriverKind, sql: &str) -> Vec<Token> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            i += adv;
-            continue;
-        }
-        if !is_ident_start(bytes[i]) {
-            i += 1;
-            continue;
-        }
+    while i < b.len() {
         let start = i;
-        i += 1;
-        while i < bytes.len() && is_ident_continue(bytes[i]) {
+        let c = b[i];
+        let word_start = i == 0 || !is_ident_continue(b[i - 1]);
+        if c.is_ascii_whitespace() {
             i += 1;
-        }
-        let word = sql[start..i].to_ascii_uppercase();
-        if state_word_pair(&prev, &word, prev_is_first) || word == "DBMS_SQL" {
-            return true;
-        }
-        if prev == "EXECUTE" && word == "IMMEDIATE" && dynamic_sql_is_dirty(sql, i) {
-            return true;
-        }
-        // the word just read starts a statement iff nothing or EXECUTE IMMEDIATE preceded it
-        prev_is_first = prev.is_empty() || prev == "IMMEDIATE";
-        prev = word;
-    }
-    false
-}
-
-/// Two consecutive words that change the session: `ALTER SESSION`,
-/// `DBMS_SESSION` followed by one of its `SET_*` calls — anywhere; `SET ROLE`,
-/// `SET CONSTRAINT[S]` — only at a statement start (`at_start`).
-fn state_word_pair(prev: &str, word: &str, at_start: bool) -> bool {
-    match (prev, word) {
-        ("ALTER", "SESSION") => true,
-        ("SET", "ROLE" | "CONSTRAINT" | "CONSTRAINTS") => at_start,
-        // SESSION_TRACE_ENABLE: SQL trace (optionally with bind values) stays on
-        // until SESSION_TRACE_DISABLE — not undone by RESET_PACKAGE, so the
-        // connection is closed instead of reused.
-        ("DBMS_SESSION", w) => w.starts_with("SET_") || w == "SESSION_TRACE_ENABLE",
-        _ => false,
-    }
-}
-
-/// `EXECUTE IMMEDIATE <text>` starting at `from`: dirty unless `<text>` is one
-/// string literal (not concatenated) whose words are clean.
-fn dynamic_sql_is_dirty(sql: &str, from: usize) -> bool {
-    let i = skip_blank(sql, from);
-    // `q'[…]'` / `nq'…'`: the content, not the quote prefix, is the statement.
-    let (adv, text) = match alt_quoted_at(sql, i) {
-        Some((adv, content)) => (adv, content),
-        None => {
-            let Some(adv) = try_skip_non_code(sql, i).filter(|adv| *adv > 0) else {
-                return true;
+        } else if let Some(adv) = try_skip_comment(driver, sql, i) {
+            i += adv;
+        } else if c == b'"' {
+            let (end, text) = delimited(sql, i, b'"');
+            out.push(Token {
+                kind: TokenKind::QuotedIdent(text),
+                start,
+                end,
+            });
+            i = end;
+        } else if c == b'\'' {
+            let (end, text) = delimited(sql, i, b'\'');
+            out.push(Token {
+                kind: TokenKind::String(text),
+                start,
+                end,
+            });
+            i = end;
+        } else if driver == DriverKind::Pg
+            && word_start
+            && (c == b'e' || c == b'E')
+            && b.get(i + 1) == Some(&b'\'')
+        {
+            let end = i + skip_escape_string_literal(sql, i);
+            out.push(Token {
+                kind: TokenKind::String(sql[i + 2..end - 1].to_string()),
+                start,
+                end,
+            });
+            i = end;
+        } else if driver == DriverKind::Pg
+            && c == b'$'
+            && word_start
+            && dollar_quoted_end(sql, i).is_some()
+        {
+            let (end, tag_len) = dollar_quoted_end(sql, i).expect("checked above");
+            out.push(Token {
+                kind: TokenKind::String(sql[i + tag_len..end - tag_len].to_string()),
+                start,
+                end,
+            });
+            i = end;
+        } else if driver == DriverKind::Oci8 && word_start && lex_q_quote(sql, i).is_some() {
+            let (end, text) = lex_q_quote(sql, i).expect("checked above");
+            out.push(Token {
+                kind: TokenKind::String(text),
+                start,
+                end,
+            });
+            i = end;
+        } else if c == b':' {
+            match b.get(i + 1) {
+                Some(b':') => {
+                    out.push(Token {
+                        kind: TokenKind::Symbol("::".into()),
+                        start,
+                        end: i + 2,
+                    });
+                    i += 2;
+                }
+                Some(b'=') => {
+                    out.push(Token {
+                        kind: TokenKind::Symbol(":=".into()),
+                        start,
+                        end: i + 2,
+                    });
+                    i += 2;
+                }
+                _ => {
+                    let mut j = i + 1;
+                    while j < b.len() && is_ident_continue(b[j]) {
+                        j += 1;
+                    }
+                    if j > i + 1 {
+                        out.push(Token {
+                            kind: TokenKind::Bind(sql[i + 1..j].to_string()),
+                            start,
+                            end: j,
+                        });
+                        i = j;
+                    } else {
+                        out.push(Token {
+                            kind: TokenKind::Symbol(":".into()),
+                            start,
+                            end: i + 1,
+                        });
+                        i += 1;
+                    }
+                }
+            }
+        } else if is_ident_start(c) || c >= 0x80 || c.is_ascii_digit() {
+            let mut j = i + 1;
+            while j < b.len() && (is_ident_continue(b[j]) || b[j] >= 0x80) {
+                j += 1;
+            }
+            out.push(Token {
+                kind: TokenKind::Word(sql[i..j].to_string()),
+                start,
+                end: j,
+            });
+            i = j;
+        } else {
+            let two = match (c, b.get(i + 1)) {
+                (b'|', Some(b'|')) => Some("||"),
+                (b'=', Some(b'>')) => Some("=>"),
+                _ => None,
             };
-            (adv, sql[i..i + adv].to_string())
+            let sym: String = match two {
+                Some(op) => op.to_string(),
+                None => sql[i..i + 1].to_string(),
+            };
+            let len = sym.len();
+            out.push(Token {
+                kind: TokenKind::Symbol(sym),
+                start,
+                end: i + len,
+            });
+            i += len;
         }
-    };
-    if sql[skip_blank(sql, i + adv)..].starts_with("||") {
-        return true;
     }
-    let mut prev = String::new();
-    let mut prev_is_first = false;
-    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .filter(|w| !w.is_empty())
-        .map(str::to_ascii_uppercase)
-        .any(|w| {
-            let hit = state_word_pair(&prev, &w, prev_is_first) || w == "DBMS_SQL";
-            prev_is_first = prev.is_empty() || prev == "IMMEDIATE";
-            prev = w;
-            hit
-        })
+    out
+}
+
+/// `"…"` / `'…'` at `i`: the end of the token and its content with doubled
+/// delimiters decoded. Unterminated: to the end of the text.
+fn delimited(sql: &str, i: usize, q: u8) -> (usize, String) {
+    let b = sql.as_bytes();
+    let mut text = Vec::new();
+    let mut j = i + 1;
+    while j < b.len() {
+        if b[j] == q {
+            if b.get(j + 1) == Some(&q) {
+                text.push(q);
+                j += 2;
+                continue;
+            }
+            return (j + 1, String::from_utf8_lossy(&text).into_owned());
+        }
+        text.push(b[j]);
+        j += 1;
+    }
+    (b.len(), String::from_utf8_lossy(&text).into_owned())
+}
+
+/// `$tag$…$tag$` at `i`: the end of the literal and the tag length. The tag is
+/// empty or identifier-like, so `$1 + $1` is two parameters, not a string.
+fn dollar_quoted_end(sql: &str, i: usize) -> Option<(usize, usize)> {
+    let tag_end = sql[i + 1..].find('$')?;
+    let tag = &sql[i..=i + 1 + tag_end];
+    let name = &tag[1..tag.len() - 1];
+    let valid = name.is_empty()
+        || (is_ident_start(name.as_bytes()[0]) && name.bytes().all(is_ident_continue));
+    if !valid {
+        return None;
+    }
+    let close = sql[i + tag.len()..]
+        .find(tag)
+        .map(|rel| i + tag.len() + rel + tag.len())?;
+    Some((close, tag.len()))
+}
+
+/// Oracle alternative quoting at a word start (`q'[…]'`, `Q'…'`, `nq'…'`,
+/// `NQ'…'`): the end of the literal and its content.
+fn lex_q_quote(sql: &str, i: usize) -> Option<(usize, String)> {
+    let b = sql.as_bytes();
+    let (q_at, _) = match (b.get(i), b.get(i + 1), b.get(i + 2)) {
+        (Some(b'q') | Some(b'Q'), Some(b'\''), _) => (i, 0usize),
+        (Some(b'n') | Some(b'N'), Some(b'q') | Some(b'Q'), Some(b'\'')) => (i + 1, 1),
+        _ => return None,
+    };
+    let adv = skip_oracle_q_quote(sql, q_at)?;
+    let delim_len = sql[q_at + 2..].chars().next()?.len_utf8();
+    let paired = matches!(b[q_at + 2], b'[' | b'{' | b'(' | b'<');
+    let start = q_at + 2 + delim_len;
+    let end = q_at + adv - 1 - if paired { 1 } else { delim_len };
+    Some((q_at + adv, sql[start..end].to_string()))
+}
+
+/// What a statement does to the connection beyond its rows.
+#[derive(Debug, Default)]
+pub(crate) struct Analysis {
+    /// Transaction control behind the bookkeeping, instance-wide statements:
+    /// refused at `prepare()`.
+    pub rejection: Option<String>,
+    /// Session state a reset cannot undo: the connection is closed at release.
+    pub dirty: bool,
+}
+
+const DBMS_MONITOR_MSG: &str = "DBMS_MONITOR is not allowed through the extension: its trace and statistics settings are instance-wide and are not undone by closing the connection";
+const ALTER_SYSTEM_MSG: &str = "ALTER SYSTEM is not allowed through the extension: it changes instance-wide settings that are not undone by closing the connection";
+const INTERNAL_SAVEPOINT_MSG: &str =
+    "savepoint name uses the internal prefix 'RSDB_' and is not allowed in SQL";
+
+/// Dynamic SQL inside dynamic SQL that we still read: bounded, so a crafted
+/// literal cannot recurse forever.
+const MAX_DYNAMIC_DEPTH: usize = 3;
+
+/// PostgreSQL session-level advisory locks: `DISCARD ALL` does not release them.
+const PG_SESSION_LOCKS: [&str; 4] = [
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+];
+
+/// Walk the tokens once. `block`: the statement is a PL/SQL or PL/pgSQL block,
+/// where `COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` at a statement start are
+/// transaction control. `depth`: nesting level of dynamic SQL literals.
+///
+/// Identifiers are judged by the dialect's rules (`Token::names`), keywords
+/// only as unquoted words; so `"DBMS_TRANSACTION".COMMIT` is the package,
+/// `rec.commit` and `:commit` are not statements, and `/* a /* b */ COMMIT; -- */`
+/// is a COMMIT on Oracle (no nested comments) and a comment on PostgreSQL.
+fn analyze(driver: DriverKind, tokens: &[Token], block: bool, depth: usize) -> Analysis {
+    let mut a = Analysis::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let next = tokens.get(i + 1);
+        match &t.kind {
+            TokenKind::Word(_) | TokenKind::QuotedIdent(_) => {
+                if driver == DriverKind::Oci8 && t.names(driver, "DBMS_MONITOR") {
+                    a.rejection = Some(DBMS_MONITOR_MSG.into());
+                    return a;
+                }
+                if driver == DriverKind::Oci8 && t.names(driver, "DBMS_SQL") {
+                    a.dirty = true;
+                }
+                if t.is_kw("ALTER") {
+                    if next.is_some_and(|n| n.is_kw("SESSION")) {
+                        a.dirty = true;
+                    }
+                    if next.is_some_and(|n| n.is_kw("SYSTEM")) && at_statement_start(tokens, i) {
+                        a.rejection = Some(ALTER_SYSTEM_MSG.into());
+                        return a;
+                    }
+                }
+                if t.is_kw("SET")
+                    && at_statement_start(tokens, i)
+                    && next.is_some_and(|n| {
+                        n.is_kw("ROLE") || n.is_kw("CONSTRAINT") || n.is_kw("CONSTRAINTS")
+                    })
+                {
+                    a.dirty = true;
+                }
+                if driver == DriverKind::Pg
+                    && (PG_SESSION_LOCKS.iter().any(|f| t.names(driver, f))
+                        || (at_statement_start(tokens, i)
+                            && (t.is_kw("DISCARD") || t.is_kw("DEALLOCATE"))))
+                {
+                    // Session locks survive every reset; `DISCARD`/`DEALLOCATE`
+                    // drop the connection's cached prepared statements.
+                    a.dirty = true;
+                }
+                // `EXECUTE IMMEDIATE (…)` / PL/pgSQL `EXECUTE (…)`: the parenthesized text.
+                let dynamic = if t.is_kw("EXECUTE") {
+                    if driver == DriverKind::Oci8 {
+                        next.filter(|n| n.is_kw("IMMEDIATE")).map(|_| i + 2)
+                    } else if block {
+                        Some(i + 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+                .map(|k| {
+                    if tokens.get(k).is_some_and(|p| p.is_symbol("(")) {
+                        k + 1
+                    } else {
+                        k
+                    }
+                });
+                if let Some(k) = dynamic {
+                    match judge_literal(driver, tokens, k, depth) {
+                        Err(msg) => {
+                            a.rejection = Some(format!(
+                                "EXECUTE IMMEDIATE: {msg} (dynamic SQL is judged by its one literal)"
+                            ));
+                            return a;
+                        }
+                        Ok((dirty, after)) => {
+                            a.dirty |= dirty;
+                            i = after;
+                            continue;
+                        }
+                    }
+                }
+                if block && at_statement_start(tokens, i) {
+                    if let Some(msg) = transaction_control_at_start(tokens, i) {
+                        a.rejection = Some(msg);
+                        return a;
+                    }
+                }
+            }
+            TokenKind::Symbol(s) if s == "." && i > 0 => {
+                let left = &tokens[i - 1];
+                let Some(right) = next else {
+                    i += 1;
+                    continue;
+                };
+                // `DBMS_TRANSACTION.COMMIT` and the other procedures are COMMIT/
+                // ROLLBACK/SAVEPOINT by package (Oracle documents COMMIT as the
+                // equivalent of the SQL statement) — anywhere; only the two
+                // read-only functions are left through.
+                if left.names(driver, "DBMS_TRANSACTION")
+                    && !right.names(driver, "LOCAL_TRANSACTION_ID")
+                    && !right.names(driver, "TRANSACTION_ID")
+                {
+                    let member = match &right.kind {
+                        TokenKind::Word(w) => w.to_ascii_uppercase(),
+                        TokenKind::QuotedIdent(q) => format!("\"{q}\""),
+                        _ => String::new(),
+                    };
+                    a.rejection = Some(format!(
+                        "DBMS_TRANSACTION.{member} inside an anonymous block is not allowed: it ends or splits the transaction the extension owns"
+                    ));
+                    return a;
+                }
+                if left.names(driver, "DBMS_SESSION") {
+                    // SESSION_TRACE_ENABLE: SQL trace (optionally with bind values)
+                    // stays on until SESSION_TRACE_DISABLE — the connection is
+                    // closed instead of reused, like after `DBMS_SESSION.SET_*`.
+                    if right
+                        .keyword()
+                        .is_some_and(|w| w.starts_with("SET_") || w == "SESSION_TRACE_ENABLE")
+                    {
+                        a.dirty = true;
+                    }
+                    if right.names(driver, "EXECUTE_DDL_STATEMENT") {
+                        // `EXECUTE_DDL_STATEMENT('<literal>')` is EXECUTE IMMEDIATE by package.
+                        let k = if tokens.get(i + 2).is_some_and(|p| p.is_symbol("(")) {
+                            i + 3
+                        } else {
+                            i + 2
+                        };
+                        match judge_literal(driver, tokens, k, depth) {
+                            Err(msg) => {
+                                a.rejection = Some(format!(
+                                    "DBMS_SESSION.EXECUTE_DDL_STATEMENT: {msg} (dynamic SQL is judged by its one literal)"
+                                ));
+                                return a;
+                            }
+                            Ok((dirty, _)) => a.dirty |= dirty,
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    a
+}
+
+/// Whether `sql` changes Oracle session state that the reset cannot undo, so
+/// the connection must not be reused.
+pub fn alters_session_state(driver: DriverKind, sql: &str) -> bool {
+    analyze(driver, &lex(driver, sql), false, 0).dirty
 }
 
 /// Whether the SELECT locks its rows (`FOR UPDATE [OF …] [NOWAIT | WAIT n | SKIP
 /// LOCKED]`) — on Oracle only then are the row's LOBs writable (ORA-22920) and
-/// a transaction is open. Word-based: `FOR /* lock */ UPDATE` is the same
-/// statement, `'FOR UPDATE'` in a literal or a quoted identifier is not one.
-pub fn has_for_update(sql: &str) -> bool {
-    let mut prev = String::new();
-    code_words(sql).map(|w| w.to_ascii_uppercase()).any(|w| {
-        let hit = prev == "FOR" && w == "UPDATE";
-        prev = w;
-        hit
-    })
+/// a transaction is open. `'FOR UPDATE'` in a literal and `"FOR UPDATE"` as an
+/// identifier are not the clause.
+pub fn has_for_update(driver: DriverKind, sql: &str) -> bool {
+    let tokens = lex(driver, sql);
+    tokens
+        .windows(2)
+        .any(|w| w[0].is_kw("FOR") && w[1].is_kw("UPDATE"))
 }
 
-/// Identifiers and keywords of `sql` outside comments, string literals and
-/// quoted identifiers (a `$n` parameter is a word too).
-fn code_words(sql: &str) -> impl Iterator<Item = &str> {
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    std::iter::from_fn(move || {
-        while i < bytes.len() {
-            if let Some(adv) = try_skip_non_code(sql, i) {
-                i += adv;
-                continue;
+/// A statement-start keyword in a block that the extension must not see
+/// executed behind its bookkeeping.
+fn transaction_control_at_start(tokens: &[Token], i: usize) -> Option<String> {
+    let t = &tokens[i];
+    let next = tokens.get(i + 1);
+    if t.is_kw("COMMIT") {
+        return Some("COMMIT inside an anonymous block is not allowed".into());
+    }
+    if t.is_kw("ROLLBACK") {
+        // `ROLLBACK TO [SAVEPOINT] name` keeps every savepoint (and so the
+        // extension's bookkeeping) intact — unless it targets one of ours.
+        if next.is_some_and(|n| n.is_kw("TO")) {
+            let name = tokens
+                .get(i + 2)
+                .filter(|n| !n.is_kw("SAVEPOINT"))
+                .or_else(|| tokens.get(i + 3));
+            if name.is_some_and(internal_savepoint_name) {
+                return Some(INTERNAL_SAVEPOINT_MSG.into());
             }
-            if !is_ident_start(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_continue(bytes[i]) {
-                i += 1;
-            }
-            return Some(&sql[start..i]);
+            return None;
         }
-        None
-    })
+        return Some("ROLLBACK inside an anonymous block is not allowed".into());
+    }
+    if t.is_kw("SAVEPOINT") && next.is_some_and(internal_savepoint_name) {
+        // A same-named SAVEPOINT moves the extension's point.
+        return Some(INTERNAL_SAVEPOINT_MSG.into());
+    }
+    if t.is_kw("RELEASE") {
+        return Some(
+            "RELEASE SAVEPOINT inside an anonymous block is not allowed: the extension owns the savepoints (use nested BEGIN … EXCEPTION)".into(),
+        );
+    }
+    None
 }
 
-fn has_returning_into(sql: &str) -> bool {
+fn internal_savepoint_name(t: &Token) -> bool {
+    match &t.kind {
+        TokenKind::Word(w) => w.to_ascii_uppercase().starts_with("RSDB_"),
+        TokenKind::QuotedIdent(q) => q.to_ascii_uppercase().starts_with("RSDB_"),
+        _ => false,
+    }
+}
+
+/// `<literal> (|| <literal>)*` at `k`, judged as SQL: `Err(reason)` refuses it,
+/// `Ok((dirty, index after the chain))` marks the connection. Anything but a
+/// chain of literals (a variable, a bind, `'x' || v`) is unreadable: dirty —
+/// the documented limit, the connection is not reused.
+fn judge_literal(
+    driver: DriverKind,
+    tokens: &[Token],
+    k: usize,
+    depth: usize,
+) -> Result<(bool, usize), String> {
+    let mut text = String::new();
+    let mut j = k;
+    loop {
+        match tokens.get(j) {
+            Some(Token {
+                kind: TokenKind::String(s),
+                ..
+            }) => text.push_str(s),
+            _ => return Ok((true, j)),
+        }
+        j += 1;
+        match tokens.get(j) {
+            Some(t) if t.is_symbol("||") => j += 1,
+            _ => {
+                if depth >= MAX_DYNAMIC_DEPTH {
+                    return Ok((true, j));
+                }
+                let inner = analyze(driver, &lex(driver, &text), true, depth + 1);
+                return match inner.rejection {
+                    Some(msg) => Err(msg),
+                    None => Ok((inner.dirty, j)),
+                };
+            }
+        }
+    }
+}
+
+/// `i` starts a statement: nothing, `;`, or a block opener precedes. The user
+/// block is wrapped in `BEGIN … END`, so the first word counts too.
+fn at_statement_start(tokens: &[Token], i: usize) -> bool {
+    i == 0
+        || tokens[i - 1].is_symbol(";")
+        || tokens[i - 1]
+            .keyword()
+            .is_some_and(|w| matches!(w.as_str(), "BEGIN" | "THEN" | "ELSE" | "LOOP"))
+}
+
+fn has_returning_into(driver: DriverKind, sql: &str) -> bool {
     let upper = sql.to_ascii_uppercase();
     if !upper.contains("RETURNING") {
         return false;
     }
-    find_returning_into_start(sql).is_some()
+    find_returning_into_start(driver, sql).is_some()
 }
 
 /// The `INTO :a, :b` clause of a `RETURNING … INTO` statement: byte range of
 /// the whole clause (`INTO` up to the last target, comments included).
-fn returning_into_range(sql: &str) -> Option<std::ops::Range<usize>> {
-    let into_pos = find_returning_into_start(sql)?;
+fn returning_into_range(driver: DriverKind, sql: &str) -> Option<std::ops::Range<usize>> {
+    let into_pos = find_returning_into_start(driver, sql)?;
     let mut end = into_pos + 4;
     loop {
-        end = skip_blank(sql, end);
+        end = skip_blank(DriverKind::Pg, sql, end);
         if end >= sql.len() {
             break;
         }
@@ -505,10 +929,10 @@ fn returning_into_range(sql: &str) -> Option<std::ops::Range<usize>> {
 }
 
 /// Whitespace and comments — what the lexer sees as "nothing" between two words.
-fn skip_blank(sql: &str, mut i: usize) -> usize {
+fn skip_blank(driver: DriverKind, sql: &str, mut i: usize) -> usize {
     loop {
         i = skip_space(sql, i);
-        match try_skip_comment(sql, i) {
+        match try_skip_comment(driver, sql, i) {
             Some(0) | None => return i,
             Some(adv) => i += adv,
         }
@@ -517,12 +941,12 @@ fn skip_blank(sql: &str, mut i: usize) -> usize {
 
 fn extract_returning_into_names(sql: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let Some(mut i) = find_returning_into_start(sql) else {
+    let Some(mut i) = find_returning_into_start(DriverKind::Pg, sql) else {
         return names;
     };
     i += 4; // INTO
     loop {
-        i = skip_blank(sql, i);
+        i = skip_blank(DriverKind::Pg, sql, i);
         if i >= sql.len() {
             break;
         }
@@ -546,11 +970,11 @@ fn extract_returning_into_names(sql: &str) -> Vec<String> {
     names
 }
 
-fn find_returning_into_start(sql: &str) -> Option<usize> {
+fn find_returning_into_start(driver: DriverKind, sql: &str) -> Option<usize> {
     let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
+        if let Some(adv) = try_skip_non_code(driver, sql, i) {
             i += adv;
             continue;
         }
@@ -560,7 +984,7 @@ fn find_returning_into_start(sql: &str) -> Option<usize> {
             // Skip returning column list until INTO at paren depth 0
             let mut depth: i32 = 0;
             while j < bytes.len() {
-                if let Some(adv) = try_skip_non_code(sql, j) {
+                if let Some(adv) = try_skip_non_code(driver, sql, j) {
                     j += adv;
                     continue;
                 }
@@ -585,127 +1009,6 @@ fn find_returning_into_start(sql: &str) -> Option<usize> {
     None
 }
 
-fn find_commit_rollback_in_block(sql: &str) -> Option<String> {
-    let mut i = 0;
-    let bytes = sql.as_bytes();
-    // The previous code word (`;` after a statement separator) and whether the
-    // word being read is qualified (`:commit` bind, `rec.commit` field).
-    let mut prev = String::new();
-    let mut qualified = false;
-    while i < bytes.len() {
-        // `EXECUTE IMMEDIATE '<one string literal>'`: the literal is judged like
-        // the block itself (`'COMMIT'`, `'BEGIN … COMMIT; END'`) — refused here,
-        // like every other transaction control behind the bookkeeping. Checked
-        // before the generic skip, which would consume the literal.
-        if prev == "IMMEDIATE" {
-            // `'COMMIT'`, `q'[COMMIT]'`, `nq'!COMMIT!'`: one literal of any Oracle
-            // quoting form, judged like the block itself.
-            let text = if bytes[i] == b'\'' {
-                skip_string_literal(sql, i).map(|adv| sql[i + 1..i + adv - 1].replace("''", "'"))
-            } else {
-                alt_quoted_at(sql, i).map(|(_, content)| content)
-            };
-            if let Some(msg) = text.as_deref().and_then(find_commit_rollback_in_block) {
-                return Some(format!(
-                    "EXECUTE IMMEDIATE: {msg} (dynamic SQL is judged by its one literal)"
-                ));
-            }
-        }
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            i += adv;
-            continue;
-        }
-        let b = bytes[i];
-        if b == b';' {
-            prev = ";".into();
-            i += 1;
-            continue;
-        }
-        if b == b':' || b == b'.' {
-            qualified = true;
-            i += 1;
-            continue;
-        }
-        if !is_ident_start(b) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        while i < bytes.len() && is_ident_continue(bytes[i]) {
-            i += 1;
-        }
-        let word = sql[start..i].to_ascii_uppercase();
-        // `DBMS_TRANSACTION.COMMIT` and the other procedures are COMMIT/ROLLBACK/
-        // SAVEPOINT by package (Oracle documents COMMIT as the equivalent of the
-        // SQL statement) — anywhere in the block; only the two read-only functions
-        // are left through.
-        if prev == "DBMS_TRANSACTION"
-            && qualified
-            && !matches!(word.as_str(), "LOCAL_TRANSACTION_ID" | "TRANSACTION_ID")
-        {
-            return Some(format!(
-                "DBMS_TRANSACTION.{word} inside an anonymous block is not allowed: it ends or splits the transaction the extension owns"
-            ));
-        }
-        // `COMMIT`/`ROLLBACK`/`RELEASE` are statements only at the start of a
-        // statement: after `;` or a block opener (the user block is wrapped in
-        // `BEGIN … END`, so the first word counts). As column, variable or field
-        // names (`SELECT commit FROM commits`, `:commit`, `rec.commit`) they are
-        // ordinary identifiers in PostgreSQL and in SQL inside PL/SQL.
-        let at_start =
-            !qualified && matches!(prev.as_str(), "" | ";" | "BEGIN" | "THEN" | "ELSE" | "LOOP");
-        if at_start {
-            if word == "COMMIT" {
-                return Some("COMMIT inside an anonymous block is not allowed".into());
-            }
-            if word == "ROLLBACK" && !rolls_back_to_savepoint(sql, i) {
-                return Some("ROLLBACK inside an anonymous block is not allowed".into());
-            }
-            // `SAVEPOINT rsdb_1_2` / `ROLLBACK TO SAVEPOINT rsdb_1_2`: the extension's
-            // own savepoints are off limits in SQL too (a same-named SAVEPOINT
-            // moves the point; a user rollback into it undoes part of the level).
-            if word == "SAVEPOINT" || (word == "ROLLBACK" && rolls_back_to_savepoint(sql, i)) {
-                let internal = savepoint_name_after(sql, i)
-                    .is_some_and(|name| name.to_ascii_uppercase().starts_with("RSDB_"));
-                if internal {
-                    return Some(
-                        "savepoint name uses the internal prefix 'RSDB_' and is not allowed in SQL"
-                            .into(),
-                    );
-                }
-            }
-            if word == "RELEASE" {
-                return Some(
-                    "RELEASE SAVEPOINT inside an anonymous block is not allowed: the extension owns the savepoints (use nested BEGIN … EXCEPTION)"
-                        .into(),
-                );
-            }
-        }
-        qualified = false;
-        prev = word;
-    }
-    None
-}
-
-/// `ROLLBACK TO [SAVEPOINT] name` keeps every savepoint (and so the extension's
-/// bookkeeping) intact: the one rollback form allowed inside a block.
-fn rolls_back_to_savepoint(sql: &str, after_kw: usize) -> bool {
-    let mut i = after_kw;
-    loop {
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            if adv == 0 {
-                return false;
-            }
-            i += adv;
-        } else if sql.as_bytes()[i].is_ascii_whitespace() {
-            i += 1;
-        } else {
-            return is_word_at(sql, i, "TO");
-        }
-    }
-}
-
 fn build_converted_sql(
     driver: DriverKind,
     sql: &str,
@@ -726,7 +1029,7 @@ fn build_converted_sql(
 }
 
 fn strip_returning_into_clause(sql: &str) -> String {
-    let Some(range) = returning_into_range(sql) else {
+    let Some(range) = returning_into_range(DriverKind::Pg, sql) else {
         return sql.to_string();
     };
     let (into_pos, end) = (range.start, range.end);
@@ -776,105 +1079,6 @@ fn build_segments(sql: &str, placeholders: &[Placeholder]) -> Vec<SqlSegment> {
     segs
 }
 
-fn first_significant_word(sql: &str) -> Option<String> {
-    let mut i = 0;
-    while i < sql.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            i += adv;
-            continue;
-        }
-        if is_ident_start(sql.as_bytes()[i]) {
-            let start = i;
-            i += 1;
-            while i < sql.len() && is_ident_continue(sql.as_bytes()[i]) {
-                i += 1;
-            }
-            return Some(sql[start..i].to_ascii_uppercase());
-        }
-        i += 1;
-    }
-    None
-}
-
-fn second_significant_word(sql: &str) -> Option<String> {
-    let mut seen = 0;
-    let mut i = 0;
-    while i < sql.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            i += adv;
-            continue;
-        }
-        if is_ident_start(sql.as_bytes()[i]) {
-            let start = i;
-            i += 1;
-            while i < sql.len() && is_ident_continue(sql.as_bytes()[i]) {
-                i += 1;
-            }
-            seen += 1;
-            if seen == 2 {
-                return Some(sql[start..i].to_ascii_uppercase());
-            }
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_begin_transaction(sql: &str) -> bool {
-    // PostgreSQL `BEGIN [WORK|TRANSACTION] [ISOLATION LEVEL …] [READ WRITE|ONLY]
-    // [NOT] DEFERRABLE`; a PL/SQL block never starts with one of these words.
-    matches!(
-        word_after_begin(sql).as_deref(),
-        Some("TRANSACTION" | "WORK" | "ISOLATION" | "READ" | "DEFERRABLE" | "NOT")
-    )
-}
-
-fn is_begin_semicolon_only(sql: &str) -> bool {
-    let mut i = 0;
-    while i < sql.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            i += adv;
-            continue;
-        }
-        if is_word_at(sql, i, "BEGIN") {
-            let mut j = i + 5;
-            j = skip_space(sql, j);
-            return j < sql.len() && sql.as_bytes()[j] == b';';
-        }
-        return false;
-    }
-    false
-}
-
-fn word_after_begin(sql: &str) -> Option<String> {
-    let mut i = 0;
-    while i < sql.len() {
-        if let Some(adv) = try_skip_non_code(sql, i) {
-            i += adv;
-            continue;
-        }
-        if is_word_at(sql, i, "BEGIN") {
-            let mut j = i + 5;
-            j = skip_space(sql, j);
-            if j >= sql.len() {
-                return None;
-            }
-            if !is_ident_start(sql.as_bytes()[j]) {
-                return None;
-            }
-            let start = j;
-            j += 1;
-            while j < sql.len() && is_ident_continue(sql.as_bytes()[j]) {
-                j += 1;
-            }
-            return Some(sql[start..j].to_ascii_uppercase());
-        }
-        return None;
-    }
-    None
-}
-
 fn is_word_at(sql: &str, i: usize, word: &str) -> bool {
     // ASCII-case-insensitive byte comparison (`commit;` in a block is a
     // transaction control as much as `COMMIT;`): `i` may sit inside a
@@ -911,12 +1115,12 @@ fn skip_space(sql: &str, mut i: usize) -> usize {
 }
 
 /// Skip comments, strings, identifiers. Returns bytes advanced, or 0 if not at skippable token.
-fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
+fn try_skip_non_code(driver: DriverKind, sql: &str, i: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     if i >= bytes.len() {
         return Some(0);
     }
-    if let Some(adv) = try_skip_comment(sql, i) {
+    if let Some(adv) = try_skip_comment(driver, sql, i) {
         return Some(adv);
     }
     // Dollar quoting $tag$...$tag$ — the tag is empty or an identifier
@@ -987,8 +1191,9 @@ fn try_skip_non_code(sql: &str, i: usize) -> Option<usize> {
     None
 }
 
-/// A `--` line comment or a (nesting, PostgreSQL-style) `/* */` block comment.
-fn try_skip_comment(sql: &str, i: usize) -> Option<usize> {
+/// A `--` line comment or a `/* */` block comment — nesting on PostgreSQL only:
+/// Oracle ends it at the first `*/`, so `/* a /* b */ COMMIT; -- */` is a COMMIT there.
+fn try_skip_comment(driver: DriverKind, sql: &str, i: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     if i >= bytes.len() {
         return Some(0);
@@ -1004,7 +1209,7 @@ fn try_skip_comment(sql: &str, i: usize) -> Option<usize> {
         let mut j = i + 2;
         let mut depth = 1usize;
         while j + 1 < bytes.len() {
-            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+            if driver == DriverKind::Pg && bytes[j] == b'/' && bytes[j + 1] == b'*' {
                 depth += 1;
                 j += 2;
                 continue;
@@ -1059,64 +1264,6 @@ fn skip_string_literal(sql: &str, i: usize) -> Option<usize> {
     Some(bytes.len() - i)
 }
 
-/// Oracle alternative quoting at `i` (`q'[…]'`, `Q'…'`, `nq'…'`, `NQ'…'`): the
-/// advance over the whole literal and its content. `i` must be a word start.
-fn alt_quoted_at(sql: &str, i: usize) -> Option<(usize, String)> {
-    let bytes = sql.as_bytes();
-    if i > 0 && is_ident_continue(bytes[i - 1]) {
-        return None;
-    }
-    let (q_at, prefix) = match (bytes.get(i), bytes.get(i + 1), bytes.get(i + 2)) {
-        (Some(b'q') | Some(b'Q'), Some(b'\''), _) => (i, 0),
-        (Some(b'n') | Some(b'N'), Some(b'q') | Some(b'Q'), Some(b'\'')) => (i + 1, 1),
-        _ => return None,
-    };
-    let adv = skip_oracle_q_quote(sql, q_at)?;
-    let delim_len = sql[q_at + 2..].chars().next()?.len_utf8();
-    let paired = matches!(bytes[q_at + 2], b'[' | b'{' | b'(' | b'<');
-    let start = q_at + 2 + delim_len;
-    let end = q_at + adv - 1 - if paired { 1 } else { delim_len };
-    Some((adv + prefix, sql[start..end].to_string()))
-}
-
-/// The savepoint named after `SAVEPOINT` / `ROLLBACK TO [SAVEPOINT]` at `i`
-/// (identifier or double-quoted identifier), lower-cased prefix aside.
-fn savepoint_name_after(sql: &str, i: usize) -> Option<String> {
-    let mut j = skip_blank(sql, i);
-    let bytes = sql.as_bytes();
-    if bytes.get(j) == Some(&b'T') && bytes.get(j + 1) == Some(&b'O') {
-        j = skip_blank(sql, j + 2);
-    }
-    let bytes = sql.as_bytes();
-    if bytes.get(j) == Some(&b'S')
-        && sql[j..]
-            .get(..9)
-            .is_some_and(|s| s.eq_ignore_ascii_case("SAVEPOINT"))
-    {
-        j = skip_blank(sql, j + 9);
-    }
-    let bytes = sql.as_bytes();
-    if bytes.get(j) == Some(&b'"') {
-        let mut k = j + 1;
-        while k < bytes.len() {
-            if bytes[k] == b'"' {
-                if bytes.get(k + 1) == Some(&b'"') {
-                    k += 2;
-                    continue;
-                }
-                return Some(sql[j + 1..k].replace("\"\"", "\""));
-            }
-            k += 1;
-        }
-        return None;
-    }
-    let start = j;
-    while j < bytes.len() && (is_ident_continue(bytes[j]) || bytes[j] == b'$') {
-        j += 1;
-    }
-    (j > start).then(|| sql[start..j].to_string())
-}
-
 fn skip_oracle_q_quote(sql: &str, i: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     if i + 3 >= bytes.len() {
@@ -1151,12 +1298,12 @@ fn is_bare_return_statement(sql: &str, after_kw: usize) -> bool {
     // Comment-aware: `RETURN /* done */;` and `RETURN -- done\n;` are bare too,
     // and a RETURN that stays a RETURN leaves the wrapper before the OUT
     // variables are saved.
-    let j = skip_blank(sql, after_kw);
+    let j = skip_blank(DriverKind::Pg, sql, after_kw);
     j < sql.len() && sql.as_bytes()[j] == b';'
 }
 
 fn skip_after_bare_return(sql: &str, after_kw: usize) -> usize {
-    let mut j = skip_blank(sql, after_kw);
+    let mut j = skip_blank(DriverKind::Pg, sql, after_kw);
     if j < sql.len() && sql.as_bytes()[j] == b';' {
         j += 1;
     }
@@ -1166,6 +1313,11 @@ fn skip_after_bare_return(sql: &str, after_kw: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusal a block gets, as `parse()` reports it.
+    fn find_commit_rollback_in_block(driver: DriverKind, sql: &str) -> Option<String> {
+        analyze(driver, &lex(driver, sql), true, 0).rejection
+    }
 
     #[test]
     fn placeholder_in_string_ignored() {
@@ -1192,11 +1344,11 @@ mod tests {
             "SELECT $1 + $1 AS a, $1 + $1 AS b FROM t FOR UPDATE",
             "SELECT COALESCE($1, 0) AS a, COALESCE($1, 0) AS b FROM t FOR UPDATE",
         ] {
-            assert!(has_for_update(sql), "{sql}");
+            assert!(has_for_update(DriverKind::Oci8, sql), "{sql}");
         }
         // real dollar quotes still are
         for sql in ["SELECT $$FOR UPDATE$$", "SELECT $fn$FOR UPDATE$fn$ AS z"] {
-            assert!(!has_for_update(sql), "{sql}");
+            assert!(!has_for_update(DriverKind::Oci8, sql), "{sql}");
         }
         let p = ParsedSql::parse(DriverKind::Pg, "SELECT $$ :a $$, :b");
         assert_eq!(p.placeholders.len(), 1);
@@ -1335,7 +1487,7 @@ mod tests {
             "begin execute immediate 'BEGIN INSERT INTO t VALUES (1); COMMIT; END'; end;",
             "BEGIN EXECUTE IMMEDIATE 'ROLLBACK'; END;",
         ] {
-            let msg = find_commit_rollback_in_block(s).unwrap_or_default();
+            let msg = find_commit_rollback_in_block(DriverKind::Oci8, s).unwrap_or_default();
             assert!(!msg.is_empty(), "{s}");
             let p = ParsedSql::parse(DriverKind::Oci8, s);
             assert_eq!(p.kind, QueryKind::Rejected, "{s}");
@@ -1345,7 +1497,10 @@ mod tests {
             "BEGIN :id := DBMS_TRANSACTION.LOCAL_TRANSACTION_ID; END;",
             "BEGIN EXECUTE IMMEDIATE 'ROLLBACK TO SAVEPOINT s'; END;",
         ] {
-            assert!(find_commit_rollback_in_block(s).is_none(), "{s}");
+            assert!(
+                find_commit_rollback_in_block(DriverKind::Oci8, s).is_none(),
+                "{s}"
+            );
         }
     }
 
@@ -1368,9 +1523,11 @@ mod tests {
     #[test]
     fn sql_trace_is_session_state_the_reset_cannot_undo() {
         assert!(alters_session_state(
+            DriverKind::Oci8,
             "BEGIN DBMS_SESSION.SESSION_TRACE_ENABLE(waits => TRUE, binds => TRUE); END;"
         ));
         assert!(!alters_session_state(
+            DriverKind::Oci8,
             "BEGIN DBMS_SESSION.RESET_PACKAGE; END;"
         ));
     }
@@ -1399,7 +1556,7 @@ mod tests {
             "BEGIN EXECUTE IMMEDIATE q'<ALTER SESSION SET SQL_TRACE = TRUE>'; END;",
             "BEGIN EXECUTE IMMEDIATE nq'<DBMS_SESSION.SET_ROLE(\"R\")>'; END;",
         ] {
-            assert!(alters_session_state(sql), "{sql}");
+            assert!(alters_session_state(DriverKind::Oci8, sql), "{sql}");
         }
         for sql in [
             "BEGIN EXECUTE IMMEDIATE q'[COMMIT]'; END;",
@@ -1417,15 +1574,20 @@ mod tests {
             let p = ParsedSql::parse(DriverKind::Oci8, sql);
             assert_ne!(p.kind, QueryKind::Rejected, "{sql}: {:?}", p.rejection_reason);
         }
-        let (adv, content) = alt_quoted_at("q'[COMMIT]'", 0).unwrap();
-        assert_eq!((adv, content.as_str()), (11, "COMMIT"));
-        let (adv, content) = alt_quoted_at("nq'я it's я' x", 0).unwrap();
-        assert_eq!((adv, content.as_str()), (14, " it's "));
-        assert!(
-            alt_quoted_at("colq'[x]'", 0).is_none(),
-            "not at a word start"
-        );
-        assert!(alt_quoted_at("q'[x]'", 0).unwrap().0 == 6);
+        let strings = |sql: &str| {
+            lex(DriverKind::Oci8, sql)
+                .into_iter()
+                .filter_map(|t| match t.kind {
+                    TokenKind::String(s) => Some((s, t.start, t.end)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strings("q'[COMMIT]'"), vec![("COMMIT".into(), 0, 11)]);
+        assert_eq!(strings("nq'я it's я' x"), vec![(" it's ".into(), 0, 14)]);
+        // not at a word start: `colq'[x]'` is the identifier `colq` and a string
+        assert_eq!(strings("colq'[x]'"), vec![("[x]".into(), 4, 9)]);
+        assert_eq!(strings("q'[x]'"), vec![("x".into(), 0, 6)]);
     }
 
     #[test]
@@ -1438,7 +1600,7 @@ mod tests {
             "BEGIN ROLLBACK TO RSDB_7_3; END;",
             "BEGIN SAVEPOINT /* c */ RSDB_x; END;",
         ] {
-            let msg = find_commit_rollback_in_block(sql);
+            let msg = find_commit_rollback_in_block(DriverKind::Oci8, sql);
             assert!(
                 msg.clone().is_some_and(|m| m.contains("RSDB_")),
                 "{sql}: {msg:?}"
@@ -1450,7 +1612,10 @@ mod tests {
             "BEGIN SAVEPOINT MY_RSDB_1; END;",
             "BEGIN INSERT INTO t (savepoint) VALUES (1); END;",
         ] {
-            assert!(find_commit_rollback_in_block(sql).is_none(), "{sql}");
+            assert!(
+                find_commit_rollback_in_block(DriverKind::Oci8, sql).is_none(),
+                "{sql}"
+            );
         }
     }
 
@@ -1499,7 +1664,10 @@ mod tests {
             "BEGIN CASE WHEN x THEN NULL; ELSE COMMIT; END CASE; END;",
             "begin release savepoint s; end;",
         ] {
-            assert!(find_commit_rollback_in_block(s).is_some(), "{s}");
+            assert!(
+                find_commit_rollback_in_block(DriverKind::Oci8, s).is_some(),
+                "{s}"
+            );
         }
         // Identifiers named like the keywords are not statements (PostgreSQL
         // does not reserve them; in SQL inside PL/SQL they are plain columns).
@@ -1512,7 +1680,10 @@ mod tests {
             "BEGIN UPDATE t SET release = 'x' WHERE commit = 1; END;",
             "BEGIN ORDER_BY_COMMIT := 1; END;",
         ] {
-            assert!(find_commit_rollback_in_block(s).is_none(), "{s}");
+            assert!(
+                find_commit_rollback_in_block(DriverKind::Oci8, s).is_none(),
+                "{s}"
+            );
         }
     }
 
@@ -1545,18 +1716,21 @@ mod tests {
     #[test]
     fn commit_rollback_cannot_hide_behind_comment_or_work() {
         let s = "BEGIN UPDATE t SET a = 1; COMMIT /* bypass */; END;";
-        assert!(find_commit_rollback_in_block(s)
+        assert!(find_commit_rollback_in_block(DriverKind::Oci8, s)
             .unwrap()
             .starts_with("COMMIT"));
         let s = "BEGIN ROLLBACK -- undo\n; END;";
-        assert!(find_commit_rollback_in_block(s)
+        assert!(find_commit_rollback_in_block(DriverKind::Oci8, s)
             .unwrap()
             .starts_with("ROLLBACK"));
         for s in [
             "BEGIN COMMIT WORK; END;",
             "BEGIN ROLLBACK WORK /* x */ ; END;",
         ] {
-            assert!(find_commit_rollback_in_block(s).is_some(), "{s}");
+            assert!(
+                find_commit_rollback_in_block(DriverKind::Oci8, s).is_some(),
+                "{s}"
+            );
         }
         // not standalone statements of their own
         for s in [
@@ -1564,7 +1738,10 @@ mod tests {
             "BEGIN COMMITMENT := 1; END;",
             "BEGIN COMMITTED_AT := now(); END;",
         ] {
-            assert!(find_commit_rollback_in_block(s).is_none(), "{s}");
+            assert!(
+                find_commit_rollback_in_block(DriverKind::Oci8, s).is_none(),
+                "{s}"
+            );
         }
     }
 
@@ -1658,10 +1835,17 @@ mod tests {
     #[test]
     fn for_update_detection() {
         assert!(has_for_update(
+            DriverKind::Oci8,
             "SELECT doc FROM t WHERE id = :id FOR UPDATE"
         ));
-        assert!(has_for_update("select doc from t for update of doc nowait"));
-        assert!(!has_for_update("SELECT doc FROM t WHERE id = :id"));
+        assert!(has_for_update(
+            DriverKind::Oci8,
+            "select doc from t for update of doc nowait"
+        ));
+        assert!(!has_for_update(
+            DriverKind::Oci8,
+            "SELECT doc FROM t WHERE id = :id"
+        ));
     }
 
     #[test]
@@ -1739,7 +1923,7 @@ mod tests {
             "BEGIN dbms_session.set_nls('NLS_DATE_FORMAT', '''DD-MM-YYYY'''); END;",
             "DECLARE r VARCHAR2(30); BEGIN EXECUTE IMMEDIATE 'SET ROLE ' || r; END;",
         ] {
-            assert!(alters_session_state(sql), "{sql}");
+            assert!(alters_session_state(DriverKind::Oci8, sql), "{sql}");
         }
         for sql in [
             "SELECT * FROM t WHERE name = 'ALTER SESSION'",
@@ -1749,7 +1933,7 @@ mod tests {
             "BEGIN EXECUTE IMMEDIATE 'TRUNCATE TABLE t'; END;",
             "SET TRANSACTION READ ONLY",
         ] {
-            assert!(!alters_session_state(sql), "{sql}");
+            assert!(!alters_session_state(DriverKind::Oci8, sql), "{sql}");
         }
     }
 
@@ -1762,7 +1946,7 @@ mod tests {
             "-- switch role\nSET   ROLE APP_ROLE",
             "SET   CONSTRAINT ALL DEFERRED",
         ] {
-            assert!(alters_session_state(sql), "{sql}");
+            assert!(alters_session_state(DriverKind::Oci8, sql), "{sql}");
         }
         // A literal that merely mentions the command is a value, not a command
         // (it used to cost one reconnect per execution of such a block).
@@ -1780,7 +1964,7 @@ mod tests {
             "BEGIN UPDATE users SET role = :role WHERE id = :id; END;",
             "BEGIN EXECUTE IMMEDIATE 'UPDATE users SET role = :r WHERE id = :id' USING :r, :id; END;",
         ] {
-            assert!(!alters_session_state(sql), "{sql}");
+            assert!(!alters_session_state(DriverKind::Oci8, sql), "{sql}");
         }
         // Dynamic SQL: known only when it is one literal — then by its words.
         for sql in [
@@ -1798,19 +1982,21 @@ mod tests {
             "BEGIN EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''SET ROLE DBA''; END;'; END;",
             "BEGIN EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''ALTER SESSION SET NLS_LANGUAGE = ''''ENGLISH''''; END;'; END;",
         ] {
-            assert!(alters_session_state(sql), "{sql}");
+            assert!(alters_session_state(DriverKind::Oci8, sql), "{sql}");
         }
         for sql in [
             "SELECT doc FROM t WHERE id = :id FOR\n UPDATE",
             "SELECT doc FROM t WHERE id = :id FOR /* lock */ UPDATE",
             "SELECT doc FROM t WHERE id = :id FOR   UPDATE OF doc NOWAIT",
         ] {
-            assert!(has_for_update(sql), "{sql}");
+            assert!(has_for_update(DriverKind::Oci8, sql), "{sql}");
         }
         assert!(!has_for_update(
+            DriverKind::Oci8,
             "SELECT doc FROM t WHERE id = :id -- FOR UPDATE"
         ));
         assert!(!has_for_update(
+            DriverKind::Oci8,
             "SELECT doc FROM t WHERE note = 'FOR' AND x = 'UPDATE'"
         ));
         // A literal or a quoted identifier mentioning FOR UPDATE locks nothing
@@ -1821,9 +2007,10 @@ mod tests {
             "SELECT q'[FOR UPDATE]' AS note FROM t",
             "SELECT E'for\\' update' AS note FROM t",
         ] {
-            assert!(!has_for_update(sql), "{sql}");
+            assert!(!has_for_update(DriverKind::Oci8, sql), "{sql}");
         }
         assert!(has_for_update(
+            DriverKind::Oci8,
             "SELECT 'FOR UPDATE' AS note FROM t FOR UPDATE"
         ));
     }
@@ -1879,5 +2066,270 @@ mod tests {
         let p = ParsedSql::parse(DriverKind::Oci8, sql);
         assert_eq!(p.placeholders.len(), 1);
         assert_eq!(p.placeholders[0].name, "real_bind");
+    }
+    /// The whole decision for one statement: refused at `prepare()`, or dirty
+    /// (connection closed at release), or clean.
+    fn verdict(driver: DriverKind, sql: &str) -> &'static str {
+        let p = ParsedSql::parse(driver, sql);
+        if p.rejection_reason.is_some() {
+            "refused"
+        } else if alters_session_state(driver, &p.normalized_sql) {
+            "dirty"
+        } else {
+            "clean"
+        }
+    }
+
+    fn kinds(driver: DriverKind, sql: &str) -> Vec<TokenKind> {
+        lex(driver, sql).into_iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn oracle_matrix_every_spelling_of_the_same_statement() {
+        // Transaction control behind the bookkeeping and instance-wide settings:
+        // refused — whatever the quoting, case, comments or concatenation.
+        for sql in [
+            "BEGIN COMMIT; END;",
+            "begin commit; end;",
+            "BEGIN COMMIT WORK; END;",
+            "BEGIN COMMIT COMMENT 'x'; END;",
+            "BEGIN DBMS_TRANSACTION.COMMIT; END;",
+            "BEGIN \"DBMS_TRANSACTION\".COMMIT; END;",
+            "BEGIN dbms_transaction.commit; END;",
+            "BEGIN DBMS_TRANSACTION /* c */ . COMMIT; END;",
+            "BEGIN SYS.DBMS_TRANSACTION.COMMIT; END;",
+            "CALL DBMS_TRANSACTION.COMMIT()",
+            "BEGIN EXECUTE IMMEDIATE 'COMMIT'; END;",
+            "BEGIN EXECUTE IMMEDIATE q'[COMMIT]'; END;",
+            "begin execute immediate NQ'!ROLLBACK!'; end;",
+            "BEGIN EXECUTE IMMEDIATE ('COMMIT'); END;",
+            "BEGIN EXECUTE IMMEDIATE 'COM' || 'MIT'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'co'||'mmit'; END;",
+            "BEGIN EXECUTE IMMEDIATE '' || 'COMMIT'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'COMMIT' || ''; END;",
+            "BEGIN EXECUTE IMMEDIATE 'BEGIN COMMIT; END;'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''COMMIT''; END;'; END;",
+            "BEGIN DBMS_SESSION.EXECUTE_DDL_STATEMENT('COMMIT'); END;",
+            // Oracle does not nest block comments: the COMMIT is live code
+            "BEGIN /* a /* b */ COMMIT; -- */\n END;",
+            "BEGIN -- c\n COMMIT;\n END;",
+            "BEGIN IF x THEN COMMIT; END IF; END;",
+            "BEGIN CASE WHEN x THEN ROLLBACK; END CASE; END;",
+            "BEGIN LOOP COMMIT; END LOOP; END;",
+            "BEGIN FOR i IN 1..2 LOOP NULL; END LOOP; COMMIT; END;",
+            "BEGIN EXCEPTION WHEN OTHERS THEN ROLLBACK; END;",
+            "BEGIN ROLLBACK; END;",
+            "BEGIN RELEASE SAVEPOINT s; END;",
+            "BEGIN SAVEPOINT RSDB_1_2; END;",
+            "BEGIN ROLLBACK TO SAVEPOINT rsdb_1_2; END;",
+            "BEGIN SAVEPOINT \"RSDB_1_2\"; END;",
+            "BEGIN ROLLBACK TO \"rsdb_1_2\"; END;",
+            "BEGIN DBMS_MONITOR.CLIENT_ID_TRACE_ENABLE('x', TRUE, TRUE); END;",
+            "BEGIN \"DBMS_MONITOR\".SESSION_TRACE_ENABLE(TRUE); END;",
+            "ALTER SYSTEM SET open_cursors = 100",
+            "BEGIN EXECUTE IMMEDIATE 'ALTER SYSTEM SET open_cursors=100'; END;",
+        ] {
+            assert_eq!(verdict(DriverKind::Oci8, sql), "refused", "{sql}");
+        }
+        // Session state a reset cannot undo: the connection is closed at release.
+        for sql in [
+            "ALTER SESSION SET NLS_DATE_FORMAT = 'X'",
+            "BEGIN DBMS_SESSION.SET_IDENTIFIER('x'); END;",
+            "BEGIN SYS.DBMS_SESSION.SET_SQL_TRACE(TRUE); END;",
+            "BEGIN \"DBMS_SESSION\".SET_SQL_TRACE(TRUE); END;",
+            "BEGIN DBMS_SESSION /* x */ . SET_role('r'); END;",
+            "BEGIN DBMS_SESSION.EXECUTE_DDL_STATEMENT('ALTER SESSION SET X=1'); END;",
+            "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET NLS_DATE_FORMAT=''X'''; END;",
+            "BEGIN EXECUTE IMMEDIATE 'SET ROLE r'; END;",
+            "BEGIN EXECUTE IMMEDIATE v_sql; END;",
+            "BEGIN EXECUTE IMMEDIATE :sql; END;",
+            "BEGIN EXECUTE IMMEDIATE 'SET ROLE ' || v; END;",
+            "DECLARE c INTEGER; BEGIN c := DBMS_SQL.OPEN_CURSOR; END;",
+        ] {
+            assert_eq!(verdict(DriverKind::Oci8, sql), "dirty", "{sql}");
+        }
+        // Look-alikes are ordinary identifiers, literals and user code.
+        for sql in [
+            "BEGIN rec.commit := 1; :commit := 2; END;",
+            "BEGIN SELECT commit INTO v FROM t; END;",
+            "BEGIN x := COMMIT; END;",
+            "BEGIN SELECT COUNT(*) INTO COMMIT FROM t; END;",
+            "BEGIN x.y(); END;",
+            "BEGIN my_pkg.commit_now; END;",
+            "CALL my_pkg.process_all()",
+            "BEGIN \"dbms_transaction\".commit; END;",
+            "BEGIN DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(1); END;",
+            "BEGIN DBMS_TRANSACTION.TRANSACTION_ID(1); END;",
+            "BEGIN EXECUTE IMMEDIATE 'SELECT 1 FROM dual'; END;",
+            "BEGIN EXECUTE IMMEDIATE q'[TRUNCATE TABLE t]'; END;",
+            "BEGIN EXECUTE IMMEDIATE 'BEGIN p(); END'; END;",
+            "BEGIN ROLLBACK TO SAVEPOINT s; END;",
+            "BEGIN ROLLBACK TO s; END;",
+            "BEGIN SAVEPOINT s; END;",
+            "BEGIN SAVEPOINT \"user_rsdb_1\"; END;",
+            "SELECT 'COMMIT' FROM dual",
+            "SELECT \"COMMIT\" FROM dual",
+            "SELECT commit FROM commits",
+            "BEGIN DBMS_APPLICATION_INFO.SET_MODULE('a', 'b'); END;",
+            "GRANT SELECT ON t TO u",
+            "TRUNCATE TABLE t",
+        ] {
+            assert_eq!(verdict(DriverKind::Oci8, sql), "clean", "{sql}");
+        }
+    }
+
+    #[test]
+    fn pg_matrix_session_state_and_transaction_control() {
+        for sql in [
+            "COMMIT",
+            "ROLLBACK",
+            "BEGIN",
+            "BEGIN WORK",
+            "START TRANSACTION READ ONLY",
+            "ABORT",
+            "END",
+            "COMMIT AND CHAIN",
+            "SAVEPOINT s",
+            "ALTER SYSTEM SET x = 1",
+        ] {
+            assert_eq!(verdict(DriverKind::Pg, sql), "refused", "{sql}");
+        }
+        for sql in [
+            "SET ROLE r",
+            "SET CONSTRAINT ALL DEFERRED",
+            "SELECT pg_advisory_lock(1)",
+            "SELECT pg_catalog.pg_advisory_lock_shared(1)",
+            "SELECT pg_try_advisory_lock(1) FROM t",
+            "DISCARD ALL",
+            "DEALLOCATE ALL",
+            "DEALLOCATE /* c */ p",
+        ] {
+            assert_eq!(verdict(DriverKind::Pg, sql), "dirty", "{sql}");
+        }
+        // Transaction control inside a DO block is refused by the server itself
+        // (`invalid transaction termination`); a multi-statement text cannot be
+        // prepared at all. `set_config` follows `SET`: a reset undoes it.
+        for sql in [
+            "DO $$ BEGIN COMMIT; END $$",
+            "DO $$ BEGIN EXECUTE 'COMMIT'; END $$",
+            "DO $$ BEGIN /* /* */ COMMIT; */ END $$",
+            "SELECT 1; COMMIT",
+            "SELECT set_config('a', 'b', false)",
+            "SELECT pg_advisory_xact_lock(1)",
+            "UPDATE t SET role = 1",
+            "SELECT 'ALTER SESSION'",
+            "SELECT \"COMMIT\" FROM t",
+            "CALL p_commit()",
+            "SELECT $$ :x $$",
+        ] {
+            assert_eq!(verdict(DriverKind::Pg, sql), "clean", "{sql}");
+        }
+    }
+
+    #[test]
+    fn lexer_tokens_carry_their_content_and_positions() {
+        use TokenKind::*;
+        assert_eq!(
+            kinds(DriverKind::Oci8, "BEGIN \"DBMS_TRANSACTION\".commit; END;"),
+            vec![
+                Word("BEGIN".into()),
+                QuotedIdent("DBMS_TRANSACTION".into()),
+                Symbol(".".into()),
+                Word("commit".into()),
+                Symbol(";".into()),
+                Word("END".into()),
+                Symbol(";".into()),
+            ]
+        );
+        assert_eq!(
+            kinds(
+                DriverKind::Oci8,
+                "SELECT 'it''s :x', \"a\"\"b:c\", q'[y:z]', nq'!w!' FROM dual"
+            ),
+            vec![
+                Word("SELECT".into()),
+                String("it's :x".into()),
+                Symbol(",".into()),
+                QuotedIdent("a\"b:c".into()),
+                Symbol(",".into()),
+                String("y:z".into()),
+                Symbol(",".into()),
+                String("w".into()),
+                Word("FROM".into()),
+                Word("dual".into()),
+            ]
+        );
+        assert_eq!(
+            kinds(
+                DriverKind::Pg,
+                "SELECT E'it\\'s :x', $tag$ :y $tag$, $$:z$$, :real::text"
+            ),
+            vec![
+                Word("SELECT".into()),
+                String("it\\'s :x".into()),
+                Symbol(",".into()),
+                String(" :y ".into()),
+                Symbol(",".into()),
+                String(":z".into()),
+                Symbol(",".into()),
+                Bind("real".into()),
+                Symbol("::".into()),
+                Word("text".into()),
+            ]
+        );
+        // `:=` is assignment, `a[1:2]` a slice, `$1 + $1` two parameters
+        assert_eq!(
+            kinds(DriverKind::Oci8, "BEGIN :a := 1; x := a[1:2]; END;"),
+            vec![
+                Word("BEGIN".into()),
+                Bind("a".into()),
+                Symbol(":=".into()),
+                Word("1".into()),
+                Symbol(";".into()),
+                Word("x".into()),
+                Symbol(":=".into()),
+                Word("a".into()),
+                Symbol("[".into()),
+                Word("1".into()),
+                Bind("2".into()),
+                Symbol("]".into()),
+                Symbol(";".into()),
+                Word("END".into()),
+                Symbol(";".into()),
+            ]
+        );
+        assert_eq!(
+            kinds(DriverKind::Pg, "$1 + $1"),
+            vec![Word("$1".into()), Symbol("+".into()), Word("$1".into())]
+        );
+        // Unterminated constructs run to the end; nothing inside is code.
+        assert_eq!(
+            kinds(DriverKind::Oci8, "SELECT 'unterminated :x"),
+            vec![Word("SELECT".into()), String("unterminated :x".into())]
+        );
+        assert_eq!(
+            kinds(DriverKind::Pg, "SELECT /* unterminated :x"),
+            vec![Word("SELECT".into())]
+        );
+        assert_eq!(
+            kinds(DriverKind::Pg, "SELECT \"unterminated :x"),
+            vec![Word("SELECT".into()), QuotedIdent("unterminated :x".into())]
+        );
+        // Oracle comments do not nest; PostgreSQL's do.
+        assert_eq!(
+            kinds(DriverKind::Oci8, "/* a /* b */ COMMIT; -- */"),
+            vec![Word("COMMIT".into()), Symbol(";".into())]
+        );
+        assert_eq!(kinds(DriverKind::Pg, "/* a /* b */ COMMIT; -- */"), vec![]);
+        // Byte offsets stay exact with multibyte text.
+        let sql = "SELECT 'ünicode :x' AS \"поле\", :real FROM т";
+        let tokens = lex(DriverKind::Pg, sql);
+        let last = tokens.last().unwrap();
+        assert_eq!(
+            (last.start, last.end, &last.kind),
+            (sql.len() - 2, sql.len(), &Word("т".into()))
+        );
+        let bind = tokens.iter().find(|t| matches!(t.kind, Bind(_))).unwrap();
+        assert_eq!(&sql[bind.start..bind.end], ":real");
     }
 }

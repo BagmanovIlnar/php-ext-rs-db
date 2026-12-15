@@ -323,6 +323,9 @@ impl DatabaseDriver for postgres::PgConnection {
     ) -> Result<ExecuteOutcome, Error> {
         postgres::PgConnection::prepare_execute_specs(self, sql, binds, column_case)
     }
+    fn session_reusable(&self) -> bool {
+        postgres::PgConnection::session_reusable(self)
+    }
     fn discard_session(&mut self, mode: SessionResetMode) -> Result<(), Error> {
         postgres::PgConnection::discard_session(self, mode)
     }

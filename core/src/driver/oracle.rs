@@ -6,6 +6,7 @@
 use crate::bind_value::{bind_type, BindSpec, BindValue};
 use crate::config::{GlobalConfig, SessionResetMode};
 use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
+use crate::dsn::DriverKind;
 use crate::dsn::{AccessMode, ColumnCase, Dsn, OracleMode, OracleProtocol};
 use crate::error::{DbError, Error};
 use crate::sql::tokenizer::{alters_session_state, has_for_update};
@@ -287,7 +288,7 @@ impl OracleConnection {
         self.close_stream();
         self.close_lob();
         // Flagged even if the statement then fails: the session may be half-altered.
-        if alters_session_state(sql) {
+        if alters_session_state(DriverKind::Oci8, sql) {
             self.session_dirty = true;
         }
         self.prepare_execute_specs_inner(sql, binds, column_case)
@@ -312,7 +313,7 @@ impl OracleConnection {
         let is_query = matches!(stmt.statement_type(), StatementType::Select);
         // A plain SELECT opens no Oracle transaction (nothing to lose or to roll
         // back), `SELECT … FOR UPDATE` and every other statement does.
-        let starts_tx = !is_query || has_for_update(sql);
+        let starts_tx = !is_query || has_for_update(DriverKind::Oci8, sql);
 
         if is_query {
             // `Statement::execute()` rejects SELECT statements in the `oracle`
@@ -542,7 +543,7 @@ impl OracleConnection {
                 name: apply_case(c.name(), column_case),
             })
             .collect();
-        if has_for_update(sql) {
+        if has_for_update(DriverKind::Oci8, sql) {
             self.tx.statement_executed();
         }
         let id = self.next_stream_id;
@@ -710,7 +711,7 @@ impl OracleConnection {
         let size = lob.size()?;
         // Writing needs the row lock: ORA-22920 otherwise. And only a locked row
         // opens a transaction — a plain SELECT does not, here or in `execute()`.
-        let writable = has_for_update(sql);
+        let writable = has_for_update(DriverKind::Oci8, sql);
         if writable {
             self.tx.statement_executed();
         }
