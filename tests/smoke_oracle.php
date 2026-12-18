@@ -59,6 +59,9 @@ foreach ([INF, -INF, NAN, 1.0E+300, 1.0E-200] as $i => $v) {
     $same = is_nan($v) ? is_float($back) && is_nan($back) : $back === $v;
     must_true($same, "float out of NUMBER's range #$i round-trips as BINARY_DOUBLE: " . var_export($back, true));
 }
+// BOOLEAN columns (Oracle 23ai) are a PHP bool, NULL included
+$b = $db->prepare('SELECT TRUE AS t, FALSE AS f, CAST(NULL AS BOOLEAN) AS n FROM dual');
+must_true($b->execute() && $b->fetchRow() === ['T' => true, 'F' => false, 'N' => null], 'BOOLEAN columns as bool: ' . var_export($b->getErrorInfo(), true));
 $f = $db->prepare('SELECT :v AS v FROM dual')->bindValue('v', 1.5, -1, RsDataBasePrepare::FLOAT);
 must_true($f->execute() && $f->fetchRow()['V'] === '1.5', 'a float NUMBER can hold still travels as NUMBER (exact text back) after the BINARY_DOUBLE ones on the same SQL text: ' . var_export($f->getErrorInfo(), true));
 // ...and the other way round: a NUMBER first, then INF on the same SQL text (the statement cache is keyed by the text)

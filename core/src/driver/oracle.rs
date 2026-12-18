@@ -526,8 +526,6 @@ impl OracleConnection {
 
     /// Build the statement and apply named binds (the loop shared by the
     /// materialized and the streaming SELECT paths).
-    /// Build the statement and apply named binds (the loop shared by the
-    /// materialized and the streaming SELECT paths).
     /// LOB columns are defined as **locators** in every statement (one define
     /// mode for all: the statement cache, keyed by SQL text, would otherwise hand
     /// out a statement with the other define — ORA-03106). Nothing is transferred
@@ -1381,6 +1379,8 @@ enum ColKind {
     /// documented `float`; the text of a BINARY_DOUBLE is no more exact than
     /// the float itself).
     Double,
+    /// `BOOLEAN` (Oracle 23ai): a PHP `bool`, as on PostgreSQL (was `'TRUE'` text).
+    Bool,
     /// CLOB / NCLOB / BLOB: fetched as a locator, size checked before any data is read.
     Lob(OracleKindChoice),
     /// Character-ish types: never converted to numbers (keeps `'007'` intact).
@@ -1395,11 +1395,12 @@ fn col_kind(t: &OracleType) -> ColKind {
     match t {
         OracleType::Number(_, _) | OracleType::Float(_) | OracleType::Int64 => ColKind::Number,
         OracleType::BinaryFloat | OracleType::BinaryDouble => ColKind::Double,
+        OracleType::Boolean => ColKind::Bool,
         OracleType::Raw(_) | OracleType::LongRaw | OracleType::BFILE => ColKind::Bytes,
         OracleType::CLOB => ColKind::Lob(OracleKindChoice::Clob),
         OracleType::NCLOB => ColKind::Lob(OracleKindChoice::Nclob),
         OracleType::BLOB => ColKind::Lob(OracleKindChoice::Blob),
-        OracleType::Object(_) | OracleType::RefCursor | OracleType::Boolean => ColKind::Other,
+        OracleType::Object(_) | OracleType::RefCursor => ColKind::Other,
         _ => ColKind::Text,
     }
 }
@@ -1525,6 +1526,11 @@ fn cell_from_row(row: &Row, idx: usize, kind: ColKind) -> Result<DbValue, Error>
         },
         ColKind::Double => match row.get::<_, Option<f64>>(idx) {
             Ok(Some(v)) => Ok(DbValue::Float(v)),
+            Ok(None) => Ok(DbValue::Null),
+            Err(e) => Err(map_err(e)),
+        },
+        ColKind::Bool => match row.get::<_, Option<bool>>(idx) {
+            Ok(Some(v)) => Ok(DbValue::Boolean(v)),
             Ok(None) => Ok(DbValue::Null),
             Err(e) => Err(map_err(e)),
         },

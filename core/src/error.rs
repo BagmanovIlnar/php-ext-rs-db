@@ -277,6 +277,9 @@ fn is_connection_text(m: &str) -> bool {
         || l.contains("broken pipe")
         || l.contains("error communicating with the server")
         || l.contains("unexpected eof")
+        // tokio-postgres after a protocol violation (a COPY sub-protocol it did
+        // not expect): the connection is closed right after the error.
+        || l.contains("unexpected message from server")
         || l.contains("ora-03113")
         || l.contains("ora-03135")
         || l.contains("ora-03114")
@@ -311,6 +314,12 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_desync_is_a_lost_connection() {
+        assert!(Error::Driver("unexpected message from server".into()).is_connection_lost());
+        assert!(!Error::Driver("unexpected database error".into()).is_connection_lost());
+    }
 
     #[test]
     fn display_variants_no_secrets() {

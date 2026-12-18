@@ -364,6 +364,20 @@ fn detect_is_plsql(driver: DriverKind, tokens: &[Token], rejection: &mut Option<
             }
             false
         }
+        // PostgreSQL `COPY … FROM STDIN` / `TO STDOUT` speaks the COPY sub-protocol
+        // the driver does not: the server's CopyIn/OutResponse desynchronises it
+        // ("unexpected message from server", the connection is dead afterwards).
+        // Refused before anything reaches the server; a file or program on the
+        // server side (`COPY … FROM '/path'`) goes through the normal path.
+        Some("COPY")
+            if driver == DriverKind::Pg
+                && tokens.iter().any(|t| t.is_kw("STDIN") || t.is_kw("STDOUT")) =>
+        {
+            *rejection = Some(
+                "COPY ... FROM STDIN / TO STDOUT is not supported (the COPY wire protocol); use INSERT binds, or COPY ... FROM/TO a server-side file".into(),
+            );
+            false
+        }
         // PostgreSQL two-phase commit: ends the transaction like COMMIT does.
         Some("PREPARE") if tokens.get(1).is_some_and(|t| t.is_kw("TRANSACTION")) => {
             *rejection = Some(
@@ -1703,6 +1717,33 @@ mod tests {
             let p = ParsedSql::parse(DriverKind::Oci8, sql);
             assert_eq!(p.kind, QueryKind::Block, "{sql}: {:?}", p.rejection_reason);
         }
+    }
+
+    #[test]
+    fn reject_copy_stdin_stdout() {
+        for sql in [
+            "COPY t FROM STDIN",
+            "copy t to stdout",
+            "COPY (SELECT 1) TO STDOUT WITH CSV",
+            "COPY t FROM STDIN WITH (FORMAT csv)",
+        ] {
+            let p = ParsedSql::parse(DriverKind::Pg, sql);
+            assert_eq!(p.kind, QueryKind::Rejected, "{sql}");
+            assert!(
+                p.rejection_reason.as_deref().unwrap().contains("COPY"),
+                "{sql}"
+            );
+        }
+        // A server-side file is the ordinary protocol.
+        assert_ne!(
+            ParsedSql::parse(DriverKind::Pg, "COPY t FROM '/tmp/f'").kind,
+            QueryKind::Rejected
+        );
+        // Oracle has no COPY wire protocol (SQL*Plus only): the statement is the server's to judge.
+        assert_ne!(
+            ParsedSql::parse(DriverKind::Oci8, "COPY t FROM STDIN").kind,
+            QueryKind::Rejected
+        );
     }
 
     #[test]

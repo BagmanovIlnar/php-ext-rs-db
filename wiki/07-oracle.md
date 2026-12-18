@@ -6,6 +6,7 @@
 | --- | --- |
 | `NUMBER` | `int`, если значение целое, иначе `string` (точно, без потери) |
 | `BINARY_FLOAT` / `BINARY_DOUBLE` | `float` |
+| `BOOLEAN` (23ai) | `bool` |
 | `VARCHAR2` / `NVARCHAR2` / `CHAR` | `string` |
 | `DATE` / `TIMESTAMP` | `string` в формате NLS сессии (по умолчанию `DD-MON-YY`, `DD-MON-RR HH.MI.SSXFF AM`) — форматируйте в SQL: `TO_CHAR(d, 'YYYY-MM-DD')` |
 | `CLOB` / `NCLOB` / `BLOB` | `string` целиком, но не больше `lob_max_bytes` (16 МиБ): локатор, размер проверен до чтения; длиннее — ошибка `bind` «exceeds lob_max_bytes», читайте `fetchLobStream()` |

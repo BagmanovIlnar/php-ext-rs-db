@@ -500,10 +500,10 @@ impl PgConnection {
         self.lob = None;
         if self.tx.has_savepoint(STMT_SAVEPOINT) {
             let sp = quote_ident(STMT_SAVEPOINT);
-            // Failure here means a dead connection (the original error says so).
-            let _ = self.client.batch_execute(&format!(
-                "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
-            ));
+            // Failure here usually means a dead connection (the original error
+            // says so); a server error on a live one (a cancel landing exactly
+            // on the recovery) aborted the transaction: flag it.
+            self.recover_stmt_savepoint(&sp);
             self.tx.rolled_back_to(STMT_SAVEPOINT);
             self.tx.released(STMT_SAVEPOINT, true);
         } else {
@@ -1071,18 +1071,39 @@ impl PgConnection {
         self.stmt_savepoint_open = false;
         match r {
             Ok(v) => {
-                let sql = format!("RELEASE SAVEPOINT {}", quote_ident(STMT_SAVEPOINT));
-                self.client.batch_execute(&sql).map_err(map_driver_err)?;
+                let sp = quote_ident(STMT_SAVEPOINT);
+                if let Err(e) = self
+                    .client
+                    .batch_execute(&format!("RELEASE SAVEPOINT {sp}"))
+                {
+                    // The statement itself succeeded, but a failed RELEASE (a
+                    // cancel landing on it) aborted the transaction: flag it, or
+                    // `COMMIT` would answer `ROLLBACK` with a success status.
+                    let e = map_driver_err(e);
+                    self.tx.statement_failed(matches!(e, Error::Db(_)));
+                    return Err(e);
+                }
                 Ok(v)
             }
             Err(e) => {
                 let sp = quote_ident(STMT_SAVEPOINT);
-                // Failure here means a dead connection (caught by the next
-                // validation / error) — the original error is what matters.
-                let _ = self.client.batch_execute(&format!(
-                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
-                ));
+                self.recover_stmt_savepoint(&sp);
                 Err(e)
+            }
+        }
+    }
+
+    /// `ROLLBACK TO` + `RELEASE` of the statement savepoint after a failed
+    /// statement. A server error here (a cancel landing exactly on the
+    /// recovery) leaves the transaction aborted like the statement would have:
+    /// flagged, so `commit()` refuses instead of reporting a rollback as a commit.
+    fn recover_stmt_savepoint(&mut self, sp: &str) {
+        if let Err(e) = self.client.batch_execute(&format!(
+            "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+        )) {
+            let e = map_driver_err(e);
+            if !e.is_connection_lost() {
+                self.tx.statement_failed(matches!(e, Error::Db(_)));
             }
         }
     }

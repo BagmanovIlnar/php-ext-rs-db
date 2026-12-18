@@ -1223,26 +1223,48 @@ mod tests {
         let url = "pg://u:p@127.0.0.1:1/wake";
         let dsn = Dsn::parse(url).unwrap();
         let key = dsn.canonical_key();
-        let busy = busy_slot(&dsn);
-        std::thread::scope(|s| {
-            let h1 = s.spawn(|| acquire(url, true));
-            wait_until(|| waiters_of(&key) == 1);
-            let h2 = s.spawn(|| acquire(url, true));
-            wait_until(|| waiters_of(&key) == 2);
-            // The slot is freed *without* a wakeup: the state a release leaves behind when the
-            // head consumed its notify with an already expired deadline. The head must time
-            // out, and its removal must wake the second waiter, which takes the free slot.
-            with_registry(|reg| {
-                reg.slot_mut(busy).unwrap().status = SlotStatus::Free;
+        // The condition variable is process-wide: a `notify_waiters()` of a test
+        // running in another thread may wake the head *after* the slot was freed,
+        // and the head then legitimately takes the slot instead of timing out.
+        // That round proves nothing; the scenario is repeated until the head really
+        // times out (bounded, so a real regression still fails).
+        for attempt in 0..5 {
+            shutdown_all();
+            let busy = busy_slot(&dsn);
+            let (r1, r2) = std::thread::scope(|s| {
+                let h1 = s.spawn(|| acquire(url, true));
+                wait_until(|| waiters_of(&key) == 1);
+                let h2 = s.spawn(|| acquire(url, true));
+                wait_until(|| waiters_of(&key) == 2);
+                // The slot is freed *without* a wakeup: the state a release leaves behind when the
+                // head consumed its notify with an already expired deadline. The head must time
+                // out, and its removal must wake the second waiter, which takes the free slot.
+                with_registry(|reg| {
+                    reg.slot_mut(busy).unwrap().status = SlotStatus::Free;
+                });
+                (h1.join().unwrap(), h2.join().unwrap())
             });
-            let r1 = h1.join().unwrap();
-            let r2 = h2.join().unwrap();
-            assert!(matches!(r1, Err(Error::PoolTimeout)), "head: {r1:?}");
-            let lease = r2.expect("the next waiter must be woken by the timed-out head");
-            release(lease, true);
-        });
-        assert_eq!(waiters_of(&key), 0, "queue empty afterwards");
-        waiter_teardown();
+            match r1 {
+                Err(Error::PoolTimeout) => {
+                    let lease = r2.expect("the next waiter must be woken by the timed-out head");
+                    release(lease, true);
+                    assert_eq!(waiters_of(&key), 0, "queue empty afterwards");
+                    waiter_teardown();
+                    return;
+                }
+                Ok(ref lease) => {
+                    release(lease.clone(), true);
+                    if let Ok(l2) = r2 {
+                        release(l2, true);
+                    }
+                    assert!(
+                        attempt < 4,
+                        "the head never timed out in 5 attempts: {lease:?}"
+                    );
+                }
+                other => panic!("head: {other:?}"),
+            }
+        }
     }
 
     #[test]

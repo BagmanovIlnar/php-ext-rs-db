@@ -168,6 +168,12 @@ try {
 }
 must_true($nested !== null && str_contains($nested, 'nested arrays are not supported'), 'nested OUT array refused: ' . var_export([$nested, $out], true));
 
+// COPY ... FROM STDIN / TO STDOUT desynchronised the driver (dead connection afterwards): refused at prepare().
+$copy = null;
+try { $db->prepare('COPY smoke_stream FROM STDIN'); } catch (RsDataBaseException $e) { $copy = $e->getMessage(); }
+must_true($copy !== null && str_contains($copy, 'COPY'), 'COPY FROM STDIN refused at prepare(): ' . var_export($copy, true));
+must_true(q1($db, 'SELECT 1 AS one') === 1, 'connection still usable after the refused COPY');
+
 $clob = $db->prepare('SELECT length(:body) AS n');
 $clob->bindValue('body', str_repeat('я', 100), -1, RsDataBasePrepare::CLOB);
 must_true($clob->execute(), $clob->getErrorMessage() ?? 'clob failed');
@@ -659,6 +665,9 @@ $loidQ = $db->prepare('SELECT lo_create(0) AS loid');
 must_true($loidQ->execute(), $loidQ->getErrorMessage() ?? 'lo_create');
 $loid = (int) $loidQ->fetchRow()['LOID'];
 must_true($loid > 0, 'loid');
+// Large objects of the previous runs (committed by the LOB write checks below) would
+// stay orphaned in the test database after the TRUNCATE: unlink them first.
+$db->prepare('SELECT lo_unlink(doc) FROM smoke_lob')->execute();
 $db->prepare('TRUNCATE smoke_lob')->execute();
 $insLob = $db->prepare('INSERT INTO smoke_lob (id, doc) VALUES (:id, :loid)');
 $insLob->bindValue('id', 1);
