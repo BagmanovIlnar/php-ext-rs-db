@@ -13,6 +13,7 @@ declare(strict_types=1);
  */
 
 const VARIANTS = [
+    'php8_1' => '8.1', 'php8_1_zts' => '8.1 ZTS',
     'php8_2' => '8.2', 'php8_2_zts' => '8.2 ZTS',
     'php8_3' => '8.3', 'php8_3_zts' => '8.3 ZTS',
     'php8_4' => '8.4', 'php8_4_zts' => '8.4 ZTS',

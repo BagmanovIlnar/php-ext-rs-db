@@ -2,7 +2,7 @@
 # Unified build script (bug.md §10.1) — the one place CI and Release build, load-test,
 # package and checksum the extension. Inputs (env, all optional):
 #
-#   PHP_VERSION         8.2 .. 8.6          (default: from the `php` on PATH)
+#   PHP_VERSION         8.1 .. 8.6          (default: from the `php` on PATH)
 #   PHP_TS              nts | zts           (default: from `php`)
 #   TARGET_OS           linux | macos | windows   (default: uname)
 #   TARGET_ARCH         x86_64 | aarch64 ...      (default: uname -m)

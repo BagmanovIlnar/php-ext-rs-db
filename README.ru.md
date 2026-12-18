@@ -2,7 +2,7 @@
 
 **[English](README.md) · [Русский](README.ru.md)**
 
-Синхронное расширение PHP 8.2–8.6 (Rust, `ext-php-rs`) для **Oracle** и **PostgreSQL**:
+Синхронное расширение PHP 8.1–8.6 (Rust, `ext-php-rs`) для **Oracle** и **PostgreSQL**:
 пул постоянных соединений внутри процесса PHP, именованные bind-параметры, вложенные транзакции
 с savepoint'ами, потоковое чтение больших выборок и LOB, классифицированные ошибки — без фоновых
 потоков и без зависимости от какого-либо фреймворка.
@@ -38,11 +38,13 @@ API повторяет возможности слоя `DataBase/Query` из Ker
 
 | Компонент | Комментарий |
 | --- | --- |
-| PHP | 8.2–8.6, **NTS** и **ZTS** (разные бинарники; сверяйте с `php -i` → *Thread Safety*) |
+| PHP | 8.1–8.6, **NTS** и **ZTS** (разные бинарники; сверяйте с `php -i` → *Thread Safety*) |
 | Rust | **1.95+** (CI и релизы собираются на stable) — только для сборки из исходников |
 | OpenSSL | Рантайм-зависимость для TLS к PostgreSQL (`libssl` / `libcrypto`) |
 | Oracle Instant Client | Рантайм-зависимость для DSN `oci8://` (`libclntsh` подгружается через ODPI-C); для *загрузки* расширения не нужен |
 | clang / libclang | Только на этапе сборки (`bindgen` читает заголовки PHP) |
+
+PHP 7.3–8.0 не поддерживается: слой привязки — `ext-php-rs`, ему нужен PHP 8.1 или новее (`src/php` написан на его API).
 
 ## Установка
 
@@ -108,7 +110,7 @@ Windows `rs_database_connect.dll` — устанавливается как в �
 ### 3. Docker (ничего не нужно устанавливать)
 
 ```bash
-docker/web/up.sh        # nginx + php-fpm 8.2–8.6, NTS и ZTS, тестовая страница с запускаемыми примерами:
+docker/web/up.sh        # nginx + php-fpm 8.1–8.6, NTS и ZTS, тестовая страница с запускаемыми примерами:
                         #   http://localhost:8085/php8_3/   (… /php8_2/ … /php8_6/, ZTS: /php8_3_zts/)
 cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + весь набор тестов
 ```
@@ -190,7 +192,7 @@ rs_database_connect.stmt_cache_size=20
 
 **SAPI:** NTS (php-fpm, CLI) и ZTS (Apache `worker`/`event` с `mod_php`, CLI с `parallel`) требуют
 свой бинарник; архивы NTS / ZTS не взаимозаменяемы. Один бинарник на минорный релиз PHP: Zend module API
-меняется с каждым минорным (`ZEND_MODULE_API_NO`: 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924,
+меняется с каждым минорным (`ZEND_MODULE_API_NO`: 8.1 → 20210902, 8.2 → 20220829, 8.3 → 20230831, 8.4 → 20240924,
 8.5 → 20250925, 8.6 → 20261112), а `ext-php-rs` генерирует привязки по установленным заголовкам PHP.
 
 **Рантайм:** OpenSSL для TLS к PostgreSQL; Oracle Instant Client в `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH` для OCI.
@@ -368,15 +370,15 @@ cargo test --workspace --all-features        # unit + устойчивость (
 ## Docker / CI
 
 - `docker/test/` — тестовое окружение одной командой: контейнеры PostgreSQL + Oracle и тестовый образ
-- `docker/web/` — playground на nginx + php-fpm: PHP 8.2–8.6, NTS **и** ZTS, одна тестовая страница везде,
+- `docker/web/` — playground на nginx + php-fpm: PHP 8.1–8.6, NTS **и** ZTS, одна тестовая страница везде,
   с запускаемыми примерами запросов (правьте SQL и bind-параметры, жмите кнопку; карточка показывает тот же
   запрос в виде PHP-кода; `docker/web/public/examples.php`)
   (`docker/web/up.sh` → http://localhost:8085/php8_3/, ZTS: `/php8_3_zts/`)
 - `docker/zts/` — тестовый образ ZTS (`Dockerfile` + `stress.sh`)
 - `scripts/build.sh` — единый скрипт сборки/упаковки для CI и релизов (`PHP_VERSION`, `PHP_TS`, `TARGET_OS`, `TARGET_ARCH`, `DATABASE_FEATURES`): сборка → проверка загрузки в PHP → список зависимостей через `ldd`/`otool -L` (`DEPS.txt`) → архив + SHA-256
-- `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, комбинации features (postgres / oracle / оба / без); сборка под PHP 8.2+8.6 × NTS/ZTS × Linux/macOS/Windows; smoke PostgreSQL; **docker-стек Oracle + PostgreSQL** (как `run.sh`) с проверкой утечек под valgrind; **ZTS-стресс** (PHP ZTS из исходников, 30 потоков, PHPT под ZTS)
+- `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `cargo test --workspace`, комбинации features (postgres / oracle / оба / без); сборка под PHP 8.1+8.6 × NTS/ZTS × Linux/macOS/Windows; smoke PostgreSQL; **docker-стек Oracle + PostgreSQL** (как `run.sh`) с проверкой утечек под valgrind; **ZTS-стресс** (PHP ZTS из исходников, 30 потоков, PHPT под ZTS)
 - `.github/workflows/nightly.yml` — полный docker-стек, ZTS-стресс и проверка утечек под valgrind (`docker/test/leak-check.sh`) по расписанию
-- `.github/workflows/release.yml` — полная матрица 8.2–8.6 через `scripts/build.sh`
+- `.github/workflows/release.yml` — полная матрица 8.1–8.6 через `scripts/build.sh`
 
 ## Поддерживаемые типы PostgreSQL
 

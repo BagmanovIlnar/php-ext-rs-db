@@ -1,4 +1,4 @@
-**rs_database_connect** — синхронное расширение PHP 8.2–8.6 (Rust) для Oracle и PostgreSQL: пул постоянных соединений в процессе, именованные bind-параметры (включая OUT), вложенные транзакции со savepoint'ами, потоковое чтение больших выборок и LOB, классифицированные ошибки.
+**rs_database_connect** — синхронное расширение PHP 8.1–8.6 (Rust) для Oracle и PostgreSQL: пул постоянных соединений в процессе, именованные bind-параметры (включая OUT), вложенные транзакции со savepoint'ами, потоковое чтение больших выборок и LOB, классифицированные ошибки.
 
 - [Установка, настройка, API — README (рус.)](https://github.com/BagmanovIlnar/php-ext-rs-db/blob/main/README.ru.md) · [README (en)](https://github.com/BagmanovIlnar/php-ext-rs-db/blob/main/README.md)
 - [Стаб для IDE (автодополнение)](https://github.com/BagmanovIlnar/php-ext-rs-db/blob/main/stubs/rs_database_connect.stub.php)

@@ -27,9 +27,9 @@ Oracle `localhost:11521`.
 | Smoke OCI | `tests/smoke_oracle.php` against `oracle:1521/FREEPDB1` (skipped with a notice when Instant Client libs are absent) |
 | PHPT | `tests/phpt/*.phpt` via `run-tests.php` fetched from php-src (skipped offline) |
 
-## Web playground: nginx + php-fpm 8.2–8.6 (NTS and ZTS)
+## Web playground: nginx + php-fpm 8.1–8.6 (NTS and ZTS)
 
-`docker/web/up.sh` builds 10 php-fpm images (PHP 8.2, 8.3, 8.4, 8.5, 8.6 × NTS/ZTS, each with the
+`docker/web/up.sh` builds 12 php-fpm images (PHP 8.1, 8.2, 8.3, 8.4, 8.5, 8.6 × NTS/ZTS, each with the
 extension and the Oracle Instant Client), starts them behind nginx and reuses the
 database containers of this stack. NTS uses the official `php:X-fpm` images; for ZTS
 PHP is built from source with `--enable-zts --enable-fpm` (`docker/web/Dockerfile-zts`),

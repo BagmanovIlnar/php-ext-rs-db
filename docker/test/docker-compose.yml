@@ -94,10 +94,16 @@ services:
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target-zts:/tmp/rsdb-target
 
-  # --- web playground (profile `web`): nginx routes /php8_2/ .. /php8_5_zts/ to
+  # --- web playground (profile `web`): nginx routes /php8_1/ .. /php8_6_zts/ to
   # one php-fpm container per PHP version and thread-safety mode; all of them
   # serve the same test page (docker/web/public/index.php). Build + start:
   #   docker/web/up.sh
+  php81:
+    <<: *web-php
+    build: { <<: *web-build, args: { PHP_IMAGE: php:8.1 } }
+  php81-zts:
+    <<: *web-php
+    build: { <<: *web-build, dockerfile: docker/web/Dockerfile-zts, args: { PHP_VERSION: "8.1" } }
   php82:
     <<: *web-php
     build: { <<: *web-build, args: { PHP_IMAGE: php:8.2 } }

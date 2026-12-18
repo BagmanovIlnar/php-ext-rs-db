@@ -1,6 +1,6 @@
 # Плейграунд и тесты
 
-## Плейграунд: nginx + php-fpm 8.2–8.6 (NTS и ZTS)
+## Плейграунд: nginx + php-fpm 8.1–8.6 (NTS и ZTS)
 
 ```bash
 docker/web/up.sh          # собирает 10 образов (первый раз ~1 час) и поднимает nginx + php-fpm
@@ -65,8 +65,8 @@ cd docker/test
 | Workflow | Что проверяет |
 | --- | --- |
 | `ci.yml` → `quality` | `cargo fmt`, `clippy -D warnings`, `cargo test --workspace --all-features`, комбинации features (postgres / oracle / оба / без) |
-| `ci.yml` → `php-matrix` | сборка под PHP 8.2 и 8.6 × NTS/ZTS × Linux/macOS/Windows (nightly Rust на Windows) |
+| `ci.yml` → `php-matrix` | сборка под PHP 8.1 и 8.6 × NTS/ZTS × Linux/macOS/Windows (nightly Rust на Windows) |
 | `ci.yml` → `integration-pg` | `postgres:16` service: сборка + `smoke_pg.php` |
 | `ci.yml` → `integration-oracle` | полный docker-стек (как `run.sh`) |
 | `nightly.yml` | полный стек, ZTS-стресс, valgrind — по расписанию |
-| `release.yml` | матрица 8.2–8.6 × NTS/ZTS через `scripts/build.sh` → архивы в GitHub Releases |
+| `release.yml` | матрица 8.1–8.6 × NTS/ZTS через `scripts/build.sh` → архивы в GitHub Releases |

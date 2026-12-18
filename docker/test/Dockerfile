@@ -28,7 +28,7 @@ RUN apt-get update \
 FROM rust:${RUST_VERSION}-bookworm
 ARG PHP_VERSION
 
-# --- PHP (sury repo provides 8.2–8.5 for bookworm) + build deps + clients ---
+# --- PHP (sury repo provides 8.1–8.5 for bookworm) + build deps + clients ---
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl gnupg unzip \
       clang libclang-dev pkg-config libssl-dev \
