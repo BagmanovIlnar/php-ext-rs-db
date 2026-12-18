@@ -49,6 +49,26 @@ $db->prepare("BEGIN EXECUTE IMMEDIATE 'CREATE TABLE rsdb_smoke_lob (id NUMBER PR
 $db->prepare("DELETE FROM rsdb_smoke_lob")->execute();
 $db->commit();
 
+// ---- BINARY_FLOAT / BINARY_DOUBLE columns are a real float, INF / NAN included ----
+$f = $db->prepare("SELECT CAST(1.5 AS BINARY_DOUBLE) AS d, CAST(0.1 AS BINARY_DOUBLE) AS d01, CAST('Infinity' AS BINARY_DOUBLE) AS inf, CAST(3 AS BINARY_FLOAT) AS f FROM dual");
+must_true($f->execute() && ($r = $f->fetchRow()) && $r['D'] === 1.5 && $r['D01'] === 0.1 && $r['INF'] === INF && $r['F'] === 3.0, 'BINARY_DOUBLE / BINARY_FLOAT columns are floats: ' . var_export($r ?? null, true));
+// a float NUMBER cannot hold is bound as BINARY_DOUBLE (no Infinity / NaN, overflow at 1e125, underflow below 1e-130)
+foreach ([INF, -INF, NAN, 1.0E+300, 1.0E-200] as $i => $v) {
+    $f = $db->prepare('SELECT :v AS v FROM dual')->bindValue('v', $v, -1, RsDataBasePrepare::FLOAT);
+    $back = $f->execute() ? $f->fetchRow()['V'] : $f->getErrorMessage();
+    $same = is_nan($v) ? is_float($back) && is_nan($back) : $back === $v;
+    must_true($same, "float out of NUMBER's range #$i round-trips as BINARY_DOUBLE: " . var_export($back, true));
+}
+$f = $db->prepare('SELECT :v AS v FROM dual')->bindValue('v', 1.5, -1, RsDataBasePrepare::FLOAT);
+must_true($f->execute() && $f->fetchRow()['V'] === '1.5', 'a float NUMBER can hold still travels as NUMBER (exact text back) after the BINARY_DOUBLE ones on the same SQL text: ' . var_export($f->getErrorInfo(), true));
+// ...and the other way round: a NUMBER first, then INF on the same SQL text (the statement cache is keyed by the text)
+$f = $db->prepare('SELECT :v AS w FROM dual')->bindValue('v', 1.5, -1, RsDataBasePrepare::FLOAT);
+must_true($f->execute() && $f->fetchRow()['W'] === '1.5', 'NUMBER bind first: ' . ($f->getErrorMessage() ?? 'ok'));
+$f = $db->prepare('SELECT :v AS w FROM dual')->bindValue('v', INF, -1, RsDataBasePrepare::FLOAT);
+must_true($f->execute() && $f->fetchRow()['W'] === INF, 'then INF on the same SQL text: ' . ($f->getErrorMessage() ?? 'ok'));
+$f = $db->prepare('SELECT :v AS w FROM dual')->bindValue('v', 1.5, -1, RsDataBasePrepare::FLOAT);
+must_true($f->execute() && $f->fetchRow()['W'] === '1.5', 'then NUMBER again: ' . ($f->getErrorMessage() ?? 'ok'));
+
 // ---- executeStreaming (bug.md §9 P3): 100 rows in batches of 7 ----
 $st = $db->prepare('SELECT LEVEL AS lv FROM dual CONNECT BY LEVEL <= :cnt');
 $st->bindValue('cnt', 100, -1, RsDataBasePrepare::INTEGER);
@@ -849,10 +869,41 @@ $detected = !$probe->execute() && str_contains($probe->getErrorMessage(), 'behin
 must_true($detected, 'a block that commits through a procedure is reported: ' . ($probe->getErrorMessage() ?? 'no error'));
 must_true($p->getTransactionLevel() === 0, 'the transaction bookkeeping was discarded (level 0)');
 must_true($p->beginTransaction() && $p->getTransactionLevel() === 1, 'a new transaction starts cleanly');
-$p->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 77')->execute();
-$p->commit(); // the probe committed the row: remove it for good
+// ---- the application's own ORA-02099 is not the watch's report: its transaction stays ----
+$p->prepare("INSERT INTO rsdb_smoke_lob (id, doc) VALUES (78, 'business error')")->execute();
+$own = $p->prepare("BEGIN RAISE_APPLICATION_ERROR(-20099, 'business rule violated'); END;");
+$own_ok = $own->execute();
+must_true($own_ok === false && str_contains($own->getErrorMessage(), 'business rule violated') && !str_contains($own->getErrorMessage(), 'discarded'), "the application's ORA-02099 is reported as it is: " . ($own->getErrorMessage() ?? 'no error'));
+must_true($p->getTransactionLevel() === 1, "the application's ORA-02099 does not discard the transaction: level " . $p->getTransactionLevel());
+must_true($p->commit() && $p->getTransactionLevel() === 0, 'commit after the application error');
+$q = $p->prepare('SELECT count(*) AS n FROM rsdb_smoke_lob WHERE id IN (77, 78)');
+$q->execute();
+must_true((int) $q->fetchRow()['N'] === 2, 'the work before the application error is committed (77: the probe, 78: this transaction)');
+$p->prepare('DELETE FROM rsdb_smoke_lob WHERE id IN (77, 78)')->execute();
+$p->commit(); // the probe committed row 77 earlier: both rows are removed for good
 $p->prepare('DROP PROCEDURE rsdb_commit_probe')->execute();
 $p->close();
+
+// ---- a savepoint made before beginTransaction() (in the implicit transaction) stays known and usable ----
+$imp = RsDataBaseConnect::getNewInstance($dsn, false);
+$imp->prepare("INSERT INTO rsdb_smoke_lob (id, doc) VALUES (81, 'before begin')")->execute(); // opens the transaction implicitly
+$imp->savepoint('pre_begin');
+$imp->prepare("INSERT INTO rsdb_smoke_lob (id, doc) VALUES (82, 'after pre_begin')")->execute();
+must_true($imp->beginTransaction() && $imp->getTransactionLevel() === 1, 'beginTransaction() inside the implicit transaction');
+try {
+    $imp->rollBackTo('pre_begin');
+    $msg = 'ok';
+} catch (RsDataBaseException $e) {
+    $msg = $e->getMessage();
+}
+$q = $imp->prepare('SELECT count(*) AS n FROM rsdb_smoke_lob WHERE id = 82');
+$q->execute();
+must_true((int) $q->fetchRow()['N'] === 0, "rollBackTo() reaches a savepoint created before beginTransaction(): $msg");
+$q = $imp->prepare('SELECT count(*) AS n FROM rsdb_smoke_lob WHERE id = 81');
+$q->execute();
+must_true((int) $q->fetchRow()['N'] === 1, 'the work before the savepoint survives');
+$imp->rollBack();
+$imp->close();
 
 // ---- session-scoped global temporary table: rows do not leak into the next lease ----
 $gdsn = preg_replace('/\?.*/', '', $dsn) . '?call_timeout_ms=30000';

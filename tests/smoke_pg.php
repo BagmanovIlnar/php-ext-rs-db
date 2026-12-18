@@ -293,6 +293,34 @@ $db->beginTransaction(); // must target a fresh savepoint, not the vanished one
 $db->commit();
 must_true($db->getTransactionLevel() === $lvl, 'level after a nested commit following the release');
 
+// ---- a savepoint made before beginTransaction() (in the implicit transaction) stays known and usable ----
+// (its own table: `$db` still holds the ACCESS EXCLUSIVE lock of the TRUNCATE above, in its open transaction)
+$imp = RsDataBaseConnect::getNewInstance($dsn, false);
+$imp->prepare('DROP TABLE IF EXISTS smoke_pre_begin')->execute();
+$imp->commit();
+$imp->prepare('CREATE TABLE smoke_pre_begin (id int)')->execute();
+$imp->commit();
+$imp->prepare('INSERT INTO smoke_pre_begin VALUES (1)')->execute(); // opens the transaction implicitly
+$imp->savepoint('pre_begin');
+$imp->prepare('INSERT INTO smoke_pre_begin VALUES (2)')->execute();
+must_true($imp->beginTransaction() && $imp->getTransactionLevel() === 1, 'beginTransaction() inside the implicit transaction');
+try {
+    $imp->rollBackTo('pre_begin');
+    $msg = 'ok';
+} catch (RsDataBaseException $e) {
+    $msg = $e->getMessage();
+}
+$cnt = $imp->prepare('SELECT count(*) AS n FROM smoke_pre_begin WHERE id = 2');
+$cnt->execute();
+must_true((int) $cnt->fetchRow()['N'] === 0, "rollBackTo() reaches a savepoint created before beginTransaction(): $msg");
+$cnt = $imp->prepare('SELECT count(*) AS n FROM smoke_pre_begin WHERE id = 1');
+$cnt->execute();
+must_true((int) $cnt->fetchRow()['N'] === 1, 'the work before the savepoint survives');
+$imp->rollBack();
+$imp->prepare('DROP TABLE smoke_pre_begin')->execute();
+$imp->commit();
+$imp->close();
+
 // ---- a connection the server killed at level 0 ----
 // The killing statement is a plain SELECT with nothing open: it is retried once on a fresh
 // connection (where it kills again — so the break ends up known). A statement prepared before
@@ -322,11 +350,12 @@ must_true(str_contains($msg, 'broken'), 'prepare() on a lost connection refuses 
 $msg = 'no exception';
 try { $q->execute(true); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
 must_true(str_contains($msg, 'broken') && $r->getTransactionLevel() === 1, 'execute(true) does not reconnect under an open transaction, the level is kept: ' . $msg . ' level=' . $r->getTransactionLevel());
-$reconnects = RsDataBaseConnect::getPoolStats()['reconnects'];
+$stats = RsDataBaseConnect::getPoolStats();
 $msg = 'no exception';
 try { $r->rollBack(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
 must_true($msg === 'no exception' && $r->getTransactionLevel() === 0, 'rollBack() recovers the connection: ' . $msg . ' level=' . $r->getTransactionLevel());
-must_true(RsDataBaseConnect::getPoolStats()['reconnects'] === $reconnects + 1, 'the recovery is counted as a reconnect: ' . var_export(RsDataBaseConnect::getPoolStats()['reconnects'], true));
+$after = RsDataBaseConnect::getPoolStats();
+must_true($after['reconnects'] === $stats['reconnects'] + 1 && $after['connects'] === $stats['connects'] + 1, 'the recovery is counted as a reconnect and as the physical connect it is: ' . json_encode([$stats['reconnects'], $stats['connects'], $after['reconnects'], $after['connects']]));
 // a plain execute() makes the user notice the replaced connection; execute(true) is the retry that runs the old statement
 $msg = 'no exception';
 try { $q->execute(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
@@ -500,6 +529,14 @@ try {
     $lobErr = str_contains($e->getMessage(), 'no row, exactly one is required');
 }
 must_true($lobErr, 'fetchLobStream() on a query without rows is refused: ' . ($e->getMessage() ?? 'no exception'));
+// ...and a column that is no large-object oid is named as such
+$lobErr = false;
+try {
+    $db->prepare('SELECT 1 AS doc')->fetchLobStream('doc');
+} catch (RsDataBaseException $e) {
+    $lobErr = str_contains($e->getMessage(), "column 'doc' (int4) is not a large object");
+}
+must_true($lobErr, 'fetchLobStream() on a non-oid column names the column and its type: ' . ($e->getMessage() ?? 'no exception'));
 // ...and an ambiguous query over many rows is refused without materialising them (RSS is Linux-only: skipped elsewhere)
 $rss = static function (): int {
     preg_match('/VmRSS:\s+(\d+)/', (string) @file_get_contents('/proc/self/status'), $m);

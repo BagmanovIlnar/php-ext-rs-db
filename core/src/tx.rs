@@ -61,10 +61,16 @@ impl TransactionState {
         }
     }
 
-    /// `beginTransaction()` at level 0.
+    /// `beginTransaction()` at level 0. Nothing is sent: a transaction that a
+    /// previous statement opened implicitly simply continues, so the
+    /// application's savepoints of it stay valid on the server and stay known
+    /// here (forgetting them made `rollBackTo()` refuse a savepoint that
+    /// exists). The internal statement / block savepoints ended with their
+    /// operations; nested ones cannot exist at level 0.
     pub fn began(&mut self) {
         self.level = 1;
-        self.savepoints.clear();
+        self.savepoints
+            .retain(|s| !s.nested && !s.name.starts_with("RSDB_"));
         self.physical_active = true;
     }
 
@@ -191,6 +197,23 @@ mod tests {
         assert!(!tx.failed());
         tx.ended();
         assert_eq!(tx.snapshot(), TxSnapshot::default());
+    }
+
+    #[test]
+    fn began_keeps_the_applications_savepoints_of_an_implicit_transaction() {
+        let mut tx = TransactionState::default();
+        tx.statement_executed();
+        tx.named("RSDB_STMT");
+        tx.named("before_begin");
+        tx.named("RSDB_BLK");
+        tx.began();
+        assert_eq!(tx.snapshot().level, 1);
+        assert!(tx.has_savepoint("before_begin"));
+        assert!(!tx.has_savepoint("RSDB_STMT"));
+        assert!(!tx.has_savepoint("RSDB_BLK"));
+        assert!(tx.rolled_back_to("before_begin"));
+        tx.ended();
+        assert!(!tx.has_savepoint("before_begin"));
     }
 
     #[test]

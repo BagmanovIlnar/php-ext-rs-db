@@ -291,7 +291,8 @@ pub fn reconnect_state(state: &StateRef) -> Result<(), Error> {
     }
     match pool::acquire(&dsn_raw, persistent) {
         Ok(lease) => {
-            // Counted like the pool's own replacement of a dead idle connection.
+            // Counted like the pool's own replacement of a dead idle connection
+            // (`connects` was already counted by the acquire itself).
             crate::metrics::metrics()
                 .reconnects
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

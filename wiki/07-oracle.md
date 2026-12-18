@@ -71,7 +71,12 @@ var_dump($msg, $len);                                                  // 'ДО�
   `<<l>>` — то, чего лексер в тексте не видит — даёт `ORA-20099 … committed or rolled back the transaction behind
   the extension`; открытая транзакция отбрасывается (`getTransactionLevel() === 0`), далее `beginTransaction()`.
   Зафиксированное сервером остаётся зафиксированным, но `commit()` / `rollBack()` / `rollBackTo()` больше не
-  претендуют на стек savepoint, которого нет. Без лишнего round-trip.
+  претендуют на стек savepoint, которого нет. Без лишнего round-trip. Отчёт наблюдателя узнаётся по коду **и**
+  тексту: собственный `RAISE_APPLICATION_ERROR(-20099, '…')` приложения (код из «его» диапазона −20000…−20999)
+  возвращается как есть, транзакция остаётся на месте.
+- float из PHP, который `NUMBER` не вместит (`INF` / `NAN`, |x| ≥ 1e126, |x| < 1e-130), биндится как `BINARY_DOUBLE`:
+  crate `oracle` отдаёт `f64` как `NUMBER` (было `DPI-1043: invalid number` / `ORA-01426`, а 1e-200 тихо превращалось в 0).
+  Столбцы `BINARY_FLOAT` / `BINARY_DOUBLE` возвращаются как `float`, `INF` / `NAN` тоже (раньше — текстом `'inf'`).
 - `CREATE TRIGGER … :NEW.x` и любой DDL: `:name` в DDL — не бинд (OCI отдаёт текст компилятору PL/SQL).
 - `N'…'` — национальный литерал, строка (в `EXECUTE IMMEDIATE N'COMMIT'` — тот же отказ, что и с `'COMMIT'`);
   `DBMS_STANDARD.COMMIT` / `ROLLBACK_NR` / `ROLLBACK_SV` / `SAVEPOINT` / `COMMIT_CM` отклоняются как

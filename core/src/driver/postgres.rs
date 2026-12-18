@@ -776,7 +776,16 @@ impl PgConnection {
         // `oid` columns deserialize into `postgres::types::Oid` only.
         let loid: postgres::types::Oid = row
             .try_get::<_, Option<postgres::types::Oid>>(idx)
-            .map_err(|e| Error::Driver(format!("column '{}': {e}", column)))?
+            .map_err(|_| {
+                // The column is not a large-object `oid` (an int, text, ...):
+                // say so, the deserializer's text ("error deserializing column 0") did not.
+                let c = &cols[idx];
+                Error::Bind(format!(
+                    "fetchLobStream(): column '{}' ({}) is not a large object (the column must be a large-object oid)",
+                    c.name(),
+                    c.type_().name()
+                ))
+            })?
             .ok_or_else(|| Error::Bind(format!("column '{}' is NULL", column)))?;
         let writable = !self.read_only;
         let flags = if writable { LO_RW } else { LO_RO };

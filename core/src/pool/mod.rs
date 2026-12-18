@@ -721,6 +721,8 @@ fn ensure_alive(conn: Option<DatabaseConnection>, dsn: &Dsn) -> Result<DatabaseC
     c.close();
     let r = crate::driver::connect(dsn);
     if r.is_ok() {
+        // A physical connect like any other (`connects` counts them all).
+        metrics().connects.fetch_add(1, Ordering::Relaxed);
         metrics().reconnects.fetch_add(1, Ordering::Relaxed);
     }
     r

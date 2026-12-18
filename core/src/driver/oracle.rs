@@ -478,7 +478,7 @@ impl OracleConnection {
             ))
         } else {
             stmt.execute(&[]).map_err(|e| {
-                if watched && oracle_code(&e) == Some(TX_WATCH_ERR) {
+                if watched && is_tx_watch(&e) {
                     self.tx_discarded(&e.to_string())
                 } else {
                     map_err(e)
@@ -535,6 +535,18 @@ impl OracleConnection {
     fn build_statement(&mut self, sql: &str, binds: &[BindSpec]) -> Result<Statement, Error> {
         let mut builder = self.conn.statement(sql);
         builder.lob_locator();
+        // A float NUMBER cannot hold is bound as BINARY_DOUBLE (`bind_to_box`).
+        // The statement cache is keyed by the SQL text, and the parsed cursor of
+        // a statement prepared with a NUMBER bind converts the placeholder to
+        // NUMBER for good: the first rebind with BINARY_DOUBLE fails (ORA-01426,
+        // Infinity does not fit). Such statements live under a tag of their own,
+        // so both flavours of the same SQL are cached separately.
+        if binds.iter().any(|b| {
+            b.type_name == bind_type::FLOAT
+                && matches!(&b.value, BindValue::Float(f) if !number_can_hold(*f))
+        }) {
+            builder.tag(format!("{sql}\n-- rsdb: BINARY_DOUBLE bind"));
+        }
         let mut stmt = builder.build().map_err(map_err)?;
         for b in binds {
             let bind_name = b.name.trim_start_matches(':');
@@ -1047,6 +1059,19 @@ fn oracle_code(e: &oracle::Error) -> Option<i32> {
     e.db_error().map(|db| db.code())
 }
 
+/// The error is the [`tx_watch_wrapper`]'s report. `-20099` is in the range
+/// `RAISE_APPLICATION_ERROR` reserves for *applications*: an application's own
+/// ORA-02099 (unchanged transaction, its message) must not read as "the block
+/// ended the transaction" — that rolled a live transaction back. The wrapper's
+/// fixed message tells them apart.
+fn is_tx_watch(e: &oracle::Error) -> bool {
+    tx_watch_report(oracle_code(e), &e.to_string())
+}
+
+fn tx_watch_report(code: Option<i32>, text: &str) -> bool {
+    code == Some(TX_WATCH_ERR) && text.contains(TX_WATCH_MSG)
+}
+
 fn map_err(e: oracle::Error) -> Error {
     let msg = Error::sanitize_message(&e.to_string(), None);
     // ODPI-C errors (DPI-nnnn) carry code 0 in `db_error()`: the number is in
@@ -1128,7 +1153,12 @@ fn bind_to_box(
             Ok(Box::new(OracleType::Varchar2(1)))
         }
         (bind_type::INTEGER, BindValue::Integer(i)) => Ok(Box::new(*i)),
-        (bind_type::FLOAT, BindValue::Float(f)) => Ok(Box::new(*f)),
+        // The crate binds `f64` as NUMBER, which has no Infinity / NaN
+        // (DPI-1043 "invalid number"), overflows at 1e125 (ORA-01426) and
+        // silently underflows below 1e-130: everything NUMBER cannot hold
+        // travels as BINARY_DOUBLE.
+        (bind_type::FLOAT, BindValue::Float(f)) if number_can_hold(*f) => Ok(Box::new(*f)),
+        (bind_type::FLOAT, BindValue::Float(f)) => Ok(Box::new(DoubleVal(*f))),
         (bind_type::BOOLEAN, BindValue::Boolean(b)) => Ok(Box::new(if *b { 1i64 } else { 0i64 })),
         (bind_type::STRING, BindValue::String(s)) | (bind_type::CLOB, BindValue::String(s)) => {
             Ok(Box::new(s.clone()))
@@ -1184,6 +1214,24 @@ impl ToSql for OutBytes<'_> {
     }
     fn to_sql(&self, val: &mut oracle::SqlValue) -> oracle::Result<()> {
         val.set(&self.0.to_vec())
+    }
+}
+
+/// NUMBER's range: 38 significant digits, |x| < 1e126, the smallest positive 1e-130.
+fn number_can_hold(f: f64) -> bool {
+    let a = f.abs();
+    f.is_finite() && (a == 0.0 || (1e-130..1e126).contains(&a))
+}
+
+/// `Infinity` / `NaN` / out of NUMBER's range, as `BINARY_DOUBLE` (see `bind_to_box`).
+struct DoubleVal(f64);
+
+impl ToSql for DoubleVal {
+    fn oratype(&self, _conn: &Connection) -> oracle::Result<OracleType> {
+        Ok(OracleType::BinaryDouble)
+    }
+    fn to_sql(&self, val: &mut oracle::SqlValue) -> oracle::Result<()> {
+        val.set(&self.0)
     }
 }
 
@@ -1327,8 +1375,12 @@ fn read_whole_lob(mut lob: OracleLobKind, max: usize, what: &str) -> Result<Vec<
 /// How to decode one column, derived from its Oracle type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColKind {
-    /// NUMBER / BINARY_FLOAT / BINARY_DOUBLE: canonical numeric text.
+    /// NUMBER / INT64: canonical numeric text (exact; `inf` stays text too).
     Number,
+    /// BINARY_FLOAT / BINARY_DOUBLE: a real float, `INF` / `NAN` included (the
+    /// documented `float`; the text of a BINARY_DOUBLE is no more exact than
+    /// the float itself).
+    Double,
     /// CLOB / NCLOB / BLOB: fetched as a locator, size checked before any data is read.
     Lob(OracleKindChoice),
     /// Character-ish types: never converted to numbers (keeps `'007'` intact).
@@ -1341,11 +1393,8 @@ enum ColKind {
 
 fn col_kind(t: &OracleType) -> ColKind {
     match t {
-        OracleType::Number(_, _)
-        | OracleType::Float(_)
-        | OracleType::BinaryFloat
-        | OracleType::BinaryDouble
-        | OracleType::Int64 => ColKind::Number,
+        OracleType::Number(_, _) | OracleType::Float(_) | OracleType::Int64 => ColKind::Number,
+        OracleType::BinaryFloat | OracleType::BinaryDouble => ColKind::Double,
         OracleType::Raw(_) | OracleType::LongRaw | OracleType::BFILE => ColKind::Bytes,
         OracleType::CLOB => ColKind::Lob(OracleKindChoice::Clob),
         OracleType::NCLOB => ColKind::Lob(OracleKindChoice::Nclob),
@@ -1474,6 +1523,11 @@ fn cell_from_row(row: &Row, idx: usize, kind: ColKind) -> Result<DbValue, Error>
             Ok(None) => Ok(DbValue::Null),
             Err(e) => Err(map_err(e)),
         },
+        ColKind::Double => match row.get::<_, Option<f64>>(idx) {
+            Ok(Some(v)) => Ok(DbValue::Float(v)),
+            Ok(None) => Ok(DbValue::Null),
+            Err(e) => Err(map_err(e)),
+        },
         ColKind::Text => text(row),
         ColKind::Bytes => bytes(row),
         ColKind::Other => match text(row) {
@@ -1494,6 +1548,25 @@ fn apply_case(name: &str, case: ColumnCase) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_range_decides_the_bind_type() {
+        for f in [0.0, -0.0, 1.5, -1e125, 1e125, 1.0000001e125, 1e-130] {
+            assert!(number_can_hold(f), "{f}");
+        }
+        for f in [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1e126,
+            -1e126,
+            1e130,
+            1e-131,
+            f64::from_bits(1),
+        ] {
+            assert!(!number_can_hold(f), "{f}");
+        }
+    }
 
     #[test]
     fn number_text_decoding_keeps_fidelity() {
@@ -1522,6 +1595,23 @@ mod tests {
         assert_eq!(out_varchar2_size(100), 100);
         assert_eq!(out_varchar2_size(400_000), 32_767);
         assert_eq!(out_varchar2_size(1 << 40), 32_767);
+    }
+
+    #[test]
+    fn tx_watch_is_recognised_by_code_and_message() {
+        let report = format!("ORA-02099: {TX_WATCH_MSG}");
+        assert!(tx_watch_report(Some(20099), &report));
+        assert!(tx_watch_report(
+            Some(20099),
+            &format!("ORA-02099: {TX_WATCH_MSG}, then failed: ORA-06502")
+        ));
+        // an application's own ORA-02099: not the watch's report
+        assert!(!tx_watch_report(
+            Some(20099),
+            "ORA-02099: business rule violated"
+        ));
+        assert!(!tx_watch_report(Some(20098), &report));
+        assert!(!tx_watch_report(None, &report));
     }
 
     #[test]

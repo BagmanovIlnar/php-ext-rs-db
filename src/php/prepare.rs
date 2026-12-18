@@ -627,9 +627,7 @@ impl RsDataBasePrepare {
             .filter(|(_, r)| r.by_ref)
             .map(|(i, _)| i)
             .collect();
-        let keys: Vec<String> = (0..resolved.len())
-            .map(|i| pg_block::bind_config_key(i))
-            .collect();
+        let keys: Vec<String> = (0..resolved.len()).map(pg_block::bind_config_key).collect();
         let values: Vec<BindValue> = resolved.iter().map(|r| r.value.clone()).collect();
         let do_sql = pg_block::build_do_wrapper(&block_sql, &decl_types, &out_indices);
         let out_keys: Vec<String> = out_indices.iter().map(|&i| keys[i].clone()).collect();
