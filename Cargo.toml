@@ -19,7 +19,9 @@ postgres = ["rs-db-core/postgres"]
 oracle = ["rs-db-core/oracle"]
 
 [dependencies]
-rs-db-core = { path = "core" }
+# `default-features = false`: the root crate's feature flags are the only switch.
+# With the defaults on here, `--no-default-features` still compiled Oracle in.
+rs-db-core = { path = "core", default-features = false }
 ext-php-rs = "0.16.5"
 hex = "0.4"
 

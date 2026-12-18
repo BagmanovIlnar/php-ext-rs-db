@@ -182,11 +182,9 @@ pub fn note_failure(state: &StateRef, e: Error) -> Error {
         // the server itself, so the implicit-transaction flag must not block
         // recovery (transparent replacement / execute(reconnect)).
         s.tx.physical_active = false;
-        return match e {
-            Error::Connection(_) => e,
-            other => Error::Connection(error_message(&other)),
-        };
     }
+    // A server error that lost the connection stays `Error::Db`: its code
+    // (57P01, DPI-1080) is what `getErrorCode()` of the statement reports.
     e
 }
 
@@ -265,7 +263,7 @@ pub fn close_state(state: &StateRef) {
         )
     };
     if let Some(lease) = lease {
-        let _ = pool::release(lease, broken);
+        pool::release(lease, broken);
     }
     if in_registry {
         let removed = request::remove_if(&key, state);
@@ -289,10 +287,14 @@ pub fn reconnect_state(state: &StateRef) -> Result<(), Error> {
         (s.lease.take(), s.dsn_raw.clone(), s.persistent)
     };
     if let Some(l) = old {
-        let _ = pool::release(l, true);
+        pool::release(l, true);
     }
     match pool::acquire(&dsn_raw, persistent) {
         Ok(lease) => {
+            // Counted like the pool's own replacement of a dead idle connection.
+            crate::metrics::metrics()
+                .reconnects
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut s = state.borrow_mut();
             s.lease = Some(lease);
             s.epoch += 1;
@@ -393,21 +395,27 @@ pub fn rollback_tx(state: &StateRef) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_savepoint_name(name: &str) -> Result<(), Error> {
+fn check_savepoint_name(driver: DriverKind, name: &str) -> Result<(), Error> {
     // `RSDB_<slot>_<level>` are the extension's own savepoints: a user savepoint
     // with the name of the current level would be released by commit() instead
     // of the internal one (PostgreSQL releases the newest of a name), leaving
     // the bookkeeping and the server out of step.
-    let ok = !name.is_empty()
-        && name.len() <= 128
+    // PostgreSQL keeps 63 bytes of an identifier (NAMEDATALEN - 1) and drops the
+    // rest silently: two names sharing them would be one savepoint on the server
+    // and two in the bookkeeping. Oracle 12.2+ allows 128.
+    let max = if driver == DriverKind::Pg { 63 } else { 128 };
+    // Unquoted on the server: a letter first (Oracle refuses `1abc` with ORA-03047).
+    let ok = name.len() <= max
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.to_ascii_uppercase().starts_with("RSDB_");
     if ok {
         Ok(())
     } else {
-        Err(Error::Bind(
-            "savepoint name must be 1..128 of [A-Za-z0-9_] and must not start with the internal prefix 'RSDB_'".into(),
-        ))
+        Err(Error::Bind(format!(
+            "savepoint name must be [A-Za-z][A-Za-z0-9_]{{0..{}}}, at most {max} characters, and must not start with the internal prefix 'RSDB_'",
+            max - 1
+        )))
     }
 }
 
@@ -713,7 +721,27 @@ impl RsDataBaseConnect {
     ) -> PhpResult<ext_php_rs::boxed::ZBox<ZendClassObject<RsDataBasePrepare>>> {
         guard(|| {
             let state = self_.state.clone();
-            state.borrow().ensure_usable().map_err(php_exception)?;
+            {
+                let s = state.borrow();
+                if s.closed || s.lease.is_none() {
+                    return Err(php_exception(Error::Connection(
+                        "connection is closed".into(),
+                    )));
+                }
+                // Known-broken without a transaction (a persistent connection that
+                // died in idle): replaced here, so the statement prepared now is
+                // the one that runs — `execute(reconnect: true)` needed one prepared
+                // before the break.
+                if s.broken {
+                    if s.tx.level > 0 || s.tx.physical_active {
+                        return Err(php_exception(Error::Connection(
+                            "connection is broken; call rollBack() or close()".into(),
+                        )));
+                    }
+                    drop(s);
+                    reconnect_state(&state).map_err(php_exception)?;
+                }
+            }
             let mut conn_obj = Zval::new();
             conn_obj.set_object(&mut self_.std);
             let prepare = RsDataBasePrepare::create(conn_obj, state, sql)?;
@@ -875,8 +903,9 @@ impl RsDataBaseConnect {
         name: String,
     ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
         let state = self_.state.clone();
+        let driver = state.borrow().driver;
         guard(|| {
-            check_savepoint_name(&name).map_err(php_exception)?;
+            check_savepoint_name(driver, &name).map_err(php_exception)?;
             run_on_connection(&state, |c| c.named_savepoint(&name))
                 .map_err(|e| php_exception(note_failure(&state, e)))?;
             Ok(())
@@ -892,8 +921,9 @@ impl RsDataBaseConnect {
         name: String,
     ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
         let state = self_.state.clone();
+        let driver = state.borrow().driver;
         guard(|| {
-            check_savepoint_name(&name).map_err(php_exception)?;
+            check_savepoint_name(driver, &name).map_err(php_exception)?;
             run_on_connection(&state, |c| c.rollback_to_savepoint(&name))
                 .map_err(|e| php_exception(note_failure(&state, e)))?;
             Ok(())
@@ -909,8 +939,9 @@ impl RsDataBaseConnect {
         name: String,
     ) -> PhpResult<&mut ZendClassObject<RsDataBaseConnect>> {
         let state = self_.state.clone();
+        let driver = state.borrow().driver;
         guard(|| {
-            check_savepoint_name(&name).map_err(php_exception)?;
+            check_savepoint_name(driver, &name).map_err(php_exception)?;
             run_on_connection(&state, |c| c.release_savepoint(&name))
                 .map_err(|e| php_exception(note_failure(&state, e)))?;
             Ok(())

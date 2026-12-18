@@ -5,4 +5,4 @@ pub mod pg_block;
 pub mod tokenizer;
 
 pub use parse_cache::{clear, configure, parse_cached, stats, ParseCacheStats};
-pub use tokenizer::{ParsedSql, Placeholder, QueryKind, SqlSegment, PARSER_VERSION};
+pub use tokenizer::{ParsedSql, Placeholder, QueryKind, PARSER_VERSION};

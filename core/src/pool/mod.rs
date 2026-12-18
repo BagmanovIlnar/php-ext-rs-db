@@ -152,9 +152,19 @@ impl RegistryInner {
                 return None; // stale handle: the slot serves another lease now
             }
             let mut slot = pool.slots.remove(pos);
-            return Some(slot.connection.take());
+            let conn = slot.connection.take();
+            self.prune_empty();
+            return Some(conn);
         }
         None
+    }
+
+    /// Drop the DSN entries with nothing left: every removal path calls it, so
+    /// a process meeting many DSNs (one per tenant) does not keep their empty
+    /// pools — nor pay for them in `slot_mut`'s scan.
+    fn prune_empty(&mut self) {
+        self.pools
+            .retain(|_, p| !p.slots.is_empty() || !p.waiters.is_empty());
     }
 
     fn apply_persistent_timeouts(&mut self) -> Vec<DatabaseConnection> {
@@ -179,6 +189,7 @@ impl RegistryInner {
                 }
             }
         }
+        self.prune_empty();
         closed
     }
 }
@@ -363,7 +374,9 @@ fn acquire_persistent_zts(
             Ok(slot_id) => {
                 let result = finish_new_persistent(&dsn, &canonical_key, slot_id);
                 finish_waiter(&canonical_key, my_waiter);
-                record_wait(&started, false);
+                if my_waiter.is_some() {
+                    record_wait(&started, false); // only a real wait counts
+                }
                 return result;
             }
             Err(Error::PoolExhausted) => {}
@@ -540,6 +553,7 @@ fn finish_new_persistent(dsn: &Dsn, key: &str, slot_id: u64) -> Result<LeaseHand
             }
             Err(e) => {
                 pool.slots.remove(pos);
+                reg.prune_empty();
                 Out::Failed(e)
             }
         }
@@ -725,13 +739,12 @@ fn remove_persistent_by_id(canonical_key: &str, slot_id: u64) -> Option<Connecti
 /// Return a lease to the pool (persistent) or close the connection
 /// (non-persistent). Broken persistent slots are removed from the pool so they
 /// cannot accumulate. Rollback and session reset run outside the registry lock.
-pub fn release(lease: LeaseHandle, broken: bool) -> Result<(), Error> {
-    if !lease.persistent {
+pub fn release(lease: LeaseHandle, broken: bool) {
+    if lease.persistent {
+        release_persistent(lease, broken);
+    } else {
         release_detached(lease, broken);
-        return Ok(());
     }
-    release_persistent(lease, broken);
-    Ok(())
 }
 
 fn release_detached(lease: LeaseHandle, broken: bool) {
@@ -842,6 +855,7 @@ fn release_persistent(lease: LeaseHandle, broken: bool) {
                 slot.mark_free();
             } else {
                 pool.slots.remove(pos);
+                reg.prune_empty();
                 return (true, Some(conn));
             }
             return (true, None);
@@ -1064,10 +1078,29 @@ mod tests {
             "no waiter is queued when waiting is off"
         );
         // The busy slot goes away as broken: the capacity is free again.
-        release(lease_of(busy, &key), true).unwrap();
+        release(lease_of(busy, &key), true);
         let again = busy_slot(&dsn);
-        release(lease_of(again, &key), true).unwrap();
+        release(lease_of(again, &key), true);
         set_cfg(crate::config::Config::default());
+    }
+
+    #[test]
+    fn empty_pools_are_dropped_with_their_last_slot() {
+        let _g = TEST_LOCK.lock().unwrap();
+        shutdown_all();
+        let a = Dsn::parse("pg://u:p@h:5432/a").unwrap();
+        let b = Dsn::parse("pg://u:p@h:5432/b").unwrap();
+        let id_a = reserve_persistent_slot(&a.canonical_key(), "m", &a, None).unwrap();
+        let _id_b = reserve_persistent_slot(&b.canonical_key(), "m", &b, None).unwrap();
+        assert_eq!(with_registry(|reg| reg.pools.len()), 2);
+        let lease = with_registry(|reg| lease_from_slot(reg.slot_mut(id_a).unwrap()));
+        assert!(with_registry(|reg| reg.take_broken_persistent(&lease)).is_some());
+        assert_eq!(
+            with_registry(|reg| reg.pools.len()),
+            1,
+            "the DSN entry with no slots and no waiters is gone"
+        );
+        shutdown_all();
     }
 
     #[test]
@@ -1118,7 +1151,7 @@ mod tests {
                                     })
                                 })
                                 .expect("reserved slot vanished");
-                                release(lease, true).unwrap();
+                                release(lease, true);
                             }
                             Err(Error::PoolExhausted) => {}
                             Err(e) => panic!("{e}"),
@@ -1204,7 +1237,7 @@ mod tests {
             let r2 = h2.join().unwrap();
             assert!(matches!(r1, Err(Error::PoolTimeout)), "head: {r1:?}");
             let lease = r2.expect("the next waiter must be woken by the timed-out head");
-            release(lease, true).unwrap();
+            release(lease, true);
         });
         assert_eq!(waiters_of(&key), 0, "queue empty afterwards");
         waiter_teardown();
@@ -1237,7 +1270,7 @@ mod tests {
             let h = s.spawn(|| acquire(url, true));
             wait_until(|| waiters_of(&key) == 1);
             let started = Instant::now();
-            release(lease_of(busy, &key), true).unwrap();
+            release(lease_of(busy, &key), true);
             (h.join().unwrap(), started.elapsed())
         });
         assert!(
@@ -1331,8 +1364,8 @@ mod tests {
             masked_address: "pg://u:***@h:5432/db".into(),
             driver: DriverKind::Pg,
         };
-        release(lease.clone(), true).unwrap();
-        release(lease, false).unwrap();
+        release(lease.clone(), true);
+        release(lease, false);
         assert!(connection_snapshots().is_empty());
     }
 

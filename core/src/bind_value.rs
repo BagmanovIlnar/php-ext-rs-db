@@ -146,7 +146,9 @@ pub fn encode_set_config_payload(value: &BindValue) -> String {
                     BindValue::Integer(i) => i.to_string(),
                     BindValue::Float(f) => f.to_string(),
                     BindValue::Boolean(b) => b.to_string(),
-                    BindValue::Bytes(b) => format!("\\x{}", hex::encode(b)),
+                    // Quoted like a string element: a bare `\x…` is parsed by
+                    // PostgreSQL's array reader with the backslash as an escape.
+                    BindValue::Bytes(b) => pg_array_elem(&format!("\\x{}", hex::encode(b))),
                     BindValue::Array(_)
                     | BindValue::Collection { .. }
                     | BindValue::CursorPlaceholder => "NULL".to_string(),
@@ -176,6 +178,25 @@ mod tests {
         assert_eq!(
             encode_set_config_payload(&BindValue::String("x".into())),
             "Vx"
+        );
+    }
+
+    #[test]
+    fn binary_array_elements_round_trip_as_text_array() {
+        // 0x00 (NUL), 0x5C (backslash), 0xFF: the element must survive the
+        // PostgreSQL array reader — quoted, backslash and quote escaped.
+        let items = vec![
+            BindValue::Bytes(vec![0x00]),
+            BindValue::Bytes(vec![0x5C]),
+            BindValue::Bytes(vec![0xFF, 0x00, 0x5C]),
+            BindValue::String("a\"b".into()),
+        ];
+        let payload = encode_set_config_payload(&BindValue::Array(items));
+        // Each element quoted, its backslashes and quotes escaped — the form
+        // PostgreSQL's array reader gives back unchanged as text.
+        assert_eq!(
+            payload,
+            "V{\"\\\\x00\",\"\\\\x5c\",\"\\\\xff005c\",\"a\\\"b\"}"
         );
     }
 }

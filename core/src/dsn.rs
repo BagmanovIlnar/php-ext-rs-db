@@ -304,22 +304,27 @@ fn split_query(rest: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The `@` ending the userinfo: the **last** one of the authority (URL rule).
+/// The first one would cut `pg://u:p@ss@db/app` into password `p` and host
+/// `ss@db` — and the masked address would print the rest of the password.
 fn find_userinfo_at(s: &str) -> Option<usize> {
+    let authority = s.split_once('/').map_or(s, |(a, _)| a);
+    let bytes = authority.as_bytes();
+    let mut at = None;
     let mut i = 0;
-    let bytes = s.as_bytes();
     while i < bytes.len() {
-        if bytes[i] == b'@' {
-            return Some(i);
-        }
-        if bytes[i] == b'[' {
-            if let Some(end) = s[i..].find(']') {
-                i += end + 1;
-                continue;
+        match bytes[i] {
+            b'@' => at = Some(i),
+            b'[' => {
+                if let Some(end) = authority[i..].find(']') {
+                    i += end;
+                }
             }
+            _ => {}
         }
         i += 1;
     }
-    None
+    at
 }
 
 fn parse_userinfo(userinfo: &str) -> Result<(String, String), Error> {
@@ -637,6 +642,105 @@ fn percent_encode(input: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A DSN is user input: whatever its bytes, `parse` answers with a value
+    /// or an error — never a panic (which would surface as "Internal error").
+    #[test]
+    fn generated_dsns_never_panic() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+        }
+        const FRAGMENTS: &[&str] = &[
+            "pg://",
+            "oci8://",
+            "postgres://",
+            "x://",
+            "@",
+            ":",
+            "/",
+            "?",
+            "&",
+            "=",
+            "%",
+            "%41",
+            "%ff",
+            "%",
+            "[",
+            "]",
+            "::",
+            "sslmode",
+            "prefer",
+            "host",
+            "hostaddr",
+            "99999999999999999999",
+            "-1",
+            "0",
+            ".",
+            "..",
+            "#",
+            "я",
+            "\u{1F642}",
+            "user",
+            "pass",
+            "p%40",
+            "w@w",
+            ":dedicated",
+            ":shared",
+            ":poc",
+            "dbname",
+            "connect_timeout_ms",
+            "keepalive_s",
+            "access_mode",
+            "ro",
+            "column_case",
+            "lower",
+            "session_reset",
+            "9",
+            "application_name",
+            "\n",
+            " ",
+            "+",
+            ",",
+            "sslrootcert",
+            "sslmode=verify-full",
+            "options",
+            "\u{0}",
+        ];
+        let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+        for _ in 0..200_000 {
+            let n = 1 + (rng.next() % 12) as usize;
+            let mut input = String::new();
+            for _ in 0..n {
+                input.push_str(FRAGMENTS[(rng.next() as usize) % FRAGMENTS.len()]);
+            }
+            match Dsn::parse(&input) {
+                Err(_) => {}
+                Ok(d) => {
+                    let key = d.canonical_key();
+                    let masked = d.masked_address();
+                    let debug = format!("{d:?}");
+                    // the password never reaches a mask, a key or the Debug output
+                    if !d.password.is_empty() && d.password.len() > 2 {
+                        for text in [&masked, &key, &debug] {
+                            assert!(
+                                !text.contains(&d.password),
+                                "password of {input:?} in {text:?}"
+                            );
+                        }
+                    }
+                    // the same DSN spelled again gives the same pool key
+                    let again = Dsn::parse(&input).unwrap();
+                    assert_eq!(again.canonical_key(), key, "{input:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn parse_pg_basic() {
         let d = Dsn::parse("pg://u:p@localhost:5432/mydb").unwrap();
@@ -700,6 +804,22 @@ mod tests {
         assert!(!m.contains("secret"));
         assert!(m.contains("***"));
         assert!(m.contains("u:"));
+        // Percent-encoded password with the DSN delimiters in it: neither the
+        // decoded nor the encoded spelling leaks into the masked address.
+        let d = Dsn::parse("pg://u:p%40ss%3Aw%2520%27rd@h:5432/db").unwrap();
+        assert_eq!(d.password, "p@ss:w%20'rd");
+        let m = d.masked_address();
+        assert!(!m.contains("p@ss") && !m.contains("p%40ss"), "{m}");
+        assert!(m.contains(":***@"), "{m}");
+        // An unescaped `@` in the password: the last `@` of the authority ends
+        // the userinfo, so the tail of the password is the password, not the host.
+        let d = Dsn::parse("pg://u:p@ss@db:5432/app").unwrap();
+        assert_eq!((d.password.as_str(), d.host.as_str()), ("p@ss", "db"));
+        let m = d.masked_address();
+        assert!(
+            m.starts_with("pg://u:***@db:5432/app") && !m.contains("ss@"),
+            "{m}"
+        );
     }
 
     #[test]

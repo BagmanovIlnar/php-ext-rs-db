@@ -9,13 +9,13 @@ use crate::driver::pg_codec::{bind_to_text_param, decode_cell, Raw};
 use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
 use crate::dsn::{ColumnCase, DriverKind, Dsn, PgSslMode};
 use crate::error::{DbError, Error};
-use crate::sql::tokenizer::alters_session_state;
+use crate::sql::tokenizer::statement_effects;
 use crate::tx::{TransactionState, TxSnapshot};
 use fallible_iterator::FallibleIterator;
 use postgres::{Client, NoTls, Row, RowIter, Statement};
 use postgres_openssl::MakeTlsConnector;
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STREAM_CLOSED: &str =
     "the stream was closed by another operation on this connection before all rows were fetched";
@@ -148,6 +148,12 @@ impl StmtCache {
     }
 }
 
+/// The statements of `DISCARD ALL` that keep prepared statements. `SET SESSION
+/// AUTHORIZATION DEFAULT` is the one `RESET ALL` does not cover: a committed
+/// `SET ROLE` would otherwise survive into the next lease.
+const SOFT_RESET_SQL: &str = "SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL; \
+     UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+
 impl PgConnection {
     pub fn connect(dsn: &Dsn) -> Result<Self, Error> {
         let cfg = GlobalConfig::get();
@@ -160,11 +166,22 @@ impl PgConnection {
         pg.user(&dsn.user);
         pg.password(&dsn.password);
         pg.dbname(&dsn.service_or_database);
-        pg.connect_timeout(Duration::from_millis(connect_ms.max(1)));
+        // libpq semantics: 0 = no timeout (tokio-postgres would make it 1 ms).
+        if connect_ms > 0 {
+            pg.connect_timeout(Duration::from_millis(connect_ms));
+        }
+        let deadline = (connect_ms > 0).then(|| Instant::now() + Duration::from_millis(connect_ms));
 
-        if let Some(idle) = dsn.keepalive_s {
-            pg.keepalives(true);
-            pg.keepalives_idle(Duration::from_secs(idle));
+        match dsn.keepalive_s {
+            // 0 = keepalives off (libpq refuses `keepalives_idle=0`).
+            Some(0) => {
+                pg.keepalives(false);
+            }
+            Some(idle) => {
+                pg.keepalives(true);
+                pg.keepalives_idle(Duration::from_secs(idle));
+            }
+            None => {}
         }
 
         if let Some(ref app) = dsn.application_name {
@@ -179,6 +196,11 @@ impl PgConnection {
             // Every transaction on this session is read-only (bug.md §11.8).
             options.push("-c default_transaction_read_only=on".to_string());
         }
+        // The lexer reads `'…'` by the standard rule (no backslash escapes);
+        // a server or role default of `off` would make it see a string end
+        // where PostgreSQL does not. A startup option is the reset value, so
+        // `RESET ALL` / `DISCARD ALL` keep it; `SET` of it is refused.
+        options.push("-c standard_conforming_strings=on".to_string());
         if !options.is_empty() {
             pg.options(&options.join(" "));
         }
@@ -209,9 +231,10 @@ impl PgConnection {
                         // libpq semantics: verify-ca checks the chain only,
                         // verify-full also the host name (openssl checks it by default).
                         if matches!(sslmode, PgSslMode::VerifyCa) {
-                            // openssl 0.10.81 has no const for X509_V_ERR_HOSTNAME_MISMATCH (62).
+                            // openssl 0.10.81 has no const for X509_V_ERR_HOSTNAME_MISMATCH (62)
+                            // and X509_V_ERR_IP_ADDRESS_MISMATCH (64: the host was given as an IP).
                             builder.set_verify_callback(SslVerifyMode::PEER, |ok, ctx| {
-                                ok || ctx.error().as_raw() == 62
+                                ok || matches!(ctx.error().as_raw(), 62 | 64)
                             });
                         }
                         if let Some(ref path) = dsn.sslrootcert {
@@ -229,7 +252,16 @@ impl PgConnection {
                         // libpq `prefer`: TLS negotiation failed (server without
                         // TLS, handshake error) — retry without TLS. A server
                         // that *answered* (SQLSTATE: wrong password, db missing)
-                        // proves TLS works, so that is never downgraded.
+                        // proves TLS works, so that is never downgraded. The
+                        // retry shares the one deadline: an unreachable host
+                        // costs `connect_timeout_ms`, not twice that.
+                        if let Some(d) = deadline {
+                            let left = d.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                return Err(map_connect_err(dsn)(e));
+                            }
+                            pg.connect_timeout(left);
+                        }
                         pg.connect(NoTls).map_err(map_connect_err(dsn))?
                     }
                     other => other.map_err(map_connect_err(dsn))?,
@@ -270,7 +302,14 @@ impl PgConnection {
 
     fn ensure_physical_tx(&mut self) -> Result<(), Error> {
         if !self.tx.physical_active() {
-            self.client.batch_execute("BEGIN").map_err(map_driver_err)?;
+            // `access_mode=ro`: the mode is the transaction's own, so no session
+            // default (`SET default_transaction_read_only = off`) opens a write.
+            let begin = if self.read_only {
+                "BEGIN READ ONLY"
+            } else {
+                "BEGIN"
+            };
+            self.client.batch_execute(begin).map_err(map_driver_err)?;
             self.tx.statement_executed();
         }
         Ok(())
@@ -329,8 +368,7 @@ impl PgConnection {
         self.close_stream();
         self.close_lob();
         self.ensure_physical_tx()?;
-        let sql = format!("SAVEPOINT {}", quote_ident(name));
-        self.client.batch_execute(&sql).map_err(map_driver_err)?;
+        self.run_tx_sql(&format!("SAVEPOINT {}", quote_ident(name)))?;
         self.tx.nested(name);
         Ok(())
     }
@@ -339,8 +377,7 @@ impl PgConnection {
         self.close_stream();
         self.close_lob();
         self.ensure_physical_tx()?;
-        let sql = format!("SAVEPOINT {}", quote_ident(name));
-        self.client.batch_execute(&sql).map_err(map_driver_err)?;
+        self.run_tx_sql(&format!("SAVEPOINT {}", quote_ident(name)))?;
         self.tx.named(name);
         Ok(())
     }
@@ -348,8 +385,8 @@ impl PgConnection {
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
         self.close_stream();
         self.close_lob();
-        let sql = format!("RELEASE SAVEPOINT {}", quote_ident(name));
-        self.client.batch_execute(&sql).map_err(map_driver_err)?;
+        self.require_savepoint(name)?;
+        self.run_tx_sql(&format!("RELEASE SAVEPOINT {}", quote_ident(name)))?;
         // RELEASE SAVEPOINT also discards every later savepoint on the server.
         self.tx.released(name, true);
         Ok(())
@@ -360,10 +397,36 @@ impl PgConnection {
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), Error> {
         self.close_stream();
         self.close_lob();
-        let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_ident(name));
-        self.client.batch_execute(&sql).map_err(map_driver_err)?;
+        self.require_savepoint(name)?;
+        self.run_tx_sql(&format!("ROLLBACK TO SAVEPOINT {}", quote_ident(name)))?;
         self.tx.rolled_back_to(name);
         Ok(())
+    }
+
+    /// An unknown name is refused before the server: its `savepoint "x" does not
+    /// exist` aborts the transaction (`3B001`), and a `commit()` would then
+    /// answer `ROLLBACK` with a success status.
+    fn require_savepoint(&self, name: &str) -> Result<(), Error> {
+        if self.tx.has_savepoint(name) {
+            Ok(())
+        } else {
+            Err(Error::Sql(format!(
+                "savepoint \"{}\" does not exist",
+                name.trim_matches('"')
+            )))
+        }
+    }
+
+    /// A savepoint command the user asked for by name. A server error
+    /// (deadlock, lost connection) aborts the transaction like any other
+    /// statement error: flagged, or `COMMIT` would answer `ROLLBACK` with a
+    /// success status and PHP would take it for a commit.
+    fn run_tx_sql(&mut self, sql: &str) -> Result<(), Error> {
+        let r = self.client.batch_execute(sql).map_err(map_driver_err);
+        if let Err(e) = &r {
+            self.tx.statement_failed(matches!(e, Error::Db(_)));
+        }
+        r
     }
 
     pub fn execute_simple(&mut self, sql: &str) -> Result<ExecuteOutcome, Error> {
@@ -427,9 +490,12 @@ impl PgConnection {
         Ok(())
     }
 
-    /// A stream/LOB server call failed: roll the statement back so the
+    /// A stream/LOB server call failed with `e`: roll the statement back so the
     /// transaction is not left aborted (`statement_rollback`), drop the savepoint.
-    fn fail_op_savepoint(&mut self) {
+    /// Without a savepoint (`statement_rollback=off`) a server error leaves the
+    /// transaction aborted (`25P02`) until `ROLLBACK` — flag it, or a later
+    /// `COMMIT` would answer `ROLLBACK` with a success status.
+    fn fail_op_savepoint(&mut self, e: &Error) {
         self.stream = None;
         self.lob = None;
         if self.tx.has_savepoint(STMT_SAVEPOINT) {
@@ -440,6 +506,8 @@ impl PgConnection {
             ));
             self.tx.rolled_back_to(STMT_SAVEPOINT);
             self.tx.released(STMT_SAVEPOINT, true);
+        } else {
+            self.tx.statement_failed(matches!(e, Error::Db(_)));
         }
     }
 
@@ -472,8 +540,8 @@ impl PgConnection {
         self.ensure_physical_tx()?;
         self.open_op_savepoint()?;
         let r = self.open_stream_inner(sql, binds, column_case);
-        if r.is_err() {
-            self.fail_op_savepoint();
+        if let Err(e) = &r {
+            self.fail_op_savepoint(e);
         }
         r
     }
@@ -550,7 +618,7 @@ impl PgConnection {
                 }
                 Err(e) => {
                     let e = map_driver_err(e);
-                    self.fail_op_savepoint();
+                    self.fail_op_savepoint(&e);
                     return Err(e);
                 }
             }
@@ -561,7 +629,7 @@ impl PgConnection {
         match rows_to_set(&rows, st.stmt.columns(), st.column_case) {
             Ok(rs) => Ok(Some(rs)),
             Err(e) => {
-                self.fail_op_savepoint();
+                self.fail_op_savepoint(&e);
                 Err(e)
             }
         }
@@ -571,24 +639,24 @@ impl PgConnection {
     /// state is consistent again.
     pub fn close_stream(&mut self) {
         if let Some(mut st) = self.stream.take() {
-            let mut failed = false;
+            let mut failed: Option<Error> = None;
             let mut unread = false;
             while !st.done {
                 match st.iter.next() {
                     Ok(Some(_)) => unread = true,
                     Ok(None) => st.done = true,
-                    Err(_) => {
+                    Err(e) => {
                         // the server aborted the transaction mid-stream: the
                         // reader had not seen the end — an error, not EOF
                         st.done = true;
-                        failed = true;
+                        failed = Some(map_driver_err(e));
                         unread = true;
                     }
                 }
             }
             self.closed_stream = Some((st.id, unread));
-            if failed {
-                self.fail_op_savepoint();
+            if let Some(e) = failed {
+                self.fail_op_savepoint(&e);
             } else {
                 self.close_op_savepoint();
             }
@@ -643,8 +711,8 @@ impl PgConnection {
         self.ensure_physical_tx()?;
         self.open_op_savepoint()?;
         let r = self.open_lob_inner(sql, binds, column);
-        if r.is_err() {
-            self.fail_op_savepoint();
+        if let Err(e) = &r {
+            self.fail_op_savepoint(e);
         }
         r
     }
@@ -733,8 +801,8 @@ impl PgConnection {
     /// A LOB server call: on failure the LOB is closed and the statement rolled back.
     fn lob_op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         let r = f(self);
-        if r.is_err() {
-            self.fail_op_savepoint();
+        if let Err(e) = &r {
+            self.fail_op_savepoint(e);
         }
         r
     }
@@ -887,8 +955,6 @@ impl PgConnection {
             return Ok(ExecuteOutcome {
                 rows_affected: n,
                 rowset: None,
-                sqlstate: None,
-                message: None,
                 out_cursors,
                 out_binds: Vec::new(),
             });
@@ -903,8 +969,6 @@ impl PgConnection {
         Ok(ExecuteOutcome {
             rows_affected: affected,
             rowset: Some(rowset),
-            sqlstate: None,
-            message: None,
             out_cursors,
             out_binds: Vec::new(),
         })
@@ -1016,7 +1080,7 @@ impl PgConnection {
 
     /// Flagged even if the statement then fails: the session may be half-altered.
     fn note_session_state(&mut self, sql: &str) {
-        if alters_session_state(DriverKind::Pg, sql) {
+        if statement_effects(DriverKind::Pg, sql).dirty {
             self.session_dirty = true;
         }
     }
@@ -1028,6 +1092,12 @@ impl PgConnection {
     pub fn discard_session(&mut self, mode: SessionResetMode) -> Result<(), Error> {
         self.close_stream();
         self.lob = None;
+        if mode == SessionResetMode::Off {
+            // Nothing is sent: not the timeout cap below either — `Off` means
+            // the session state (a user `SET statement_timeout` included) stays.
+            self.tx.ended();
+            return Ok(());
+        }
         // Cap reset to 5s so a hung socket cannot block RSHUTDOWN.
         let _ = self.client.batch_execute(&format!(
             "SET statement_timeout = {}",
@@ -1037,24 +1107,19 @@ impl PgConnection {
             SessionResetMode::Off => Ok(()),
             SessionResetMode::Full => {
                 self.stmt_cache.clear();
+                // The statements of DISCARD ALL except DEALLOCATE ALL, plus DISCARD
+                // PLANS. DEALLOCATE ALL would also drop the prepared statements
+                // tokio-postgres made for its own type lookups (enum / composite /
+                // range columns): their names stay cached client-side and the next
+                // such column fails with `prepared statement "__sN" does not exist`.
                 self.client
-                    .batch_execute("DISCARD ALL")
+                    .batch_execute(&format!("{SOFT_RESET_SQL}; DISCARD PLANS"))
                     .map_err(map_driver_err)
             }
-            SessionResetMode::Soft => {
-                // Soft keeps prepared statements; clear only our client-side LRU names
-                // that DISCARD would otherwise remove — Soft intentionally skips DEALLOCATE ALL.
-                self.client
-                    .batch_execute(
-                        // `SET SESSION AUTHORIZATION DEFAULT` is the statement of
-                        // DISCARD ALL that RESET ALL does not cover: a committed
-                        // `SET ROLE` would otherwise survive into the next lease.
-                        "SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL; \
-                         UNLISTEN *; SELECT pg_advisory_unlock_all(); \
-                         DISCARD TEMP; DISCARD SEQUENCES",
-                    )
-                    .map_err(map_driver_err)
-            }
+            SessionResetMode::Soft => self
+                .client
+                .batch_execute(SOFT_RESET_SQL)
+                .map_err(map_driver_err),
         };
         let _ = self.client.batch_execute("RESET statement_timeout");
         self.tx.ended();
@@ -1106,7 +1171,13 @@ fn server_answered(e: &postgres::Error) -> bool {
 fn map_connect_err(dsn: &Dsn) -> impl Fn(postgres::Error) -> Error {
     let pwd = dsn.password.clone();
     move |e: postgres::Error| {
-        let msg = Error::sanitize_message(&e.to_string(), Some(&pwd));
+        // tokio-postgres's `Display` is only "db error": the server's text and
+        // SQLSTATE say why (wrong password, database missing).
+        let mut msg = pg_message(&e);
+        if let Some(code) = e.code() {
+            msg = format!("{msg} ({})", code.code());
+        }
+        let msg = Error::sanitize_message(&msg, Some(&pwd));
         Error::Connection(msg)
     }
 }

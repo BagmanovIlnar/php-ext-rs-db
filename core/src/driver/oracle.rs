@@ -8,8 +8,8 @@ use crate::config::{GlobalConfig, SessionResetMode};
 use crate::driver::{ColumnInfo, DbValue, ExecuteOutcome, LobInfo, RowSet};
 use crate::dsn::DriverKind;
 use crate::dsn::{AccessMode, ColumnCase, Dsn, OracleMode, OracleProtocol};
-use crate::error::{DbError, Error};
-use crate::sql::tokenizer::{alters_session_state, has_for_update};
+use crate::error::{DbError, DbErrorKind, Error};
+use crate::sql::tokenizer::{has_for_update, is_anonymous_block, is_terminated, statement_effects};
 use crate::tx::{TransactionState, TxSnapshot};
 use oracle::sql_type::Lob;
 use oracle::sql_type::{OracleType, RefCursor, ToSql};
@@ -37,6 +37,50 @@ pub struct OracleConnection {
     /// (`ALTER SESSION`, `SET ROLE`, …): the pool closes this connection at
     /// release instead of leaking its state to the next lease.
     session_dirty: bool,
+    /// Session-scoped global temporary tables of the schema (`ON COMMIT PRESERVE
+    /// ROWS`), looked up once at the first reset: their rows outlive every
+    /// reset, so the reset deletes them. ponytail: `user_tables` only — tables
+    /// of other schemas the application writes to need `all_tables` + privileges.
+    session_temp_tables: Option<Vec<String>>,
+}
+
+/// The wrapper's `RAISE_APPLICATION_ERROR` code (see `tx_watch_wrapper`).
+const TX_WATCH_ERR: i32 = 20099;
+const TX_WATCH_MSG: &str =
+    "the block committed or rolled back the transaction behind the extension";
+
+/// Oracle cannot refuse a COMMIT inside a block, and no lexer over PL/SQL sees
+/// every writing of it (labels, `N'…'`, packages, stored procedures, dynamic
+/// SQL): so the server is asked. The user block runs inside a wrapper that
+/// notes the transaction id before and compares it after — a different or
+/// missing id means the block ended or replaced the transaction, and the
+/// error discards the bookkeeping instead of letting a later `commit()` /
+/// `rollBack()` act on a stack the server no longer has. No extra round trip.
+fn tx_watch_wrapper(sql: &str) -> String {
+    // The user block is a statement of the wrapper: it needs its `;` (a text
+    // ending in a comment gets it on the next line, outside the comment).
+    let semi = if is_terminated(DriverKind::Oci8, sql) {
+        ""
+    } else {
+        "\n;"
+    };
+    format!(
+        "DECLARE rsdb_$tx VARCHAR2(64) := DBMS_TRANSACTION.LOCAL_TRANSACTION_ID;\n\
+         BEGIN\n{sql}{semi}\n\
+         IF rsdb_$tx IS NOT NULL AND (DBMS_TRANSACTION.LOCAL_TRANSACTION_ID IS NULL \
+            OR DBMS_TRANSACTION.LOCAL_TRANSACTION_ID <> rsdb_$tx) THEN\n\
+           RAISE_APPLICATION_ERROR(-{code}, '{msg}');\n\
+         END IF;\n\
+         EXCEPTION WHEN OTHERS THEN\n\
+           IF rsdb_$tx IS NOT NULL AND (DBMS_TRANSACTION.LOCAL_TRANSACTION_ID IS NULL \
+              OR DBMS_TRANSACTION.LOCAL_TRANSACTION_ID <> rsdb_$tx) THEN\n\
+             RAISE_APPLICATION_ERROR(-{code}, '{msg}, then failed: ' || SQLERRM);\n\
+           END IF;\n\
+           RAISE;\n\
+         END;",
+        code = TX_WATCH_ERR,
+        msg = TX_WATCH_MSG,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,10 +194,21 @@ impl OracleConnection {
             service.push_str(":POOLED");
         }
         let mut connect_string = easy_connect_string(protocol, &dsn.host, dsn.port, &service);
+        // Easy Connect Plus parameters (Oracle Client 19c+; an older client
+        // rejects the connect string — loud, like an ignored timeout would not be).
+        let mut params: Vec<String> = Vec::new();
         if let Some(idle) = dsn.keepalive_s {
             // EXPIRE_TIME is minutes; round up, minimum 1.
             let minutes = idle.div_ceil(60).max(1);
-            connect_string.push_str(&format!("?expire_time={}", minutes));
+            params.push(format!("expire_time={minutes}"));
+        }
+        if let Some(ms) = dsn.connect_timeout_ms {
+            // CONNECT_TIMEOUT is seconds.
+            params.push(format!("connect_timeout={}", ms.div_ceil(1000).max(1)));
+        }
+        if !params.is_empty() {
+            connect_string.push('?');
+            connect_string.push_str(&params.join("&"));
         }
 
         let mut connector = Connector::new(&dsn.user, &dsn.password, &connect_string);
@@ -194,6 +249,25 @@ impl OracleConnection {
             closed_stream: None,
             lob: None,
             session_dirty: false,
+            session_temp_tables: None,
+        })
+    }
+
+    /// [`tx_watch_wrapper`] detected a block that ended or replaced the open
+    /// transaction: whatever is open now is rolled back and the bookkeeping
+    /// starts over — the next `beginTransaction()` is clean, no stale savepoint
+    /// is ever targeted.
+    fn tx_discarded(&mut self, detail: &str) -> Error {
+        self.close_stream();
+        self.close_lob();
+        let r = self.conn.rollback();
+        self.tx.ended();
+        Error::Sql(match r {
+            Ok(()) => format!("{detail}; the transaction was discarded, call beginTransaction() again"),
+            Err(e) => format!(
+                "{detail}; the transaction was discarded, call beginTransaction() again (ROLLBACK: {})",
+                map_err(e)
+            ),
         })
     }
 
@@ -246,16 +320,18 @@ impl OracleConnection {
     pub fn savepoint(&mut self, name: &str) -> Result<(), Error> {
         self.close_stream();
         self.close_lob();
-        self.execute_simple(&format!("SAVEPOINT {}", sanitize_ident(name)))?;
-        self.tx.nested(name);
+        let name = savepoint_name(name);
+        self.execute_simple(&format!("SAVEPOINT {name}"))?;
+        self.tx.nested(&name);
         Ok(())
     }
 
     pub fn named_savepoint(&mut self, name: &str) -> Result<(), Error> {
         self.close_stream();
         self.close_lob();
-        self.execute_simple(&format!("SAVEPOINT {}", sanitize_ident(name)))?;
-        self.tx.named(name);
+        let name = savepoint_name(name);
+        self.execute_simple(&format!("SAVEPOINT {name}"))?;
+        self.tx.named(&name);
         Ok(())
     }
 
@@ -263,15 +339,47 @@ impl OracleConnection {
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
         self.close_stream();
         self.close_lob();
-        self.tx.released(name, false);
+        let name = savepoint_name(name);
+        self.require_savepoint(&name)?;
+        self.tx.released(&name, false);
         Ok(())
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), Error> {
         self.close_stream();
         self.close_lob();
-        self.execute_simple(&format!("ROLLBACK TO SAVEPOINT {}", sanitize_ident(name)))?;
-        self.tx.rolled_back_to(name);
+        let name = savepoint_name(name);
+        self.require_savepoint(&name)?;
+        self.execute_simple(&format!("ROLLBACK TO SAVEPOINT {name}"))?;
+        self.tx.rolled_back_to(&name);
+        Ok(())
+    }
+
+    /// An unknown name is refused before the server (`ORA-01086` there): the
+    /// bookkeeping would otherwise silently disagree with the server.
+    fn require_savepoint(&self, name: &str) -> Result<(), Error> {
+        if self.tx.has_savepoint(name) {
+            Ok(())
+        } else {
+            Err(Error::Sql(format!(
+                "savepoint \"{}\" does not exist",
+                name.trim_matches('"')
+            )))
+        }
+    }
+
+    /// Oracle commits before and after DDL and cannot be made not to: inside a
+    /// transaction such a statement ends it behind the bookkeeping (a later
+    /// `rollBack()` would not undo what the app committed to). Refused before
+    /// anything reaches the server.
+    fn refuse_commit_in_tx(&self, sql: &str) -> Result<(), Error> {
+        if self.tx.physical_active() && statement_effects(DriverKind::Oci8, sql).commits {
+            return Err(Error::Sql(
+                "DDL and dynamic SQL the extension cannot read commit the transaction in Oracle; \
+                 it is not allowed while a transaction is open (commit() / rollBack() first)"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -287,11 +395,13 @@ impl OracleConnection {
     ) -> Result<ExecuteOutcome, Error> {
         self.close_stream();
         self.close_lob();
+        self.refuse_commit_in_tx(sql)?;
         // Flagged even if the statement then fails: the session may be half-altered.
-        if alters_session_state(DriverKind::Oci8, sql) {
+        let effects = statement_effects(DriverKind::Oci8, sql);
+        if effects.dirty {
             self.session_dirty = true;
         }
-        self.prepare_execute_specs_inner(sql, binds, column_case)
+        self.prepare_execute_specs_inner(sql, binds, column_case, effects.commits)
     }
 
     pub fn session_reusable(&self) -> bool {
@@ -303,13 +413,16 @@ impl OracleConnection {
         sql: &str,
         binds: &[BindSpec],
         column_case: ColumnCase,
+        commits: bool,
     ) -> Result<ExecuteOutcome, Error> {
         self.begin_readonly_if_needed()?;
         for b in binds {
             b.check_lob_limit()?;
         }
 
-        let mut stmt = self.build_bound_statement(sql, binds)?;
+        let watched = is_anonymous_block(DriverKind::Oci8, sql) && self.tx.physical_active();
+        let text: &str = if watched { &tx_watch_wrapper(sql) } else { sql };
+        let mut stmt = self.build_statement(text, binds)?;
         let is_query = matches!(stmt.statement_type(), StatementType::Select);
         // A plain SELECT opens no Oracle transaction (nothing to lose or to roll
         // back), `SELECT … FOR UPDATE` and every other statement does.
@@ -364,7 +477,13 @@ impl OracleConnection {
                 },
             ))
         } else {
-            stmt.execute(&[]).map_err(map_err)?;
+            stmt.execute(&[]).map_err(|e| {
+                if watched && oracle_code(&e) == Some(TX_WATCH_ERR) {
+                    self.tx_discarded(&e.to_string())
+                } else {
+                    map_err(e)
+                }
+            })?;
             let affected = stmt.row_count().unwrap_or(0);
             let mut out_cursors = Vec::new();
             let mut out_binds = Vec::new();
@@ -390,12 +509,15 @@ impl OracleConnection {
                 }
             }
 
-            self.tx.statement_executed();
+            // DDL committed: nothing is open on the server afterwards.
+            if commits {
+                self.tx.ended();
+            } else {
+                self.tx.statement_executed();
+            }
             Ok(ExecuteOutcome {
                 rows_affected: affected,
                 rowset: None,
-                sqlstate: None,
-                message: None,
                 out_cursors,
                 out_binds,
             })
@@ -406,10 +528,6 @@ impl OracleConnection {
     /// materialized and the streaming SELECT paths).
     /// Build the statement and apply named binds (the loop shared by the
     /// materialized and the streaming SELECT paths).
-    fn build_bound_statement(&mut self, sql: &str, binds: &[BindSpec]) -> Result<Statement, Error> {
-        self.build_statement(sql, binds)
-    }
-
     /// LOB columns are defined as **locators** in every statement (one define
     /// mode for all: the statement cache, keyed by SQL text, would otherwise hand
     /// out a statement with the other define — ORA-03106). Nothing is transferred
@@ -441,6 +559,14 @@ impl OracleConnection {
                 // Typed NULL sized by `setSize()` (default 4000): a plain NULL
                 // would size the OUT buffer to 1 byte and ORA-06502 on write.
                 bind_type::STRING if b.is_out && null => {
+                    let size = out_varchar2_size(b.size);
+                    stmt.bind(bind_name, &OracleType::Varchar2(size))
+                        .map_err(map_err)?;
+                }
+                // OUT without a declared type and a NULL input: the same
+                // headroom — the 1-byte buffer of an untyped NULL ORA-06502s on
+                // the first write longer than one character.
+                t if b.is_out && null && (t.is_empty() || t == bind_type::NULL) => {
                     let size = out_varchar2_size(b.size);
                     stmt.bind(bind_name, &OracleType::Varchar2(size))
                         .map_err(map_err)?;
@@ -520,6 +646,7 @@ impl OracleConnection {
     ) -> Result<(Vec<ColumnInfo>, u64), Error> {
         self.close_stream();
         self.close_lob();
+        self.refuse_commit_in_tx(sql)?;
         for b in binds {
             b.check_lob_limit()?;
             let n = b.name.trim_start_matches(':');
@@ -530,7 +657,7 @@ impl OracleConnection {
             }
         }
         self.begin_readonly_if_needed()?;
-        let mut stmt = Box::new(self.build_bound_statement(sql, binds)?);
+        let mut stmt = Box::new(self.build_statement(sql, binds)?);
         // SAFETY: `rs` borrows `stmt`, which lives in a Box (fixed address) in
         // `OraStream`; `rs` is dropped before `stmt` (field order).
         let rs: oracle::ResultSet<'static, Row> =
@@ -656,6 +783,7 @@ impl OracleConnection {
     ) -> Result<LobInfo, Error> {
         self.close_lob();
         self.close_stream();
+        self.refuse_commit_in_tx(sql)?;
         for b in binds {
             b.check_lob_limit()?;
         }
@@ -729,14 +857,28 @@ impl OracleConnection {
             .lob
             .as_mut()
             .ok_or_else(|| Error::Driver("no open LOB".into()))?;
-        let mut buf = vec![0u8; len.clamp(1, 1 << 20)];
+        let len = len.clamp(1, 1 << 20);
+        // Character LOBs: whole characters within `len` bytes. The crate's small
+        // buffer path (<= 400 bytes) cuts the text mid-character — an "invalid
+        // utf-8" error on `read(10)` of `Привет🙂` — so read through its large
+        // buffer path and give the surplus characters back.
+        let binary = matches!(l.lob, OracleLobKind::Blob(_));
+        let mut buf = vec![0u8; if binary { len } else { len.max(401) }];
         let n = l
             .lob
             .read(&mut buf)
             .map_err(|e| Error::Driver(Error::sanitize_message(&e.to_string(), None)))?;
-        buf.truncate(n);
         l.pos = l.lob.position()?;
-        Ok(buf)
+        let mut out = buf;
+        if !binary && n > len {
+            let (cut, surplus) = cut_to_whole_chars(&out[..n], len);
+            out.truncate(cut);
+            l.pos -= surplus;
+            l.lob.seek(l.pos)?;
+        } else {
+            out.truncate(n);
+        }
+        Ok(out)
     }
 
     /// Append `data` at the current position; returns the byte count written.
@@ -814,19 +956,52 @@ impl OracleConnection {
         // (DBMS_APPLICATION_INFO) are session attributes the next lease would
         // otherwise inherit. `SET_MODULE(NULL, NULL)` / `SET_CLIENT_INFO(NULL)`
         // clear them.
-        let r = self
-            .conn
-            .execute(
-                "BEGIN DBMS_APPLICATION_INFO.SET_MODULE(NULL, NULL); \
-                 DBMS_APPLICATION_INFO.SET_CLIENT_INFO(NULL); \
-                 DBMS_SESSION.RESET_PACKAGE; END;",
-                &[],
-            )
-            .map(|_| ())
-            .map_err(map_err);
+        // Rows of session-scoped global temporary tables (`ON COMMIT PRESERVE
+        // ROWS`) outlive ROLLBACK and RESET_PACKAGE: the next lease of this
+        // connection would read them. Deleted, not truncated: only this
+        // session's rows are touched either way, and TRUNCATE is DDL (locks,
+        // an implicit commit). The list is looked up once per connection.
+        let known = self.session_temp_tables.clone();
+        let lookup = match known {
+            Some(t) => Ok(t),
+            None => self
+                .conn
+                .query(
+                    "SELECT table_name FROM user_tables \
+                     WHERE temporary = 'Y' AND duration = 'SYS$SESSION'",
+                    &[],
+                )
+                .map_err(map_err)
+                .and_then(|rows| {
+                    rows.map(|r| r.map_err(map_err)?.get::<_, String>(0).map_err(map_err))
+                        .collect::<Result<Vec<String>, Error>>()
+                })
+                .inspect(|t| self.session_temp_tables = Some(t.clone())),
+        };
+        let reset = match lookup {
+            Ok(temps) => {
+                let mut sql = String::from(
+                    "BEGIN DBMS_APPLICATION_INFO.SET_MODULE(NULL, NULL); \
+                     DBMS_APPLICATION_INFO.SET_CLIENT_INFO(NULL); \
+                     DBMS_SESSION.RESET_PACKAGE;",
+                );
+                for t in &temps {
+                    sql.push_str(&format!(
+                        "EXECUTE IMMEDIATE 'DELETE FROM \"{}\"';",
+                        t.replace('"', "\"\"")
+                    ));
+                }
+                if !temps.is_empty() {
+                    sql.push_str("COMMIT;");
+                }
+                sql.push_str("END;");
+                self.conn.execute(&sql, &[]).map(|_| ()).map_err(map_err)
+            }
+            Err(e) => Err(e),
+        };
         let _ = self.conn.set_call_timeout(saved);
         self.tx.ended();
-        r
+        reset
     }
 
     pub fn close(self) {
@@ -850,6 +1025,13 @@ fn sanitize_ident(name: &str) -> String {
         .collect()
 }
 
+/// Oracle folds an unquoted savepoint name to upper case (`foo` and `FOO` are
+/// one savepoint on the server); the bookkeeping compares names exactly, so it
+/// stores the server's spelling. `check_savepoint_name` allows `[A-Za-z0-9_]` only.
+fn savepoint_name(name: &str) -> String {
+    sanitize_ident(name).to_ascii_uppercase()
+}
+
 /// OUT VARCHAR2 buffer size from `setSize()` (default 4000, capped at 32767).
 fn out_varchar2_size(size: i64) -> u32 {
     if size > 0 {
@@ -860,12 +1042,24 @@ fn out_varchar2_size(size: i64) -> u32 {
     }
 }
 
+/// The ORA code of a server error (`20099` for ORA-02099).
+fn oracle_code(e: &oracle::Error) -> Option<i32> {
+    e.db_error().map(|db| db.code())
+}
+
 fn map_err(e: oracle::Error) -> Error {
     let msg = Error::sanitize_message(&e.to_string(), None);
     // ODPI-C errors (DPI-nnnn) carry code 0 in `db_error()`: the number is in
     // the message, and the classification needs it (DPI-1080 = connection closed).
     if let Some(code) = e.dpi_code() {
-        return Error::Db(DbError::oracle(-code, e.to_string()));
+        let text = e.to_string();
+        let mut err = DbError::oracle(-code, text.clone());
+        // Instant Client 23 reports a call timeout as DPI-1080 "connection was
+        // closed by ORA-03156": a timeout (the connection is closed all the same).
+        if code == -1080 && text.contains("ORA-03156") {
+            err.kind = DbErrorKind::Timeout;
+        }
+        return Error::Db(err);
     }
     match e.db_error() {
         Some(db) => Error::Db(DbError::oracle(db.code(), db.message().to_string())),
@@ -1081,6 +1275,30 @@ fn read_out_bind(
 /// transfer, then the data is read in chunks with the limit re-checked, so the
 /// peak memory is bounded by `max` whatever the LOB size is. `what` names the
 /// value in the error (`OUT bind 'x'` / `column 'doc'`).
+/// `text` is valid UTF-8 read as characters; the longest prefix of at most `max`
+/// bytes that ends on a character boundary — one character if `max` is shorter
+/// than the first. Returns that length and the surplus in UTF-16 code units
+/// (Oracle's unit for CLOB/NCLOB positions).
+fn cut_to_whole_chars(text: &[u8], max: usize) -> (usize, u64) {
+    let mut cut = max.min(text.len());
+    // a boundary starts no continuation byte (10xxxxxx)
+    while cut > 0 && cut < text.len() && text[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    if cut == 0 && max < text.len() {
+        // `max` is shorter than the first character: that one character, the
+        // rest goes back (returning everything left made `read(1)` swallow
+        // the whole LOB and the next read() hit the end).
+        cut = (1..text.len())
+            .find(|&i| text[i] & 0xC0 != 0x80)
+            .unwrap_or(text.len());
+    }
+    let surplus = std::str::from_utf8(&text[cut..])
+        .map(|s| s.chars().map(char::len_utf16).sum::<usize>())
+        .unwrap_or(0) as u64;
+    (cut, surplus)
+}
+
 fn read_whole_lob(mut lob: OracleLobKind, max: usize, what: &str) -> Result<Vec<u8>, Error> {
     let size = lob.size()?;
     if size > max as u64 {
@@ -1184,38 +1402,19 @@ fn resultset_to_rowset(
     Ok(RowSet { columns, rows })
 }
 
-/// CLOB / BLOB columns arrive whole (the driver fetches them as LONG): the
-/// `lob_max_bytes` contract is enforced before the value becomes a PHP string.
-/// ponytail: the server still transferred the value; for sizes beyond the limit
-/// use `fetchLobStream()` (locator + chunked `read()`).
-fn column_limit(row: &Row, idx: usize, bytes: usize) -> Result<(), Error> {
-    let max = GlobalConfig::get().lob_max_bytes;
-    if bytes > max {
-        return Err(Error::Bind(format!(
-            "column '{}' is {bytes} bytes and exceeds lob_max_bytes={max}; use fetchLobStream()",
-            row.column_info()[idx].name()
-        )));
-    }
-    Ok(())
-}
-
 fn cell_from_row(row: &Row, idx: usize, kind: ColKind) -> Result<DbValue, Error> {
+    // `lob_max_bytes` bounds LOBs only: a VARCHAR2 / LONG / RAW column is a
+    // column like any other (README: transferred with the row regardless).
     let text = |row: &Row| -> Result<DbValue, Error> {
         match row.get::<_, Option<String>>(idx) {
-            Ok(Some(s)) => {
-                column_limit(row, idx, s.len())?;
-                Ok(DbValue::String(s))
-            }
+            Ok(Some(s)) => Ok(DbValue::String(s)),
             Ok(None) => Ok(DbValue::Null),
             Err(e) => Err(map_err(e)),
         }
     };
     let bytes = |row: &Row| -> Result<DbValue, Error> {
         match row.get::<_, Option<Vec<u8>>>(idx) {
-            Ok(Some(b)) => {
-                column_limit(row, idx, b.len())?;
-                Ok(DbValue::Bytes(b))
-            }
+            Ok(Some(b)) => Ok(DbValue::Bytes(b)),
             Ok(None) => Ok(DbValue::Null),
             Err(e) => Err(map_err(e)),
         }
@@ -1323,5 +1522,48 @@ mod tests {
         assert_eq!(out_varchar2_size(100), 100);
         assert_eq!(out_varchar2_size(400_000), 32_767);
         assert_eq!(out_varchar2_size(1 << 40), 32_767);
+    }
+
+    #[test]
+    fn tx_watch_wrapper_nests_the_block_and_its_terminator() {
+        let w = tx_watch_wrapper("BEGIN NULL; END;");
+        assert!(
+            w.contains("DECLARE rsdb_$tx VARCHAR2(64) := DBMS_TRANSACTION.LOCAL_TRANSACTION_ID;\nBEGIN\nBEGIN NULL; END;\nIF rsdb_$tx IS NOT NULL"),
+            "{w}"
+        );
+        assert!(
+            w.contains("EXCEPTION WHEN OTHERS THEN") && w.trim_end().ends_with("END;"),
+            "{w}"
+        );
+        // unterminated text (a trailing comment after END): the `;` lands on the next line, outside the comment
+        let w = tx_watch_wrapper("BEGIN NULL; END -- done");
+        assert!(w.contains("BEGIN NULL; END -- done\n;\n"), "{w}");
+        assert!(is_anonymous_block(DriverKind::Oci8, "BEGIN NULL; END;"));
+        assert!(!is_anonymous_block(DriverKind::Oci8, "SELECT 1 FROM dual"));
+    }
+
+    #[test]
+    fn savepoint_names_take_oracles_upper_case() {
+        // `foo` and `FOO` are one savepoint on the server: one in the stack too.
+        assert_eq!(savepoint_name("foo"), "FOO");
+        assert_eq!(savepoint_name("Foo_1"), "FOO_1");
+        let mut tx = TransactionState::default();
+        tx.named(&savepoint_name("foo"));
+        assert!(tx.rolled_back_to(&savepoint_name("FOO")));
+        tx.nested(&savepoint_name("lvl2"));
+        assert!(tx.released(&savepoint_name("LVL2"), false));
+    }
+
+    #[test]
+    fn character_reads_cut_on_character_boundaries() {
+        // 'Привет🙂' = 16 bytes (2 per Cyrillic letter, 4 for the emoji), 8 UTF-16 units
+        let text = "Привет🙂".as_bytes();
+        assert_eq!(cut_to_whole_chars(text, 11), (10, 3)); // 'Приве' stays, 'т🙂' goes back
+        assert_eq!(cut_to_whole_chars(text, 12), (12, 2)); // 'Привет' stays
+        assert_eq!(cut_to_whole_chars(text, 16), (16, 0));
+        assert_eq!(cut_to_whole_chars(text, 3), (2, 7)); // shorter than the second character: 'П' only
+        assert_eq!(cut_to_whole_chars(text, 1), (2, 7)); // shorter than the first: 'П' only, the rest goes back
+        assert_eq!(cut_to_whole_chars("🙂".as_bytes(), 1), (4, 0)); // one 4-byte character, nothing after it
+        assert_eq!(cut_to_whole_chars("abc".as_bytes(), 2), (2, 1));
     }
 }

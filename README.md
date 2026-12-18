@@ -116,7 +116,7 @@ cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + the whole test
 ## Configuration
 
 All settings are `PHP_INI_SYSTEM`: `php.ini` or a file in the ini scan dir, no `ini_set()`.
-Invalid values (negative, unknown mode, `max_connections_per_process=0`) refuse to load the extension with a message on stderr.
+Invalid values (negative, unknown mode, `max_connections_per_process=0`) abort PHP's startup with `PHP Startup: rs_database_connect: …` (`E_CORE_ERROR`): PHP and php-fpm do not start, instead of a half-loaded extension listed by `php -m` whose classes are missing.
 
 | INI (`rs_database_connect.`) | Default | Meaning |
 | --- | --- | --- |
@@ -162,8 +162,13 @@ Two independent switches decide what happens to a connection:
 | Value | Cleans the session on the server? | PostgreSQL | Oracle |
 | --- | --- | --- | --- |
 | `0` | no | nothing — for PgBouncer in transaction mode, or when every request sets its own state | nothing |
-| `1` (default) | yes | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` (PL/SQL package state) + `DBMS_APPLICATION_INFO` MODULE / ACTION / CLIENT_INFO cleared; `ALTER SESSION` — see below |
-| `2` | yes, but prepared statements survive | `RESET ALL; CLOSE ALL; UNLISTEN *; pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES` | same as `1` |
+| `1` (default) | yes | the statements of `2` plus `DISCARD PLANS`; the extension's own prepared statements are dropped | `DBMS_SESSION.RESET_PACKAGE` (PL/SQL package state) + `DBMS_APPLICATION_INFO` MODULE / ACTION / CLIENT_INFO cleared + the rows of the schema's session-scoped global temporary tables (`ON COMMIT PRESERVE ROWS`) deleted — they outlive `ROLLBACK` and would be read by the next lease; `ALTER SESSION` — see below |
+| `2` | yes, but prepared statements survive | `SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL; UNLISTEN *; pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES` | same as `1` |
+
+Never `DEALLOCATE ALL` (PostgreSQL): it also drops the prepared statements the client library made for its
+type lookups (enum / composite / range columns), and the next such column fails with
+`prepared statement "__sN" does not exist`. For the same reason a user-level `PREPARE` marks the connection
+dirty: it is closed at release, not reused.
 
 If the cleanup itself fails, the connection is closed instead of pooled (`resets_failed`).
 
@@ -172,8 +177,11 @@ so a connection that ran one is not reused:
 
 | Step | What happens |
 | --- | --- |
-| inside the request | `ALTER SESSION …`, `SET ROLE …`, `SET CONSTRAINT …` — as a statement or inside a block (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`) — runs as usual; the connection is flagged and keeps working to the end of the request |
+| inside the request | `ALTER SESSION …`, `SET ROLE …` — as a statement or inside a block (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`) — runs as usual; the connection is flagged and keeps working to the end of the request |
 | `close()` / end of request | `ROLLBACK`, then this connection is **physically closed** instead of returning to the pool (`getPoolStats()['dirty_sessions_closed']`) |
+
+`SET CONSTRAINT …` is transaction-scoped on both drivers and flags nothing; on PostgreSQL `SET ROLE` is undone by the
+reset and keeps the connection in the pool too.
 | next `getInstance(…, true)` | the slot is empty → a new connection with a clean session; from then on it lives in the pool like any other |
 
 One `ALTER SESSION` = one reconnect, paid by the next request; connections that never ran it are reused and never
@@ -197,15 +205,15 @@ pg://user:password@host:port/database
 
 | Query parameter | Driver | Meaning |
 | --- | --- | --- |
-| `connect_timeout_ms` | pg | Connect timeout (overrides the INI). Oracle: not applicable — the `oracle` driver has no connect timeout; use Oracle Net (`SQLNET.OUTBOUND_CONNECT_TIMEOUT` in `sqlnet.ora` or `(CONNECT_TIMEOUT=…)` in a descriptor connect string) |
+| `connect_timeout_ms` | both | Connect timeout (overrides the INI). `0` = no timeout (libpq rule). With `sslmode=prefer` the TLS attempt and the plain retry share the one deadline. Oracle: sent as Easy Connect Plus `?connect_timeout=` in seconds (Oracle Client 19c+; an older client rejects the connect string — the alternative is Oracle Net's `SQLNET.OUTBOUND_CONNECT_TIMEOUT`) |
 | `call_timeout_ms` | both | Oracle call timeout / PostgreSQL `statement_timeout` |
-| `keepalive_s` | both | TCP keepalive interval (Oracle `expire_time` is in minutes: rounded up, min 1) |
+| `keepalive_s` | both | TCP keepalive interval (Oracle `expire_time` is in minutes: rounded up, min 1). PostgreSQL: `0` turns keepalives off |
 | `protocol=tcp\|tcps` | oci8 | TLS for Oracle |
 | `sslmode=disable\|prefer\|require\|verify-ca\|verify-full`, `sslrootcert` | pg | TLS for PostgreSQL |
 | `application_name` | pg | `application_name` |
 | `statement_rollback` | pg | Statement-level savepoints: a failed statement (also a streaming SELECT or a LOB operation) does not abort the transaction (Oracle-like behaviour) |
-| `column_case` | both | Case of column names in result rows: `upper` (default, Oracle style) / `lower` (PostgreSQL style) / `native` (as the server returns them) |
-| `access_mode=ro` | both | Every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOBs open read-only (`isWritable() === false`, `write()` is refused) — pick the DSN per request to route primary/replica |
+| `column_case` | both | Case of column names in result rows: `upper` (default, Oracle style) / `lower` (PostgreSQL style) / `native` (as the server returns them). A row is an associative array: two columns of one name (`SELECT a, a`, a join without aliases) leave the last one — alias them |
+| `access_mode=ro` | both | Every transaction on this connection is read-only: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOBs open read-only (`isWritable() === false`, `write()` is refused) — pick the DSN per request to route primary/replica. Not a security boundary: on Oracle the application can lift it by running DML outside a transaction (PostgreSQL opens every transaction of the connection with `BEGIN READ ONLY`, so neither `SET default_transaction_read_only = off` nor anything else in the session opens a write); a read-only DB role is |
 
 Unknown or repeated parameters are errors. Values are percent-decoded like user / password (`@` → `%40`, `:` → `%3A`,
 space → `%20`: `application_name=My%20App`, `sslrootcert=/path/my%20ca.pem`); non-ASCII must be percent-encoded UTF-8
@@ -318,7 +326,7 @@ Self-contained (only Docker required; runs PostgreSQL 16 + Oracle 23ai Free + th
 
 ```bash
 cd docker/test
-./run.sh          # unit + smoke (pg, oci8) + PHPT against both databases
+./run.sh          # unit + smoke (pg, oci8) + monkey (random call sequences) + PHPT against both databases
 # memory leaks (valgrind, Zend allocator off): fails on definitely-lost blocks from the extension
 docker compose run --rm --no-deps -T test bash docker/test/leak-check.sh
 # ZTS: PHP --enable-zts from source + `parallel` threads — 30 threads on a 4-slot pool (FIFO
@@ -378,7 +386,7 @@ Details: [`docker/test/README.md`](docker/test/README.md).
 | `text`/`varchar`/`bpchar`/`name`/`"char"`/`json`/`jsonb` | `string` |
 | `bytea` | `string` (raw bytes) |
 | `uuid` | `string` |
-| `date` | `string` `YYYY-MM-DD`; `infinity` / `-infinity` verbatim |
+| `date` | `string` `YYYY-MM-DD`; `infinity` / `-infinity` verbatim; BC dates in ISO 8601 astronomical year numbering, no suffix (`0044-03-15 BC` → `-043-03-15`, `0001-01-01 BC` → `0000-01-01`) |
 | `timestamp` | `string` `YYYY-MM-DD HH:MM:SS[.ffffff]` (server time zone, no zone); `infinity` / `-infinity` verbatim |
 | `timestamptz` | `string` `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` (always UTC, the binary format is UTC) |
 | `time` | `string` `HH:MM:SS[.ffffff]` |
@@ -387,7 +395,7 @@ Details: [`docker/test/README.md`](docker/test/README.md).
 | `inet` / `cidr` | `string` (`10.0.0.1/24`; `inet` without a full-length mask) |
 | enum types, domains | as their labels / base types |
 | `citext` | `string` |
-| one-dimensional arrays of the above (incl. NULL elements) | `array` (1-based, `NULL` for SQL NULL) |
+| one-dimensional arrays of the above (incl. NULL elements) | `array` (0-based list, `NULL` for SQL NULL) |
 | anything else (multi-dimensional arrays, composite, range, `xml`, `bit`, hstore) | only with an explicit `::text` cast, else a `TypeConversion` error |
 
 Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/DOUBLE` → `float`; `DATE`/timestamps → `string`; `CLOB`/`BLOB` → `string` (up to `lob_max_bytes`); `REF CURSOR` OUT → materialized result set; collections see Limitations.
@@ -398,21 +406,27 @@ Oracle: `NUMBER` → `int` when integral, else `string` (exact); `BINARY_FLOAT/D
 - `RsDataBaseLob` is an object with `read()` / `write()` / `seek()` / `eof()`, not a PHP stream resource. `read()` returns UTF-8 bytes; for Oracle `CLOB`/`NCLOB` `seek()` / `getSize()` / `eof()` count characters (UTF-16 units), for `BLOB` and PostgreSQL large objects — bytes.
 - `sslmode=verify-ca` / `verify-full` need a CA (`sslrootcert` or the system store).
 - `fork()`: NTS only (ZTS + fork is unsafe in PHP itself). A child reconnects transparently on first use; a transaction opened before the fork cannot continue in the child — there `rollBack()` (even as the child's first call) resets the state and reconnects.
+- A connection the server ended while nothing was open (restart, `idle_in_transaction_session_timeout`, a dropped TCP connection) is healed by the next `prepare()` and by a first plain `SELECT`: the statement is run once more on a new connection. DML is never repeated — a volatile function inside a SELECT (`nextval()`, `pg_notify()`) may run twice, the cost of the recovery. A statement prepared before the break refuses a plain `execute()` ("no longer valid") — `execute(true)` runs it on the new connection; every recovery is counted in `getPoolStats()['reconnects']`. Inside a transaction nothing is retried: `RsDataBaseConnectionException`, then `rollBack()` (PostgreSQL and Oracle alike).
 - `parse_cache_max_bytes` is a soft limit (entry size is estimated: SQL strings + a flat per-item cost).
 - Oracle `ALTER SESSION` / `SET ROLE` (also inside a block): the connection is closed at release and the next request reconnects — see the `session_reset` section above.
 - Oracle IN/OUT `CLOB` / `BLOB` binds: a `NULL` input binds a locator (the block assigns the LOB, read back whole under `lob_max_bytes`); a non-NULL input travels as `VARCHAR2` / `RAW` with the `setSize()` headroom (default 4000, max 32767) and comes back as text / bytes — for real LOB writes inside the block bind `NULL` and use `DBMS_LOB`, or use `fetchLobStream()`.
 - Oracle bind names are case-insensitive like OCI (`:Foo`, `:FOO`, `bind('foo')` are one bind) and at most 30 characters (refused at `prepare()`); PostgreSQL names keep their case.
-- The savepoint prefix `RSDB_` is reserved in SQL too: `SAVEPOINT RSDB_…` / `ROLLBACK TO SAVEPOINT RSDB_…` inside a block is refused at `prepare()` (a same-named `SAVEPOINT` moves the point).
+- Savepoint management inside an anonymous block is refused at `prepare()` for every name — `SAVEPOINT x`, `ROLLBACK TO [SAVEPOINT] x`, `RELEASE [SAVEPOINT] x`, also inside a judged literal (`EXECUTE IMMEDIATE 'ROLLBACK TO …'`) or a PostgreSQL `DO` body: a `ROLLBACK TO` past a nested `beginTransaction()` drops that level's savepoint on the server while the bookkeeping still counts it, a same-named `SAVEPOINT` moves it. Use `savePoint()`, `rollBackTo()`, `releaseSavePoint()`, nested `beginTransaction()`. The prefix `RSDB_` is reserved for the extension's own savepoints.
 - Bind names are ASCII identifiers as the lexer reads them (`[A-Za-z0-9_$]`); anything else is refused at `bind()` / `bindValue()` as "invalid bind name". OUT parameters holding a nested array literal (`{{1,2},{3}}`) are refused, not returned as strings.
 - Transaction control inside an anonymous block is refused at `prepare()` in **any letter case** — `COMMIT`, `ROLLBACK`, `RELEASE [SAVEPOINT]` as statements, the `DBMS_TRANSACTION.*` procedures however spelled (`DBMS_TRANSACTION.COMMIT`, `"DBMS_TRANSACTION".COMMIT`, `SYS.DBMS_TRANSACTION.COMMIT`; only the two read-only functions pass), and `EXECUTE IMMEDIATE` / `DBMS_SESSION.EXECUTE_DDL_STATEMENT` of **string literals** in any Oracle quoting form, joined by `||` or not (`'COMMIT'`, `q'[COMMIT]'`, `nq'!COMMIT!'`, `'COM' || 'MIT'`), nested up to 3 levels; columns, variables and fields named `commit` / `release` are ordinary identifiers and are not refused.
 - While a stream or LOB is open, any other statement or transaction operation (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) on the same connection ends it first: the rows already fetched stay readable, the next `fetchRow()` **throws** `RsDataBaseException` ("the stream was closed by another operation … before all rows were fetched") — a `while (fetchRow())` loop that runs statements on the same connection is never cut short silently; a stream that had reached its end is plain `null`. The stream belongs to the statement that opened it: after a newer `executeStreaming()` on the same connection the old statement's `fetchRow()` throws ("replaced by another statement") and its `free()` leaves the newer stream open. An older `RsDataBaseLob` object answers "no longer active" (also after `commit()` / `rollBack()`) instead of addressing the newer LOB.
 - `RsDataBaseLob::write()` on a LOB that is not writable (`isWritable() === false`) is refused before the driver is called.
 - `fetchLobStream()` requires exactly one row: 0 or several rows is a `bind` error (an ambiguous query must not write the first LOB).
-- The transaction belongs to the extension: a transaction-control statement as such is refused at `prepare()` in every form — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, with or without comments. Use `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Inside an anonymous block `COMMIT`, `ROLLBACK` (other than `ROLLBACK TO <savepoint>`) and `RELEASE [SAVEPOINT]` are refused in any form (`COMMIT WRITE IMMEDIATE`, a comment between the words, …); `SAVEPOINT` and `ROLLBACK TO <savepoint>` are allowed.
-- Oracle: DDL inside `transaction()` commits implicitly (Oracle semantics): the callback cannot undo DML that ran before a DDL statement.
-- **The transaction guarantee stops where the text stops being readable.** Judged: every spelling of a statement — identifiers by the dialect's rules (`"DBMS_TRANSACTION"` is the package, `"dbms_transaction"` is a different user name), `rec.commit` / `:commit` are identifiers, `'COM' || 'MIT'` is one literal, Oracle's `/* */` comments do not nest (`/* a /* b */ COMMIT; -- */` is a COMMIT). Not judged — a limit to respect, not a check: `EXECUTE IMMEDIATE` of a variable or a bind, `DBMS_SQL`, and **the body of any stored procedure, package, `CALL` or trigger** — a `COMMIT` inside `my_pkg.process_data()` commits behind `getTransactionLevel()`; unreadable dynamic SQL also closes the connection, a procedure call does not. `ALTER SYSTEM` is refused like `DBMS_MONITOR`.
+- The transaction belongs to the extension: a transaction-control statement as such is refused at `prepare()` in every form — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, with or without comments. Use `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Inside an anonymous block (a PostgreSQL `DO` body included) every transaction-control statement is refused in any form — `COMMIT`, `ROLLBACK`, `ROLLBACK TO [SAVEPOINT] x`, `SAVEPOINT x`, `RELEASE [SAVEPOINT] x` (`COMMIT WRITE IMMEDIATE`, a comment between the words, …).
+- Oracle: DDL commits implicitly (Oracle commits before and after every DDL statement), so **inside a transaction** — nested `beginTransaction()`, or an implicit one open after a DML — **DDL is refused at execute time** by its first keyword (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `RENAME`, `COMMENT`, `GRANT`, `REVOKE`, `ANALYZE`, `AUDIT`, `NOAUDIT`, `PURGE`, `FLASHBACK`), as a statement or inside a judged literal (`EXECUTE IMMEDIATE 'TRUNCATE …'`, `DBMS_UTILITY.EXECUTE_DDL_STATEMENT('…')`, `DBMS_SESSION.EXECUTE_DDL_STATEMENT('…')`). So is dynamic SQL the extension cannot read — `EXECUTE IMMEDIATE <variable>`, any `DBMS_SQL` call, `DBMS_UTILITY.EXECUTE_DDL_STATEMENT(<variable>)` — because it may be DDL or `COMMIT`. Outside a transaction they run as usual; after a DDL statement the connection knows that no transaction is open.
+- Oracle `DBMS_LOCK.ALLOCATE_UNIQUE` is refused (it commits); `DBMS_LOCK.REQUEST` and the other `DBMS_LOCK` procedures close the connection at release (a lock outlives the transaction). `:NEW` / `:OLD` / `:PARENT` in `CREATE [OR REPLACE] TRIGGER` are pseudo-records, not binds.
+- **The transaction guarantee stops where the text stops being readable.** Judged: every spelling of a statement — identifiers by the dialect's rules (`"DBMS_TRANSACTION"` is the package, `"dbms_transaction"` is a different user name), `rec.commit` / `:commit` are identifiers, `'COM' || 'MIT'` is one literal, Oracle's `/* */` comments do not nest (`/* a /* b */ COMMIT; -- */` is a COMMIT). Not judged by the text: `EXECUTE IMMEDIATE` of a variable or a bind, `DBMS_SQL`, and **the body of any stored procedure, package, `CALL` or trigger**. For those the **server** is asked instead: while a transaction is open, an anonymous block runs inside a wrapper that compares `DBMS_TRANSACTION.LOCAL_TRANSACTION_ID` before and after it — a block that committed or rolled back behind the bookkeeping (`my_pkg.process_data()` with a `COMMIT`, a label `<<l>> COMMIT`, dynamic SQL of a variable) fails with `ORA-20099 … the block committed or rolled back the transaction behind the extension`, the open transaction is discarded and `getTransactionLevel()` is `0`: `beginTransaction()` again. The committed data is committed — no lexer can undo that — but no later `commit()` / `rollBack()` / `rollBackTo()` acts on a stack the server no longer has. A standalone `CALL my_proc()` is not wrapped. Unreadable dynamic SQL still closes the connection (and is refused inside a transaction, see above). `ALTER SYSTEM` is refused like `DBMS_MONITOR`. `PRAGMA AUTONOMOUS_TRANSACTION` blocks are refused like any block with a `COMMIT`: the lexer cannot tell the autonomous one from a committing one.
 - Oracle SQL trace (`DBMS_SESSION.SESSION_TRACE_ENABLE`) is session state the reset cannot undo: like `ALTER SESSION`, such a connection is closed at release instead of reused. `DBMS_MONITOR` (instance-wide trace / statistics settings that outlive the connection) is refused at `prepare()`.
-- The lexer follows the dialect: Oracle does not nest `/* */` comments, PostgreSQL does; unterminated comments, strings and quoted identifiers run to the end of the text (the server rejects the statement anyway). PostgreSQL session-level advisory locks (`pg_advisory_lock`, `pg_advisory_lock_shared`, `pg_try_advisory_lock[_shared]`) survive every reset, and `DISCARD` / `DEALLOCATE` drop the connection's cached prepared statements: such a connection is closed at release instead of reused.
+- PostgreSQL: `standard_conforming_strings` is pinned to `on` on every connection of the extension (a startup option, so `RESET ALL` / `DISCARD ALL` keep it) — the lexer reads `'…'` by the standard rule; `SET standard_conforming_strings …` and `set_config('standard_conforming_strings', …)` are refused at `prepare()`. Dollar-quote tags follow PostgreSQL's identifier rules (`$тег$ … $тег$` is a string).
+- Savepoint names are `[A-Za-z][A-Za-z0-9_]*` (unquoted on the server, so a letter first) and must not start with `RSDB_`: PostgreSQL keeps 63 bytes of an identifier (NAMEDATALEN − 1) and drops the rest silently, so `savePoint()` / `rollBackTo()` / `releaseSavePoint()` refuse longer names there; Oracle allows 128 and folds a name to upper case (`foo` and `FOO` are one savepoint on the server and one in the bookkeeping). An unknown name is refused before the server (`savepoint "x" does not exist`): there it would abort the PostgreSQL transaction or answer ORA-01086.
+- `CALL`, `EXPLAIN`, `VALUES`, DDL and other statements that are neither `SELECT`/`WITH` nor DML by their first keyword are *unknown* to the classifier: they execute, but `executeStreaming()` and `fetchLobStream()` require a confirmed `SELECT`.
+- PostgreSQL `session_reset=0` sends nothing at all: a user `SET statement_timeout` made in the request stays on the pooled connection.
+- The lexer follows the dialect: Oracle does not nest `/* */` comments, PostgreSQL does; unterminated comments, strings and quoted identifiers run to the end of the text (the server rejects the statement anyway). Advisory locks (`pg_advisory_lock*`) are released by every reset (`pg_advisory_unlock_all()`), so they keep the connection in the pool; `DISCARD` / `DEALLOCATE` and user-level `PREPARE` / `EXECUTE` drop the client library's own prepared statements: such a connection is closed at release instead of reused.
 - Oracle session state through dynamic SQL: `EXECUTE IMMEDIATE` / `DBMS_SESSION.EXECUTE_DDL_STATEMENT` of a string literal or a `||` chain of literals (parenthesized or not) is judged by its words, recursively; a variable, a bind, a concatenation with a variable and any `DBMS_SQL` call close the connection without analysis. Invisible and forbidden: a nested `EXECUTE IMMEDIATE` that runs a variable inside a clean-looking literal.
 - Array binds are flat: an array element that is an array is rejected before any conversion (a self-referencing array is a `bind` error, not a crash).
 

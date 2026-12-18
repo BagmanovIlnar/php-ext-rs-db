@@ -81,8 +81,9 @@ must_true($db->getTransactionLevel() === 1, 'level unchanged by named savepoint'
 $db->rollBack();
 
 // ---- LOB streaming (bug.md §5.3): CLOB write with FOR UPDATE, chunked read ----
+// DDL runs outside the transaction: Oracle commits before and after DDL, so the extension refuses it inside one
+$db->prepare("BEGIN EXECUTE IMMEDIATE 'ALTER TABLE rsdb_smoke_lob ADD (ndoc NCLOB)'; EXCEPTION WHEN OTHERS THEN NULL; END;")->execute();
 $db->beginTransaction();
-$q = $db->prepare("BEGIN EXECUTE IMMEDIATE 'ALTER TABLE rsdb_smoke_lob ADD (ndoc NCLOB)'; EXCEPTION WHEN OTHERS THEN NULL; END;")->execute();
 $q = $db->prepare('INSERT INTO rsdb_smoke_lob (id, doc, data, ndoc) VALUES (:id, EMPTY_CLOB(), EMPTY_BLOB(), EMPTY_CLOB())');
 $q->bindValue('id', 7);
 must_true($q->execute(), $q->getErrorMessage() ?? 'insert empty lob');
@@ -122,8 +123,29 @@ $nclob->seek(6);
 $ncTail = $nclob->read(10);
 $nclob->seek(0);
 $ncAll = $nclob->readAll();
+// small reads on multibyte text: $length is a byte budget answered in whole UTF-8 characters
+// (positions are characters, UTF-16 units); a $length shorter than the next character returns that
+// one character, and only the characters returned advance the position (read(1) used to swallow
+// the whole LOB and the next read() hit the end)
+$nclob->seek(0);
+$r1 = $nclob->read(1);
+$r3 = $nclob->read(3);
+$r10 = $nclob->read(10);
+$rest = $nclob->read(10);
 $nclob->close();
 must_true($nclob instanceof RsDataBaseLob && $ncTail === '🙂' && $ncAll === 'Привет🙂', 'NCLOB read at a character offset returns UTF-8: tail=' . bin2hex((string) $ncTail));
+must_true($r1 === 'П' && $r3 === 'р' && $r10 === 'ивет' && $rest === '🙂', 'read(1)/read(3)/read(10) on 2- and 4-byte characters: whole characters only, the position follows what was returned: ' . bin2hex($r1 . $r3 . $r10) . ' ' . bin2hex((string) $rest));
+// a big budget from the third character reads through the 4-byte one, then the end
+$nclob = $db->prepare('SELECT ndoc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('ndoc');
+$nclob->seek(2);
+$tail = $nclob->read(100);
+must_true($tail === 'ивет🙂' && $nclob->read(100) === null, 'read(100) from the third character reads through the 4-byte one: ' . bin2hex((string) $tail));
+$nclob->close();
+$nclob = $db->prepare('SELECT ndoc FROM rsdb_smoke_lob WHERE id = :id FOR UPDATE')->bindValue('id', 7)->fetchLobStream('ndoc');
+$nclob->seek(6);
+$emoji = $nclob->read(1);
+must_true($emoji === '🙂', 'read(1) on a 4-byte character (2 units) returns the whole character: ' . bin2hex((string) $emoji));
+$nclob->close();
 $db->commit();
 $q = $db->prepare('SELECT length(doc) AS n, DBMS_LOB.getlength(data) AS m FROM rsdb_smoke_lob WHERE id = :id');
 $q->bindValue('id', 7);
@@ -212,7 +234,7 @@ foreach (["BEGIN INSERT INTO rsdb_smoke_lob (id, doc) VALUES (9, 'x'); COMMIT /*
 }
 $db->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 9')->execute();
 
-// ---- transaction control belongs to the extension: every raw form is refused at prepare(); in blocks only ROLLBACK TO survives ----
+// ---- transaction control belongs to the extension: every raw form is refused at prepare() ----
 $level0 = $db->getTransactionLevel();
 $db->beginTransaction();
 $db->savePoint('sp_a');
@@ -393,6 +415,23 @@ $st->bindValue('id', 1);
 must_true(!$st->execute() && $st->getErrorInfo()['kind'] === 'transaction' && $st->getErrorInfo()['code'] === 'ORA-01456', 'access_mode=ro: ' . var_export($st->getErrorInfo(), true));
 $ro->rollBack();
 $ro->close();
+
+// ---- connect_timeout_ms / keepalive_s travel as Easy Connect Plus parameters (Oracle Client 19c+):
+// the client must accept the connect string, and a 1 s connect timeout to a black hole
+// (TEST-NET-1, never routed) must return in seconds instead of the OS default
+$ecp = RsDataBaseConnect::getNewInstance($dsn . '?connect_timeout_ms=5000&keepalive_s=30', true);
+$ecpQ = $ecp->prepare('SELECT 1 AS x FROM dual');
+must_true($ecpQ->execute() && (int) $ecpQ->fetchRow()['X'] === 1, 'connect_timeout_ms / keepalive_s connect: ' . ($ecpQ->getErrorMessage() ?? ''));
+$ecp->close();
+$t0 = microtime(true);
+try {
+    RsDataBaseConnect::getNewInstance(preg_replace('/@[^\/]+\//', '@192.0.2.1:1521/', $dsn) . '?connect_timeout_ms=1000', false);
+    $blackHole = 'connected?!';
+} catch (RsDataBaseConnectionException $e) {
+    $blackHole = $e->getMessage();
+}
+$elapsed = microtime(true) - $t0;
+must_true($elapsed < 15 && str_contains(strtolower($blackHole), 'timeout'), sprintf('connect_timeout_ms=1000 to a black hole: %.1f s, %s', $elapsed, $blackHole));
 
 // ---- classified errors (bug.md §12C) ----
 $bad = $db->prepare('SELECT * FROM rsdb_no_such_table_xyz');
@@ -623,13 +662,13 @@ foreach (["BEGIN DBMS_MONITOR.CLIENT_ID_TRACE_ENABLE(client_id => 'shared-app', 
     }
     must_true($refused, "refused: $sql");
 }
-// the internal savepoint prefix is reserved in SQL too (a same-named SAVEPOINT moves the point)
+// savepoint management inside a block is refused for every name, the internal prefix included
 foreach (['BEGIN SAVEPOINT RSDB_1_2; END;', 'BEGIN ROLLBACK TO SAVEPOINT rsdb_1_2; END;', 'BEGIN SAVEPOINT "RSDB_1_2"; END;'] as $sql) {
     $refused = false;
     try {
         $tx->prepare($sql);
     } catch (RsDataBaseException $e) {
-        $refused = str_contains($e->getMessage(), "internal prefix 'RSDB_'");
+        $refused = str_contains($e->getMessage(), 'savepoint management');
     }
     must_true($refused, "refused: $sql");
 }
@@ -710,6 +749,125 @@ try {
 $p->close();
 $after = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
 must_true($after === $before + 1, 'session state through a quoted package closes the connection: ' . var_export([$before, $after], true));
+
+// ---- DDL inside a transaction is refused: Oracle commits before and after every DDL ----
+$tx = RsDataBaseConnect::getNewInstance($dsn, true);
+$tx->beginTransaction();
+foreach ([
+    'CREATE TABLE rsdb_ddl_probe(id NUMBER)',
+    'TRUNCATE TABLE rsdb_ddl_probe',
+    'ALTER TABLE rsdb_ddl_probe ADD (x NUMBER)',
+    "BEGIN EXECUTE IMMEDIATE 'TRUNCATE TABLE rsdb_ddl_probe'; END;",
+    "BEGIN DBMS_UTILITY.EXECUTE_DDL_STATEMENT('CREATE TABLE rsdb_ddl_probe(id NUMBER)'); END;",
+    'BEGIN EXECUTE IMMEDIATE v_sql; END;',
+    'DECLARE c INTEGER; BEGIN c := DBMS_SQL.OPEN_CURSOR; END;',
+] as $sql) {
+    // a block is judged at prepare() (exception), a plain statement at execute() (false + message)
+    $refused = 'not refused';
+    try {
+        $st = $tx->prepare($sql);
+        $refused = $st->execute() === false && str_contains((string) $st->getErrorMessage(), 'commit the transaction') ? 'ok' : 'executed: ' . (string) $st->getErrorMessage();
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'commit the transaction') ? 'ok' : $e->getMessage();
+    }
+    must_true($refused === 'ok', 'refused inside the transaction: ' . str_replace("\n", ' ', $sql) . ' -> ' . $refused);
+}
+must_true($tx->getTransactionLevel() === 1, 'the level stays 1 after the refusals');
+$tx->rollBack();
+// outside a transaction DDL runs as usual
+must_true($tx->prepare('CREATE TABLE rsdb_ddl_probe(id NUMBER)')->execute(), 'DDL outside a transaction');
+must_true($tx->prepare('DROP TABLE rsdb_ddl_probe')->execute(), 'DROP outside a transaction');
+must_true($tx->getTransactionLevel() === 0, 'level 0 after DDL');
+// savepoint management inside a block: refused for user names too (the stack would diverge)
+foreach (['BEGIN ROLLBACK TO SAVEPOINT before; END;', 'BEGIN SAVEPOINT inside_blk; END;'] as $sql) {
+    $refused = false;
+    try {
+        $tx->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = str_contains($e->getMessage(), 'savepoint management');
+    }
+    must_true($refused, 'refused: ' . $sql);
+}
+// Oracle folds savepoint names: foo and FOO are one savepoint on the server and in the bookkeeping
+$tx->beginTransaction();
+$tx->savepoint('foo');
+$tx->beginTransaction();
+$tx->rollBackTo('FOO');
+must_true($tx->getTransactionLevel() === 1, 'rollBackTo(FOO) rolled back to savepoint(foo) and dropped level 2');
+$tx->rollBack();
+$tx->close();
+// an unknown savepoint name is refused by the bookkeeping before the server (ORA-01086 there)
+$tx = RsDataBaseConnect::getNewInstance($dsn, true);
+$tx->beginTransaction();
+$tx->savepoint('known');
+foreach (['releaseSavepoint', 'rollBackTo'] as $m) {
+    $failed = false;
+    try {
+        $tx->$m('nope');
+    } catch (RsDataBaseException $e) {
+        $failed = str_contains($e->getMessage(), 'does not exist');
+    }
+    must_true($failed, "$m of an unknown savepoint is refused by name");
+}
+$tx->rollBack();
+$tx->close();
+// DBMS_LOCK.ALLOCATE_UNIQUE commits: refused at prepare()
+$alloc = false;
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+try {
+    $p->prepare("BEGIN DBMS_LOCK.ALLOCATE_UNIQUE('rsdb_probe', 'rsdb probe lock'); END;");
+} catch (RsDataBaseException $e) {
+    $alloc = str_contains($e->getMessage(), 'ALLOCATE_UNIQUE');
+}
+must_true($alloc, 'DBMS_LOCK.ALLOCATE_UNIQUE is refused');
+$p->close();
+
+// ---- round 18: labels, N'…' and DBMS_STANDARD are COMMIT spellings too ----
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+foreach (['BEGIN <<lbl>> COMMIT; END;', "BEGIN EXECUTE IMMEDIATE N'COMMIT'; END;", 'BEGIN DBMS_STANDARD.COMMIT; END;', 'BEGIN <<x>> ROLLBACK WORK TO SAVEPOINT s; END;'] as $sql) {
+    $refused = false;
+    try {
+        $p->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = true;
+    }
+    must_true($refused, "refused at prepare(): $sql");
+}
+// OUT without a type from a NULL start: a full-sized buffer
+$out = null;
+$o = $p->prepare('BEGIN :o := 12345; END;')->bind('o', $out);
+must_true($o->execute() && $out === '12345', 'OUT without a type writes more than one character: ' . var_export($out, true));
+
+// ---- a stored procedure commits behind the bookkeeping: the server-side watch reports it and discards the transaction ----
+$p->rollBack(); // the block above left an implicit transaction open: DDL is refused inside one
+$ddl = $p->prepare('CREATE OR REPLACE PROCEDURE rsdb_commit_probe IS BEGIN COMMIT; END;');
+must_true($ddl->execute(), 'the probe procedure is created: ' . ($ddl->getErrorMessage() ?? 'ok'));
+$p->beginTransaction();
+$p->prepare("INSERT INTO rsdb_smoke_lob (id, doc) VALUES (77, 'committed behind the bookkeeping')")->execute();
+$probe = $p->prepare('BEGIN rsdb_commit_probe; END;');
+$detected = !$probe->execute() && str_contains($probe->getErrorMessage(), 'behind the extension');
+must_true($detected, 'a block that commits through a procedure is reported: ' . ($probe->getErrorMessage() ?? 'no error'));
+must_true($p->getTransactionLevel() === 0, 'the transaction bookkeeping was discarded (level 0)');
+must_true($p->beginTransaction() && $p->getTransactionLevel() === 1, 'a new transaction starts cleanly');
+$p->prepare('DELETE FROM rsdb_smoke_lob WHERE id = 77')->execute();
+$p->commit(); // the probe committed the row: remove it for good
+$p->prepare('DROP PROCEDURE rsdb_commit_probe')->execute();
+$p->close();
+
+// ---- session-scoped global temporary table: rows do not leak into the next lease ----
+$gdsn = preg_replace('/\?.*/', '', $dsn) . '?call_timeout_ms=30000';
+$ga = RsDataBaseConnect::getNewInstance($gdsn, true);
+$ga->prepare('DROP TABLE rsdb_gtt_leak')->execute();
+$ga->prepare('CREATE GLOBAL TEMPORARY TABLE rsdb_gtt_leak (v VARCHAR2(20)) ON COMMIT PRESERVE ROWS')->execute();
+$ga->beginTransaction();
+$ga->prepare("INSERT INTO rsdb_gtt_leak VALUES ('lease one')")->execute();
+$ga->commit();
+$ga->close(); // persistent: the reset deletes the session's temporary-table rows
+$gb = RsDataBaseConnect::getNewInstance($gdsn, true);
+$cnt = $gb->prepare('SELECT COUNT(*) AS n FROM rsdb_gtt_leak');
+must_true($cnt->execute() && (int) $cnt->fetchRow()['N'] === 0, 'rows of a session temporary table are gone at the next lease');
+$gb->prepare('DROP TABLE rsdb_gtt_leak')->execute();
+$gb->close();
 
 fwrite(STDOUT, "smoke_oracle OK\n");
 exit(0);

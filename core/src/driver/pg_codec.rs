@@ -326,6 +326,9 @@ fn decode_scalar(col: &str, ty: &Type, raw: &[u8]) -> Result<DbValue, Error> {
         } else {
             Ok(DbValue::String(format!("{addr}/{bits}")))
         }
+    } else if *t == Type::VOID {
+        // `SELECT pg_sleep(0)`, a void-returning function: an empty value, not an error.
+        Ok(DbValue::Null)
     } else if t.name() == "citext" {
         // Extension type with a cluster-specific OID: text on the wire.
         Ok(DbValue::String(utf8(col, t, raw)?))
@@ -587,6 +590,14 @@ mod tests {
             BindValue::Integer(3),
         ]);
         assert_eq!(s, "{\"a\\\"b\",NULL,3}");
+    }
+
+    #[test]
+    fn void_is_null() {
+        assert!(matches!(
+            decode_cell("pg_sleep", &Type::VOID, &[]).unwrap(),
+            DbValue::Null
+        ));
     }
 
     #[test]

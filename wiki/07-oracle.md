@@ -62,6 +62,20 @@ var_dump($msg, $len);                                                  // 'ДО�
   или `setSize()`.
 - Если блок записывает в OUT-строку больше, чем буфер, — `ORA-06502` (`kind = sql`, текст «character string buffer too small»).
 - OUT-числу с `null` расширение ставит заглушку `0`, блок перезапишет её.
+- OUT без типа (`bind('o', $out)`) с начальным `null` — тот же буфер, 4000 байт или `setSize()`: результат приходит строкой.
+- OUT-значение присваивается ссылке как обычное `=`: ссылка на типизированное свойство или параметр
+  (`public int $v`, `function f(int &$x)`) приводится к типу или бросает `TypeError`, а не получает
+  строку в `int`.
+- Пока транзакция открыта, блок выполняется внутри обёртки, сравнивающей `DBMS_TRANSACTION.LOCAL_TRANSACTION_ID`
+  до и после: `COMMIT` / `ROLLBACK` в теле хранимой процедуры, в динамическом SQL из переменной, после метки
+  `<<l>>` — то, чего лексер в тексте не видит — даёт `ORA-20099 … committed or rolled back the transaction behind
+  the extension`; открытая транзакция отбрасывается (`getTransactionLevel() === 0`), далее `beginTransaction()`.
+  Зафиксированное сервером остаётся зафиксированным, но `commit()` / `rollBack()` / `rollBackTo()` больше не
+  претендуют на стек savepoint, которого нет. Без лишнего round-trip.
+- `CREATE TRIGGER … :NEW.x` и любой DDL: `:name` в DDL — не бинд (OCI отдаёт текст компилятору PL/SQL).
+- `N'…'` — национальный литерал, строка (в `EXECUTE IMMEDIATE N'COMMIT'` — тот же отказ, что и с `'COMMIT'`);
+  `DBMS_STANDARD.COMMIT` / `ROLLBACK_NR` / `ROLLBACK_SV` / `SAVEPOINT` / `COMMIT_CM` отклоняются как
+  `DBMS_TRANSACTION.*`.
 
 ## RETURNING INTO
 
@@ -150,16 +164,17 @@ $q->bindValue('from_id', 1)->bindValue('is_active', 1)->bindValue('lim', 10);
 - Ошибка оператора откатывает только этот оператор — транзакцию можно продолжать (как `statement_rollback`
   в PostgreSQL).
 - Обычный `SELECT` не открывает транзакцию Oracle: после него `execute(true)` допустим на уровне 0 (нет ничего,
-  что нельзя потерять). DDL внутри `transaction()` фиксирует транзакцию неявно — колбэк не отменит DML до DDL.
+  что нельзя потерять). DDL **внутри транзакции** (вложенной `beginTransaction()` или неявной после DML) отклоняется при выполнении: Oracle делает COMMIT до и после каждого DDL, и `rollBack()` не отменил бы DML до DDL. Вне транзакции DDL выполняется, после него соединение знает, что транзакции нет.
 - `session_reset=1` (RESET_PACKAGE) сбрасывает состояние PL/SQL-пакетов и очищает `DBMS_APPLICATION_INFO` (MODULE / ACTION / CLIENT_INFO), но не `ALTER SESSION`, NLS,
-  `CURRENT_SCHEMA`, роли. Поэтому соединение, на котором приложение выполнило `ALTER SESSION …`, `SET ROLE …`,
-  `SET CONSTRAINT …` (в том числе внутри блока — `EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`),
-  не переиспользуется:
+  `CURRENT_SCHEMA`, роли. Поэтому соединение, на котором приложение выполнило `ALTER SESSION …`, `SET ROLE …`
+  (в том числе внутри блока — `EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`),
+  не переиспользуется. `SET CONSTRAINT …` действует только до конца транзакции и ничего не помечает;
+  в PostgreSQL `SET ROLE` отменяется сбросом — соединение остаётся в пуле:
   1. внутри запроса оператор работает как обычно, соединение помечается и доживает до конца запроса;
   2. при `close()` / конце запроса — `ROLLBACK`, затем соединение **физически закрывается** вместо возврата в пул.
   Команды распознаются по словам вне комментариев, строковых литералов и quoted identifiers — блок
   `v := 'ALTER SESSION'` просто присваивает значение и соединение переиспользуется. Динамический SQL:
-  `EXECUTE IMMEDIATE` анализируется по словам, только если оператор — **один строковый литерал**; переменная,
+  `EXECUTE IMMEDIATE` анализируется по словам, только если оператор — **один строковый литерал**; переменная, То же внутри транзакции с `EXECUTE IMMEDIATE <переменная>` и `DBMS_SQL`: они могут выполнить `COMMIT` или DDL, поэтому отклоняются (`DBMS_UTILITY.EXECUTE_DDL_STATEMENT` анализируется и отклоняется так же, как `DBMS_SESSION.EXECUTE_DDL_STATEMENT`; `DBMS_LOCK.ALLOCATE_UNIQUE` отклоняется всегда — фиксирует транзакцию).
   bind, скобки, конкатенация (`'ALTER ' || 'SESSION …'`) и любой `DBMS_SQL` закрывают соединение без анализа.
   Невидимо и запрещено контрактом: вложенный `EXECUTE IMMEDIATE`, выполняющий переменную внутри «чистого» литерала.
      (`getPoolStats()['dirty_sessions_closed']`);

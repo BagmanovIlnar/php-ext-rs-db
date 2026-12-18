@@ -545,7 +545,7 @@ final class RsDataBasePrepare
     /**
      * Execute with current binds.
      *
-     * @param bool $reconnect Reconnect when the connection is gone (also one already marked broken); only when no transaction is active
+     * @param bool $reconnect Reconnect when the connection is gone (also one already marked broken); only when no transaction is active. Also runs a statement prepared before the connection was replaced (rollBack() after a loss), where a plain execute() refuses
      * @return bool `true` on success, `false` on driver error
      * @throws RsDataBaseException
      * @throws RsDataBaseConnectionException
@@ -806,7 +806,7 @@ final class RsDataBaseCursor
  */
 final class RsDataBaseLob
 {
-    /** Read up to $length bytes at the current position (CLOB: UTF-8 bytes); null at end. */
+    /** Read up to $length bytes at the current position (CLOB: UTF-8 bytes, whole characters — a $length shorter than the next character returns that one character); null at end. */
     public function read(int $length = 65536): ?string
     {
     }
@@ -831,7 +831,7 @@ final class RsDataBaseLob
     }
 
     /** Current size in bytes (characters for CLOB); `null` when the connection is gone. */
-    public function getSize(): ?int
+    public function getSize(): int
     {
     }
 

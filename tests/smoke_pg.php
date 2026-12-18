@@ -122,7 +122,7 @@ must_true($arr->execute(), $arr->getErrorMessage() ?? 'collection failed');
 $arow = $arr->fetchRow();
 must_true(is_array($arow), 'collection fetchRow');
 $ids = $arow['IDS'] ?? $arow['ids'] ?? null;
-must_true(is_array($ids) && count($ids) === 3, 'collection result');
+must_true($ids === [10, 20, 30], 'collection result is a 0-based PHP list: ' . var_export($ids, true));
 
 // PG has no TDO: COLLECTION without one is a plain array too
 $arr = $db->prepare('SELECT :ids::bigint[] AS ids');
@@ -293,18 +293,22 @@ $db->beginTransaction(); // must target a fresh savepoint, not the vanished one
 $db->commit();
 must_true($db->getTransactionLevel() === $lvl, 'level after a nested commit following the release');
 
-// ---- execute(reconnect: true) recovers a connection the server killed (level 0) ----
+// ---- a connection the server killed at level 0 ----
+// The killing statement is a plain SELECT with nothing open: it is retried once on a fresh
+// connection (where it kills again — so the break ends up known). A statement prepared before
+// the break is stale; prepare() / execute(true) heal a known-broken connection outside a transaction.
 $r = RsDataBaseConnect::getNewInstance($dsn, true);
 $q = $r->prepare('SELECT 1 AS one');
 $lost = false;
 try { $r->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { $lost = true; }
 must_true($lost && !empty($r->getErrorInfo()['connection_lost']), 'server-closed session reported as lost: ' . var_export($r->getErrorInfo(), true));
-$refused = false;
-try { $q->execute(); } catch (RsDataBaseConnectionException $e) { $refused = str_contains($e->getMessage(), 'broken'); }
-must_true($refused, 'broken connection refuses execute() without reconnect');
-$ok = false;
-try { $ok = $q->execute(true); } catch (Throwable $e) { }
-must_true($ok === true && (int) $q->fetchRow()['ONE'] === 1, 'execute(true) reconnects a broken connection: ' . ($q->getErrorMessage() ?? 'ok'));
+$msg = 'no exception';
+try { $q->execute(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true(str_contains($msg, 'no longer valid'), 'a statement prepared before the break is stale: ' . $msg);
+$msg = 'no exception';
+try { $ok = $r->prepare('SELECT 1 AS one')->execute(); } catch (RsDataBaseException $e) { $ok = false; $msg = $e->getMessage(); }
+must_true($ok === true && q1($r, 'SELECT 1 AS one') === 1, 'prepare() heals a known-broken connection outside a transaction: ' . $msg);
+must_true($r->getTransactionLevel() === 0 && empty($r->getErrorInfo()['connection_lost']), 'the healed connection is a normal one: ' . var_export($r->getErrorInfo(), true));
 $r->close();
 
 // ---- lost inside a transaction: prepare() refuses at once, execute(true) does not reconnect under an open transaction, rollBack() + beginTransaction() do ----
@@ -318,12 +322,21 @@ must_true(str_contains($msg, 'broken'), 'prepare() on a lost connection refuses 
 $msg = 'no exception';
 try { $q->execute(true); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
 must_true(str_contains($msg, 'broken') && $r->getTransactionLevel() === 1, 'execute(true) does not reconnect under an open transaction, the level is kept: ' . $msg . ' level=' . $r->getTransactionLevel());
+$reconnects = RsDataBaseConnect::getPoolStats()['reconnects'];
 $msg = 'no exception';
-try { $r->rollBack(); $r->beginTransaction(); $fresh = $r->prepare('SELECT 1 AS one')->execute(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
-must_true($msg === 'no exception' && $fresh === true && $r->getTransactionLevel() === 1, 'rollBack() then beginTransaction() recover the connection: ' . $msg . ' level=' . $r->getTransactionLevel());
+try { $r->rollBack(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true($msg === 'no exception' && $r->getTransactionLevel() === 0, 'rollBack() recovers the connection: ' . $msg . ' level=' . $r->getTransactionLevel());
+must_true(RsDataBaseConnect::getPoolStats()['reconnects'] === $reconnects + 1, 'the recovery is counted as a reconnect: ' . var_export(RsDataBaseConnect::getPoolStats()['reconnects'], true));
+// a plain execute() makes the user notice the replaced connection; execute(true) is the retry that runs the old statement
 $msg = 'no exception';
-try { $q->execute(true); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
-must_true(str_contains($msg, 'no longer valid'), 'a statement prepared before the recovery refuses: ' . $msg);
+try { $q->execute(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true(str_contains($msg, 'no longer valid'), 'a statement prepared before the recovery refuses a plain execute(): ' . $msg);
+$msg = 'no exception'; $again = false;
+try { $again = $q->execute(true); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true($msg === 'no exception' && $again === true, 'execute(true) runs a statement prepared before the recovery on the replaced connection: ' . $msg);
+$msg = 'no exception';
+try { $r->beginTransaction(); $fresh = $r->prepare('SELECT 1 AS one')->execute(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true($msg === 'no exception' && $fresh === true && $r->getTransactionLevel() === 1, 'beginTransaction() works after the recovery: ' . $msg . ' level=' . $r->getTransactionLevel());
 $r->rollBack();
 $r->close();
 
@@ -346,28 +359,35 @@ $p1 = RsDataBaseConnect::getNewInstance($dsn, true);
 $full = false;
 try { RsDataBaseConnect::getNewInstance($dsn, true); } catch (RsDataBasePoolExhaustedException $e) { $full = true; }
 must_true($full, 'a full pool refuses a third connection');
-$one = $p1->prepare('SELECT 1 AS one');
 try { $p1->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
+// the retry already replaced the lease in place (the discarded slot is the only one free);
+// prepare() heals the known-broken one the same way while the pool is full
+$one = $p1->prepare('SELECT 1 AS one');
 must_true($one->execute(true) && (int) $one->fetchRow()['ONE'] === 1, 'the broken lease is replaced while the pool is full: ' . ($p1->getErrorMessage() ?? 'ok'));
 $p1->close();
 
-// ---- the server ends an idle session: 25P03 idle-in-transaction (the normal state between statements here) and 57P05 idle after commit() ----
+// ---- the server ends an idle session: 25P03 idle-in-transaction (the normal state between statements
+// here) and 57P05 idle after commit(). A plain first SELECT recovers on its own; inside a transaction,
+// or for a stream, nothing is retried and the code is reported; prepare() heals a known-broken connection ----
 $i = RsDataBaseConnect::getNewInstance($dsn, false); // not pooled: DISCARD ALL would reset the settings
 $i->prepare("SET idle_in_transaction_session_timeout = '1s'")->execute();
+$i->beginTransaction();
 usleep(1500000);
 $q = $i->prepare('SELECT 1 AS one');
 $msg = 'no exception';
 try { $q->execute(); } catch (RsDataBaseConnectionException $e) { $msg = $e->getMessage(); }
-must_true(($i->getErrorInfo()['code'] ?? '') === '25P03', "idle_in_transaction_session_timeout → 25P03 connection_lost: $msg " . var_export($i->getErrorInfo(), true));
-must_true($q->execute(true) && (int) $q->fetchRow()['ONE'] === 1, 'reconnected after 25P03');
+must_true(($i->getErrorInfo()['code'] ?? '') === '25P03' && $i->getTransactionLevel() === 1, "idle_in_transaction_session_timeout → 25P03 connection_lost, not retried inside a transaction: $msg " . var_export($i->getErrorInfo(), true));
+$msg = 'no exception';
+try { $i->rollBack(); } catch (RsDataBaseException $e) { $msg = $e->getMessage(); }
+must_true($i->getTransactionLevel() === 0 && q1($i, 'SELECT 1 AS one') === 1, 'rollBack() recovers, prepare() heals: ' . $msg);
 $i->prepare("SET idle_session_timeout = '1s'")->execute(); // PG >= 14
 $i->commit(); // idle outside a transaction
-$q = $i->prepare('SELECT 1 AS one'); // prepared before the loss: prepare() refuses a broken connection
 usleep(1500000);
+$q = $i->prepare('SELECT 1 AS one');
 $msg = 'no exception';
-try { $i->prepare('SELECT 1 AS one')->execute(); } catch (RsDataBaseConnectionException $e) { $msg = $e->getMessage(); }
-must_true(($i->getErrorInfo()['code'] ?? '') === '57P05', "idle_session_timeout → 57P05 connection_lost: $msg " . var_export($i->getErrorInfo(), true));
-must_true($q->execute(true) && (int) $q->fetchRow()['ONE'] === 1, 'reconnected after 57P05');
+try { $q->executeStreaming(1); } catch (RsDataBaseConnectionException $e) { $msg = $e->getMessage(); }
+must_true(($i->getErrorInfo()['code'] ?? '') === '57P05', "idle_session_timeout → 57P05 connection_lost, a stream is not retried: $msg " . var_export($i->getErrorInfo(), true));
+must_true($i->prepare('SELECT 1 AS one')->execute() && q1($i, 'SELECT 1 AS one') === 1, 'prepare() heals the known-broken connection: ' . ($i->getErrorMessage() ?? 'ok'));
 $i->close();
 
 // ---- statement_rollback covers the streaming and LOB paths: an SQL error there must not abort the transaction ----
@@ -414,12 +434,12 @@ must_true($out === 'untouched' && $cur === null, 'OUT values untouched when FETC
 must_true($db->prepare('SELECT 1 AS x')->execute() && $db->getTransactionLevel() === $outer + 1, 'transaction usable after a failing FETCH ALL: ' . ($db->getErrorMessage() ?? 'ok'));
 $db->rollBack();
 
-// ---- ping() on a dead backend marks the connection lost; the next execute(true) replaces it ----
+// ---- ping() on a known-broken connection reports the loss; the next prepare() / execute(true) replaces it ----
 $j = RsDataBaseConnect::getNewInstance($dsn, false);
-$one = $j->prepare('SELECT 1 AS one'); // prepare() refuses a broken connection: prepare before the loss
 try { $j->prepare('SELECT pg_terminate_backend(pg_backend_pid())')->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
 usleep(300000);
 must_true($j->ping() === false && ($j->getErrorInfo()['connection_lost'] ?? false), 'ping() on a killed backend: ' . var_export($j->getErrorInfo(), true));
+$one = $j->prepare('SELECT 1 AS one');
 must_true($one->execute(true) && (int) $one->fetchRow()['ONE'] === 1, 'reconnected after ping()');
 $j->close();
 
@@ -427,7 +447,7 @@ $j->close();
 $t = RsDataBaseConnect::getNewInstance($dsn, true);
 $show = $t->prepare('SHOW statement_timeout');
 $before = $show->execute() ? $show->fetchRow()['STATEMENT_TIMEOUT'] : null;
-$t->close(); // released to the pool: SET statement_timeout=5000 ... DISCARD ALL ... RESET statement_timeout
+$t->close(); // released to the pool: SET statement_timeout=5000 ... session reset ... RESET statement_timeout
 $t = RsDataBaseConnect::getNewInstance($dsn, true);
 $show = $t->prepare('SHOW statement_timeout');
 $after = $show->execute() ? $show->fetchRow()['STATEMENT_TIMEOUT'] : null;
@@ -1018,17 +1038,230 @@ foreach (['ALTER SYSTEM SET rsdb_x = 1', '/* c */ ALTER SYSTEM CHECKPOINT', 'BEG
     }
     must_true($refused, "refused: $sql");
 }
-// a session-level advisory lock survives every reset, DISCARD drops the cached statements: not reused
+// a session-level advisory lock is released by the reset (pg_advisory_unlock_all): the connection
+// is reused, not closed; DISCARD drops the client library's cached statements: closed
 $before = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
 $p = RsDataBaseConnect::getNewInstance($dsn, true);
 $p->prepare('SELECT pg_advisory_lock(1234567) AS l')->execute();
 $p->close();
+$mid = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+$locks = q1($db, "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 1234567");
+must_true($mid === $before && $locks == 0, 'an advisory lock is released by the reset, the connection stays in the pool: ' . var_export([$before, $mid, $locks], true));
 $p = RsDataBaseConnect::getNewInstance($dsn, true);
 $p->prepare('DISCARD ALL')->execute();
 $p->close();
 $after = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
-$locks = q1($db, "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 1234567");
-must_true($after === $before + 2 && $locks == 0, 'advisory lock and DISCARD close the connection, the lock is gone: ' . var_export([$before, $after, $locks], true));
+must_true($after === $before + 1, 'DISCARD closes the connection: ' . var_export([$before, $after], true));
+
+// ---- an unknown savepoint name is refused before the server: the transaction stays usable ----
+$t = RsDataBaseConnect::getNewInstance($dsn, true);
+$t->beginTransaction();
+must_true($t->prepare("INSERT INTO smoke_stream (v) VALUES ('survives_unknown_savepoint')")->execute(), 'insert before the unknown savepoint');
+foreach (['releaseSavepoint', 'rollBackTo'] as $m) {
+    $failed = false;
+    try {
+        $t->$m('does_not_exist');
+    } catch (RsDataBaseException $e) {
+        $failed = str_contains($e->getMessage(), 'does not exist');
+    }
+    must_true($failed, "$m of an unknown savepoint is refused by name");
+}
+must_true($t->commit() !== null && $t->getTransactionLevel() === 0, 'commit() works: nothing reached the server, nothing aborted the transaction');
+$cnt = $t->prepare("SELECT COUNT(*) AS n FROM smoke_stream WHERE v = 'survives_unknown_savepoint'");
+$cnt->execute();
+must_true((int) $cnt->fetchRow()['N'] === 1, 'the row was committed');
+// savepoint names: PostgreSQL keeps 63 bytes of an identifier
+$tooLong = false;
+try {
+    $t->savepoint(str_repeat('a', 64));
+} catch (RsDataBaseException $e) {
+    $tooLong = str_contains($e->getMessage(), 'at most 63 characters');
+}
+must_true($tooLong, 'a 64-byte savepoint name is refused on PostgreSQL');
+$t->close();
+
+// ---- statement_rollback=off: a read error mid-stream aborts the transaction, commit() says so ----
+$off = RsDataBaseConnect::getNewInstance($dsn . (str_contains($dsn, '?') ? '&' : '?') . 'statement_rollback=off', true);
+$off->beginTransaction();
+$q = $off->prepare('SELECT 1 / (i - 3) AS v FROM generate_series(1, 5) AS i');
+must_true($q->executeStreaming(1), $q->getErrorMessage() ?? 'executeStreaming');
+$failed = false;
+try {
+    while ($q->fetchRow() !== null) {
+    }
+} catch (RsDataBaseException $e) {
+    $failed = true;
+}
+must_true($failed, 'division by zero surfaces from fetchRow()');
+must_true($q->getErrorCode() !== null && $q->getErrorMessage() !== null, 'the statement reports the read error');
+$refused = false;
+try {
+    $off->commit();
+} catch (RsDataBaseException $e) {
+    $refused = str_contains($e->getMessage(), 'failed state');
+}
+must_true($refused, 'commit() after a failed read is refused (statement_rollback=off)');
+$off->rollBack();
+$off->close();
+
+// ---- standard_conforming_strings is pinned: the lexer and the server read literals alike ----
+must_true(q1($db, "SELECT current_setting('standard_conforming_strings')") === 'on', 'standard_conforming_strings pinned on');
+$scsRefused = false;
+try {
+    $db->prepare("SET standard_conforming_strings = off")->execute();
+} catch (RsDataBaseException $e) {
+    $scsRefused = true;
+}
+must_true($scsRefused, 'SET standard_conforming_strings is refused');
+$lit = $db->prepare("SELECT 'a\\' AS s, :id AS i");
+$lit->bindValue('id', 7, -1, RsDataBasePrepare::INTEGER);
+must_true($lit->execute() && (int) $lit->fetchRow()['I'] === 7, 'a bind after a literal with a backslash');
+
+// ---- session_reset=1 keeps the client library's type-lookup statements: a new enum still decodes after the reset ----
+$edsn = preg_replace('/\?.*/', '', $dsn) . '?application_name=rsdb_enum_reset';
+$a = RsDataBaseConnect::getNewInstance($edsn, true);
+$a->prepare('DROP TYPE IF EXISTS smoke_mood_a')->execute();
+$a->prepare('DROP TYPE IF EXISTS smoke_mood_b')->execute();
+$a->prepare("CREATE TYPE smoke_mood_a AS ENUM ('sad','ok','happy')")->execute();
+must_true(q1($a, "SELECT 'ok'::smoke_mood_a") === 'ok', 'enum before the reset');
+$a->close(); // the slot's session reset (mode 1)
+$b = RsDataBaseConnect::getNewInstance($edsn, true);
+$b->prepare("CREATE TYPE smoke_mood_b AS ENUM ('sad','ok','happy')")->execute();
+$enum = q1($b, "SELECT 'sad'::smoke_mood_b");
+must_true($enum === 'sad', 'a new enum after the reset (DEALLOCATE ALL broke the client type statement): ' . var_export([$enum, $b->getErrorMessage()], true));
+$b->prepare('DROP TYPE smoke_mood_a')->execute();
+$b->prepare('DROP TYPE smoke_mood_b')->execute();
+$b->close();
+
+// ---- session state policy: SET ROLE is undone by the reset (connection kept), user PREPARE is not (closed) ----
+$before = RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'];
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+$p->prepare('SET ROLE "' . q1($p, 'SELECT current_user') . '"')->execute(); // the session's own role: always allowed
+$p->close();
+must_true(RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'] === $before, 'SET ROLE keeps the connection in the pool');
+$p = RsDataBaseConnect::getNewInstance($dsn, true);
+$p->prepare('PREPARE rsdb_p1 AS SELECT 1')->execute();
+$p->close();
+must_true(RsDataBaseConnect::getPoolStats()['dirty_sessions_closed'] === $before + 1, 'user PREPARE closes the connection at release');
+foreach (['PREPARE TRANSACTION \'x\'', 'COMMIT PREPARED \'x\'', 'ROLLBACK PREPARED \'x\''] as $sql) {
+    $refused = false;
+    try {
+        $db->prepare($sql);
+    } catch (RsDataBaseException $e) {
+        $refused = true;
+    }
+    must_true($refused, "refused at prepare(): $sql");
+}
+
+// ---- SQL DECLARE … CURSOR is not a PL/pgSQL block; void is NULL; CRLF inside a literal is data ----
+$db->beginTransaction();
+must_true($db->prepare('DECLARE rsdb_c CURSOR FOR SELECT 1 AS x')->execute(), 'DECLARE CURSOR executes as SQL: ' . ($db->getErrorMessage() ?? ''));
+$fetch = $db->prepare('FETCH 1 FROM rsdb_c');
+must_true($fetch->execute() && (int) $fetch->fetchRow()['X'] === 1, 'FETCH from the cursor');
+$db->prepare('CLOSE rsdb_c')->execute();
+$db->rollBack();
+$void = $db->prepare('SELECT pg_sleep(0) AS v, (pg_sleep(0) IS NULL) AS is_null');
+$voidRow = $void->execute() ? $void->fetchRow() : null;
+must_true($voidRow !== null && $voidRow['V'] === null && $voidRow['IS_NULL'] === false, 'void function result comes as NULL (the server value is a void, not NULL): ' . var_export($voidRow, true) . ($void->getErrorMessage() ?? ''));
+must_true(q1($db, "SELECT 'a\r\nb' AS s") === "a\r\nb", 'CRLF inside a literal reaches the server as written');
+$bad = 'bound';
+try {
+    $db->prepare('SELECT :f AS f')->bindValue('f', 'abc', -1, RsDataBasePrepare::FLOAT)->execute();
+} catch (RsDataBaseException $e) {
+    $bad = $e->getMessage();
+}
+must_true(str_contains($bad, 'cannot be converted to float'), "'abc' as FLOAT is refused, not bound as 0: $bad");
+$f = $db->prepare('SELECT :f AS f');
+$f->bindValue('f', '1.5', -1, RsDataBasePrepare::FLOAT);
+must_true($f->execute() && (float) $f->fetchRow()['F'] === 1.5, "'1.5' as FLOAT");
+
+// ---- access_mode=ro is the transaction's own mode: no session default opens a write ----
+$ro = RsDataBaseConnect::getNewInstance($dsn . (str_contains($dsn, '?') ? '&' : '?') . 'access_mode=ro', false);
+$ro->prepare('SET default_transaction_read_only = off')->execute();
+$ro->commit();
+$roIns = $ro->prepare("INSERT INTO smoke_stream (v) VALUES ('ro leak')");
+$roOk = $roIns->execute();
+$roErr = $roOk ? 'written' : $roIns->getErrorMessage();
+must_true(!$roOk && str_contains($roErr, 'read-only'), 'access_mode=ro: INSERT is refused after SET default_transaction_read_only = off: ' . $roErr);
+$ro->rollBack();
+$ro->close();
+// libpq semantics: connect_timeout_ms=0 is no timeout, keepalive_s=0 is keepalives off
+$z = RsDataBaseConnect::getNewInstance($dsn . (str_contains($dsn, '?') ? '&' : '?') . 'connect_timeout_ms=0&keepalive_s=0', false);
+must_true((int) q1($z, 'SELECT 1') === 1, 'connect_timeout_ms=0 and keepalive_s=0 connect');
+$z->close();
+$z->close();
+
+// ---- ARRAY[…] constructor binds; binary strings need the BLOB type; savepoint names start with a letter ----
+$arr2 = $db->prepare('SELECT (ARRAY[:a, :b])::text AS v')->bindValue('a', 1)->bindValue('b', 2);
+must_true($arr2->execute() && $arr2->fetchRow()['V'] === '{1,2}', 'ARRAY[:a, :b] binds: ' . ($arr2->getErrorMessage() ?? ''));
+// inside ARRAY[…] the server infers a bare parameter as text: cast it (parameters are
+// always prepared untyped — the extension relies on the server's inference)
+$any = $db->prepare('SELECT 5 AS n WHERE 2 = ANY(ARRAY[:id::int])')->bindValue('id', 2);
+must_true($any->execute() && (int) $any->fetchRow()['N'] === 5, 'ANY(ARRAY[:id]) binds: ' . ($any->getErrorMessage() ?? ''));
+$bin = 'bound';
+try {
+    $db->prepare('SELECT :b AS b')->bindValue('b', "\xff\xfe")->execute();
+} catch (RsDataBaseException $e) {
+    $bin = $e->getMessage();
+}
+must_true(str_contains($bin, 'BLOB'), 'a non-UTF-8 string without a type is refused (BLOB type), not sent as text: ' . bin2hex($bin));
+$db->beginTransaction();
+$bad = false;
+try {
+    $db->savepoint('1abc');
+} catch (RsDataBaseException $e) {
+    $bad = str_contains($e->getMessage(), '[A-Za-z]');
+}
+must_true($bad, "savepoint('1abc') is refused: a letter first");
+$db->rollBack();
+
+// ---- a persistent connection that died in idle: a first SELECT recovers on its own ----
+$ddsn = preg_replace('/\?.*/', '', $dsn) . '?application_name=rsdb_dead';
+$d1 = RsDataBaseConnect::getNewInstance($ddsn, true);
+$d1->close(); // idle in the pool
+$killer = RsDataBaseConnect::getNewInstance($dsn, false);
+q1($killer, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'rsdb_dead' AND pid <> pg_backend_pid()");
+$killer->close();
+// a lost connection keeps its code on the statement (it used to turn into a
+// connection-less "connection" error), and a refused connect carries the
+// server's text and SQLSTATE
+$k = RsDataBaseConnect::getNewInstance($ddsn, false);
+$kill = $k->prepare('SELECT pg_terminate_backend(pg_backend_pid()) AS killed');
+$killed = false;
+try { $killed = (bool) $kill->execute(); } catch (RsDataBaseConnectionException $e) { /* the backend is gone */ }
+must_true(!$killed && $kill->getErrorCode() === '57P01', 'a lost connection keeps its SQLSTATE on the statement: ' . var_export($kill->getErrorCode(), true));
+$k->close();
+try {
+    RsDataBaseConnect::getNewInstance(preg_replace('/\/\/([^:\/?]+):[^@]*@/', '//$1:rsdb_wrong_pw@', $dsn), false);
+    $refused = null; // trust auth in this CI: nothing to check
+} catch (RsDataBaseConnectionException $e) {
+    $refused = $e->getMessage();
+}
+must_true($refused === null || str_contains($refused, '28P01'), 'a refused connect names the SQLSTATE: ' . ($refused ?? 'connected'));
+$d2 = RsDataBaseConnect::getNewInstance($ddsn, true);
+$st = $d2->prepare('SELECT 1 AS x');
+must_true($st->execute() && (int) $st->fetchRow()['X'] === 1, 'a SELECT on a connection that died in idle is retried on a fresh one: ' . ($st->getErrorMessage() ?? ''));
+must_true($st->execute(), 'the statement then belongs to the live connection: ' . ($st->getErrorMessage() ?? ''));
+$d2->close();
+
+// ---- OUT into a typed property: assigned like `=`, coerced or TypeError ----
+class TypedOut
+{
+    public int $v = 0;
+}
+$to = new TypedOut();
+$blk = $db->prepare('BEGIN :x := 7; END;');
+$blk->bind('x', $to->v);
+must_true($blk->execute() && $to->v === 7, 'OUT into `public int $v` coerces to int: ' . $blk->getErrorMessage() . ' / ' . var_export($to->v, true));
+$blk = $db->prepare("BEGIN :x := 'not a number'; END;");
+$blk->bind('x', $to->v, 4000, RsDataBasePrepare::STRING); // a text OUT: the server does not fail, PHP's `=` rule does
+$typeError = false;
+try {
+    $blk->execute();
+} catch (TypeError $e) {
+    $typeError = true;
+}
+must_true($typeError && $to->v === 7, "OUT of a non-number into `public int \$v` throws TypeError, the property keeps its value: " . var_export($to->v, true));
 
 // ---- metrics (bug.md §4 P1 / §11.3 / §11.4) ----
 $stats = RsDataBaseConnect::getPoolStats();

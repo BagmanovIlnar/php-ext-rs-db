@@ -160,10 +160,15 @@ pub fn error_info_zval(e: &Error) -> Zval {
 /// ```
 pub fn php_exception(e: Error) -> PhpException {
     let msg = error_message(&e);
+    // A lost connection is `RsDataBaseConnectionException` whatever carries it:
+    // `Error::Db` with its code (kept for `getErrorInfo()`), or the text of a
+    // code-less driver error (a LOB read after the session was killed:
+    // "DPI-1080: connection was closed by ORA-03113").
+    let lost = e.is_connection_lost();
     match e {
-        Error::Connection(_) => exception_of(CONNECTION, msg),
         Error::PoolExhausted => exception_of(POOL_EXHAUSTED, msg),
         Error::PoolTimeout => exception_of(POOL_TIMEOUT, msg),
+        _ if lost => exception_of(CONNECTION, msg),
         _ => exception_of(BASE, msg),
     }
 }

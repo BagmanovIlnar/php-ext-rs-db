@@ -158,7 +158,23 @@ impl RsDataBasePrepare {
                 // The driver ended the stream (the failing row is consumed):
                 // later fetches are end-of-data, not a second error.
                 self.cursor.finish_stream();
-                return Err(php_exception(note_failure(&self.state, e)));
+                let e = note_failure(&self.state, e);
+                // Opening the stream was not the query's success: the statement
+                // (getErrorInfo(), its log entry) and the error counter report
+                // the failed read the same way a failed execute().
+                let (code, msg) = error_parts(&e);
+                self.error_code = code.clone();
+                self.error_message = Some(msg.clone());
+                if let Some(last) = self.log.last_mut() {
+                    last.success = false;
+                    last.error_code = code;
+                    last.error_message = Some(msg);
+                }
+                crate::metrics::metrics()
+                    .query_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.last_error = Some(e.clone());
+                return Err(php_exception(e));
             }
         }
         Ok(())
@@ -275,8 +291,30 @@ impl RsDataBasePrepare {
         self.check_not_freed()?;
         {
             let s = self.state.borrow();
-            if s.closed || s.lease.is_none() || s.epoch != self.epoch {
+            if s.closed || s.lease.is_none() {
                 return Err(stale_lease_error());
+            }
+            // The connection was replaced since this statement was created
+            // (`rollBack()` after a lost connection). `execute(true)` is the
+            // documented retry: it adopts the new connection; a plain
+            // `execute()` makes the user notice the break.
+            let replaced = s.epoch != self.epoch;
+            if replaced && !reconnect {
+                return Err(stale_lease_error());
+            }
+            // fork() child: the inherited lease is the parent's. Reconnect here,
+            // before the cursor takes the epoch (run_on_connection() would bump
+            // it behind this statement's back and fetchRow() would see it stale).
+            if std::process::id() != s.pid {
+                if s.tx.level > 0 {
+                    return Err(connection_error(
+                        "after fork(): a transaction opened before the fork cannot continue; call rollBack()",
+                    ));
+                }
+                drop(s);
+                reconnect_state(&self.state).map_err(php_exception)?;
+                self.epoch = self.state.borrow().epoch;
+                return Ok(());
             }
             // broken + no transaction: `execute(true)` reconnects; otherwise rollBack() is the way.
             if s.broken && !(reconnect && !s.tx.physical_active && s.tx.level == 0) {
@@ -288,6 +326,11 @@ impl RsDataBasePrepare {
                 return Err(usage_error(
                     "execute(reconnect): reconnect is not allowed while a transaction is active",
                 ));
+            }
+            if replaced {
+                // Rows / stream ids of the previous connection mean nothing on the new one.
+                self.cursor.clear();
+                self.epoch = s.epoch;
             }
         }
         if reconnect {
@@ -425,7 +468,10 @@ impl RsDataBasePrepare {
                     stream_id: Some(stream_id),
                 })
             }
-            QueryKind::Select | QueryKind::Dml => {
+            // `Unknown` (CALL, EXPLAIN, VALUES, DDL …) executes like a
+            // non-streaming statement; only streaming and LOB reading require
+            // a confirmed SELECT (`kind != Select` is refused there).
+            QueryKind::Select | QueryKind::Dml | QueryKind::Unknown => {
                 let specs: Vec<BindSpec> = resolved.iter().map(|r| r.to_spec()).collect();
                 let sql_text = parsed.converted_sql.clone();
                 let outcome = run_on_connection(&self.state, |c| {
@@ -564,13 +610,6 @@ impl RsDataBasePrepare {
         column_case: ColumnCase,
     ) -> Result<RunOutput, Error> {
         let parsed = &self.parsed;
-        let exec_id = pg_block::new_execution_id();
-        let tag = pg_block::dollar_tag(&exec_id);
-        if parsed.normalized_sql.contains(&tag) {
-            return Err(Error::Internal(
-                "generated dollar tag collides with the SQL text; retry".into(),
-            ));
-        }
         let block_sql = substitute_block_placeholders(&parsed.normalized_sql, &parsed.placeholders);
         let decl_types: Vec<&'static str> = resolved
             .iter()
@@ -589,10 +628,10 @@ impl RsDataBasePrepare {
             .map(|(i, _)| i)
             .collect();
         let keys: Vec<String> = (0..resolved.len())
-            .map(|i| pg_block::bind_config_key(&exec_id, i))
+            .map(|i| pg_block::bind_config_key(i))
             .collect();
         let values: Vec<BindValue> = resolved.iter().map(|r| r.value.clone()).collect();
-        let do_sql = pg_block::build_do_wrapper(&exec_id, &block_sql, &decl_types, &out_indices);
+        let do_sql = pg_block::build_do_wrapper(&block_sql, &decl_types, &out_indices);
         let out_keys: Vec<String> = out_indices.iter().map(|&i| keys[i].clone()).collect();
 
         let payloads: Vec<Option<String>> = run_on_connection(&self.state, |c| {
@@ -690,7 +729,14 @@ impl RsDataBasePrepare {
         // Every FETCH succeeded: now (and only now) the references change.
         for (idx, z) in pending {
             if let Some(dst) = resolved[idx].state.borrow_mut().value.as_mut() {
-                write_reference(dst, z);
+                // The TypeError of a typed reference stays pending in the
+                // executor; `php_exception` leaves it there and it propagates.
+                if !write_reference(dst, z) {
+                    return Err(Error::Bind(format!(
+                        "OUT value of '{}' cannot be assigned to the typed reference",
+                        resolved[idx].name
+                    )));
+                }
             }
         }
         Ok(())
@@ -723,11 +769,46 @@ impl RsDataBasePrepare {
             ));
         }
         let started = Instant::now();
+        // Nothing open on this lease before the statement, and the connection
+        // not known broken (a known-broken one refuses `execute()` until
+        // `execute(true)` / `rollBack()` — the documented contract).
+        let fresh = {
+            let s = self.state.borrow();
+            !s.tx.physical_active && s.tx.level == 0 && !s.broken
+        };
         // REF CURSORs are resolved inside the same success boundary: a failing
         // FETCH is a failed statement (OUT values untouched, `executed === false`).
-        let result = self
-            .run(&resolved, stream_batch)
-            .and_then(|run| self.apply_out_cursors(&resolved, &run).map(|()| run));
+        let attempt = |this: &mut Self| {
+            this.run(&resolved, stream_batch)
+                .and_then(|run| this.apply_out_cursors(&resolved, &run).map(|()| run))
+        };
+        let mut result = attempt(self);
+        // A persistent connection that died in idle fails its first statement —
+        // once per worker after a database restart (the FATAL 57P01 the idle
+        // backend wrote before exiting is read by this statement) or a dropped
+        // TCP connection. With nothing open before it and a plain SELECT, the
+        // connection is replaced and the statement tried once more. DML is
+        // never repeated; a volatile function in a SELECT (`nextval()`,
+        // `pg_notify()`) may run twice — the documented cost of the recovery.
+        let fresh_select = fresh
+            && self.parsed.kind == QueryKind::Select
+            && stream_batch.is_none()
+            && !resolved.iter().any(|r| r.by_ref);
+        if fresh_select
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.is_connection_lost())
+        {
+            result = match reconnect_state(&self.state) {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    self.epoch = self.state.borrow().epoch;
+                    self.cursor.clear();
+                    attempt(self)
+                }
+            };
+        }
         let elapsed = started.elapsed();
         let duration_ms = elapsed.as_secs_f64() * 1000.0;
         crate::metrics::record_query(
@@ -762,8 +843,19 @@ impl RsDataBasePrepare {
                         continue;
                     }
                     if r.by_ref {
-                        if let Some(z) = r.state.borrow_mut().value.as_mut() {
-                            write_reference(z, bind_value_to_zval(val));
+                        let assigned = r
+                            .state
+                            .borrow_mut()
+                            .value
+                            .as_mut()
+                            .is_some_and(|z| write_reference(z, bind_value_to_zval(val)));
+                        if !assigned {
+                            // A TypeError of a typed reference is pending in the
+                            // executor (never replaced by `PhpException::throw`).
+                            return Err(php_exception(Error::Bind(format!(
+                                "OUT value of '{}' cannot be assigned to the typed reference",
+                                r.name
+                            ))));
                         }
                     }
                 }

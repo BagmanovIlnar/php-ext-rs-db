@@ -120,9 +120,34 @@ jobs:
             rs_database_connect-*.zip
             rs_database_connect-*.zip.sha256
 
+  test:
+    name: Tests before publishing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          tools: none
+          coverage: none
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config clang libclang-dev
+          eval "$(scripts/pin-clang.sh)"
+      - name: fmt, clippy, unit and robustness tests
+        run: |
+          export PHP_CONFIG="$(command -v php-config)"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo test --workspace --all-features
+
   publish:
     name: GitHub Release
-    needs: [build-unix, build-windows]
+    needs: [build-unix, build-windows, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

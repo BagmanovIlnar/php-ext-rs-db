@@ -61,9 +61,9 @@ $audit->close();   // вернуть слот в пул (сделает rollback
 - Слот, простаивающий дольше `persistent_timeout_s` (0 = никогда), закрывается.
 - NTS: все слоты заняты → сразу `RsDataBasePoolExhaustedException` (worker выполняет один запрос, ждать некому).
   ZTS: потоки ждут в FIFO до `pool_wait_timeout_ms` (30 с), затем `RsDataBasePoolTimeoutException`.
-- При возврате в пул слот проходит `session_reset` (PostgreSQL `DISCARD ALL`, Oracle `DBMS_SESSION.RESET_PACKAGE`).
-  Само переиспользование выбирает код — `getInstance($dsn, true)`; `session_reset` отвечает только за чистку сессии
-  (`0` — не чистить, `1` — чистить, `2` — чистить без `DEALLOCATE ALL`).
+- При возврате в пул слот проходит `session_reset` (PostgreSQL — сброс сессии без `DEALLOCATE ALL`, Oracle
+  `DBMS_SESSION.RESET_PACKAGE`). Само переиспользование выбирает код — `getInstance($dsn, true)`;
+  `session_reset` отвечает только за чистку сессии (`0` — не чистить, `1` — чистить, `2` — чистить, сохраняя планы).
 - Oracle не отменяет `ALTER SESSION` / NLS / `CURRENT_SCHEMA`, поэтому соединение после такого оператора
   закрывается, а не переиспользуется ([Oracle](07-oracle)).
 
@@ -91,7 +91,7 @@ extension=rs_database_connect
 rs_database_connect.max_connections_per_process=2   ; на один процесс, на DSN
 rs_database_connect.pool_wait_timeout_ms=30000      ; ZTS
 rs_database_connect.idle_validate_ms=60000
-rs_database_connect.session_reset=1                 ; 0..3, см. выше
+rs_database_connect.session_reset=1                 ; 0..2, см. выше
 rs_database_connect.call_timeout_ms=0               ; statement_timeout / call timeout по умолчанию
 rs_database_connect.lob_max_bytes=16777216          ; LOB целиком в строку — до 16 MiБ
 rs_database_connect.stmt_cache_size=20              ; серверный кеш операторов

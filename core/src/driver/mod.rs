@@ -55,8 +55,6 @@ pub struct LobInfo {
 pub struct ExecuteOutcome {
     pub rows_affected: u64,
     pub rowset: Option<RowSet>,
-    pub sqlstate: Option<String>,
-    pub message: Option<String>,
     /// OUT CURSOR / refcursor results keyed by bind name (without leading `:`).
     pub out_cursors: Vec<(String, RowSet)>,
     /// Scalar OUT/IN OUT values keyed by bind name (Oracle named OUT, etc.).
@@ -68,8 +66,6 @@ impl ExecuteOutcome {
         Self {
             rows_affected,
             rowset: None,
-            sqlstate: None,
-            message: None,
             out_cursors: Vec::new(),
             out_binds: Vec::new(),
         }
@@ -79,8 +75,6 @@ impl ExecuteOutcome {
         Self {
             rows_affected,
             rowset: Some(rowset),
-            sqlstate: None,
-            message: None,
             out_cursors: Vec::new(),
             out_binds: Vec::new(),
         }

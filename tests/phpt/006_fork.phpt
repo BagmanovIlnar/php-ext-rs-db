@@ -83,6 +83,25 @@ pcntl_waitpid($pid, $status);
 echo "child exit " . pcntl_wexitstatus($status) . "\n";
 $db->rollBack();
 if ($db->ping() !== true) { fail('parent ping after second fork'); }
+
+// A statement prepared before the fork is the first thing the child uses: it
+// reconnects itself and keeps working (execute() true, fetchRow() returns the row).
+$pre = $db->prepare('SELECT 7 AS x');
+$pid = pcntl_fork();
+if ($pid === -1) { fail('third fork failed'); }
+if ($pid === 0) {
+    try {
+        $ok = $pre->execute() && (int) $pre->fetchRow()['X'] === 7;
+    } catch (Throwable $e) {
+        fail('statement prepared before the fork, executed first in the child: ' . $e->getMessage());
+    }
+    echo 'child pre-fork statement ' . ($ok ? 'ok' : 'NO DATA') . "\n";
+    exit($ok ? 0 : 1);
+}
+pcntl_waitpid($pid, $status);
+echo "child exit " . pcntl_wexitstatus($status) . "\n";
+if (!$pre->execute() || (int) $pre->fetchRow()['X'] !== 7) { fail('parent: the pre-fork statement'); }
+echo "parent pre-fork statement ok\n";
 ?>
 --EXPECT--
 child backend own
@@ -91,3 +110,6 @@ parent backend same
 connections 1
 child rollBack ok
 child exit 0
+child pre-fork statement ok
+child exit 0
+parent pre-fork statement ok

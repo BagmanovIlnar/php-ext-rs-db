@@ -1,4 +1,7 @@
-[target.'cfg(not(target_os = "windows"))']
+# PHP loads the .so with the Zend API symbols unresolved (macOS: `-undefined
+# dynamic_lookup` is the linker flag for it). Linux ld accepts undefined symbols
+# in shared libraries by default; the flag is not understood by every other ld.
+[target.'cfg(target_os = "macos")']
 rustflags = ["-C", "link-arg=-Wl,-undefined,dynamic_lookup"]
 
 [target.x86_64-pc-windows-msvc]

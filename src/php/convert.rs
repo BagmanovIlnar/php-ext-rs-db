@@ -295,10 +295,14 @@ fn string_bind_value(zv: &Zval) -> Result<BindValue, Error> {
     let s = zv
         .zend_str()
         .ok_or_else(|| Error::Bind("expected string".into()))?;
+    // Not valid UTF-8 (cp1251 data, a file): binding it as text sent the
+    // `\x…` spelling to the server (bytea / RAW behind the driver's back), so
+    // a text column received garbage. Binary data is bound with the BLOB type.
     match s.as_str() {
         Ok(text) => Ok(BindValue::String(text.to_string())),
-        // Not valid UTF-8: keep the bytes so BLOB-like data is not corrupted.
-        Err(_) => Ok(BindValue::Bytes(s.as_bytes().to_vec())),
+        Err(_) => Err(Error::Bind(
+            "string value is not valid UTF-8; use the BLOB type".into(),
+        )),
     }
 }
 
@@ -349,10 +353,33 @@ pub fn zval_to_bind_value(zv: &Zval, type_name: Option<&str>) -> Result<BindValu
                 .map(BindValue::Integer)
                 .ok_or_else(|| Error::Bind("value cannot be converted to integer".into()))
         }
-        bind_type::FLOAT => zv
-            .coerce_to_double()
-            .map(BindValue::Float)
-            .ok_or_else(|| Error::Bind("value cannot be converted to float".into())),
+        bind_type::FLOAT => {
+            // Same rule as INTEGER: `(double)"abc"` is 0.0 in PHP, which would
+            // silently bind 0. The whole string must be a number.
+            if zv.is_string() {
+                let text = match string_bind_value(zv)? {
+                    BindValue::String(s) => s,
+                    _ => {
+                        return Err(Error::Bind(
+                            "string value is not valid UTF-8; use the BLOB type".into(),
+                        ))
+                    }
+                };
+                return text
+                    .trim()
+                    .parse::<f64>()
+                    .map(BindValue::Float)
+                    .map_err(|_| {
+                        Error::Bind(format!(
+                            "value '{}' cannot be converted to float",
+                            text.trim()
+                        ))
+                    });
+            }
+            zv.coerce_to_double()
+                .map(BindValue::Float)
+                .ok_or_else(|| Error::Bind("value cannot be converted to float".into()))
+        }
         bind_type::BOOLEAN => Ok(BindValue::Boolean(zv.coerce_to_bool())),
         bind_type::STRING | bind_type::CLOB => {
             if zv.is_string() {
@@ -582,13 +609,36 @@ pub unsafe fn current_arg_reference(index: usize) -> Option<Zval> {
 /// ```ignore
 /// write_reference(&mut bind_ref, str_zval("DOC")); // `$out` now holds "DOC" in PHP
 /// ```
+///
+/// Returns `false` when the engine threw (a `TypeError` is pending in the
+/// executor: the reference's type did not accept the value) — the caller
+/// returns at once and lets the exception propagate.
 pub fn write_reference(reference: &mut Zval, value: Zval) -> bool {
-    match reference.reference_mut() {
-        Some(inner) => {
-            // Assignment drops the previous value (zval_ptr_dtor) and moves the new one in.
-            *inner = value;
-            true
-        }
-        None => false,
+    if reference.reference().is_none() {
+        return false;
     }
+    let mut value = value;
+    // Assign the way `=` does: a reference to a typed property or parameter
+    // (`public int $v`, `function f(int &$x)`) coerces or throws TypeError; an
+    // untyped one is a plain copy. The engine function *consumes* `value` on
+    // both paths (moved into the reference without an addref, or destroyed
+    // after the TypeError), so `value` must not be dropped: `Zval`'s Drop
+    // released the array `$out` still pointed to (use-after-free).
+    // `*inner = value` put a string into an `int` property behind the
+    // engine's back.
+    let ok = unsafe {
+        zend_try_assign_typed_ref(reference.value.ref_ as *mut std::ffi::c_void, &mut value) == 0
+    };
+    std::mem::forget(value);
+    ok
+}
+
+extern "C" {
+    /// Zend (PHP 8+, `ZEND_API`): assign `zv` into the reference, honouring its
+    /// type sources (`zend_reference *` passed as `c_void`: the bindgen name is
+    /// not relied on). Returns `FAILURE` (-1) and throws when not assignable.
+    fn zend_try_assign_typed_ref(
+        reference: *mut std::ffi::c_void,
+        zv: *mut ext_php_rs::ffi::zval,
+    ) -> i32;
 }

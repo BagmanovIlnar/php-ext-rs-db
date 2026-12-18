@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test runner executed INSIDE the rsdb-test container (see docker-compose.yml).
-# Runs: unit tests -> smoke (PostgreSQL) -> smoke (Oracle) -> PHPT suite.
+# Runs: unit tests -> smoke (PostgreSQL) -> smoke (Oracle) -> monkey -> PHPT suite.
 set -euo pipefail
 cd /src
 
@@ -17,7 +17,10 @@ php "${PHP_EXT_FLAGS[@]}" -r 'exit(class_exists("RsDataBaseConnect") ? 0 : 1);'
 echo 'extension loads OK'
 
 echo '== cargo unit tests =='
-cargo test --lib --features postgres,oracle
+# The whole workspace: the core unit tests and `robustness` live in the `core`
+# member — `--lib` of the root crate alone ran two tests and printed
+# "ALL TESTS PASSED" over a red commit.
+cargo test --workspace --all-features
 
 echo '== smoke: PostgreSQL =='
 RSDB_DSN="${RSDB_DSN:-pg://rsdb:rsdb@postgres:5432/rsdb_test}" \
@@ -31,6 +34,23 @@ if ls /opt/oracle/instantclient/libclntsh* >/dev/null 2>&1; then
     php "${PHP_EXT_FLAGS[@]}" tests/smoke_oracle.php
 else
   echo 'skip: Oracle Instant Client not present (oci8 runtime unavailable)'
+fi
+
+echo '== monkey (random call sequences over the public API) =='
+# Fixed seeds, reproducible: any Throwable is fine, a crash or a Rust panic is not.
+# A statement timeout turns a row-lock wait between the two leases into an error
+# instead of a hang.
+for seed in 1 2 3; do
+  RSDB_DSN="${RSDB_DSN:-pg://rsdb:rsdb@postgres:5432/rsdb_test}" \
+    php "${PHP_EXT_FLAGS[@]}" -d rs_database_connect.call_timeout_ms=5000 tests/monkey.php "$seed" 2000 pg
+  sleep 1
+done
+if ls /opt/oracle/instantclient/libclntsh* >/dev/null 2>&1; then
+  for seed in 1 2 3; do
+    RSDB_ORA_DSN="${RSDB_ORA_DSN:-oci8://rsdb:rsdb@oracle:1521/FREEPDB1:dedicated}" \
+      php "${PHP_EXT_FLAGS[@]}" -d rs_database_connect.call_timeout_ms=5000 tests/monkey.php "$seed" 2000 oci8
+    sleep 1
+  done
 fi
 
 echo '== PHPT suite =='

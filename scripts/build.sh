@@ -52,9 +52,9 @@ php -v | head -n 1
 # ---- Build ------------------------------------------------------------------------
 OUT_DIR="${CARGO_TARGET_DIR:-target}/$PROFILE"
 if [[ "$PROFILE" == "debug" ]]; then
-  cargo build --features "$FEATURES"
+  cargo build --no-default-features --features "$FEATURES"
 else
-  cargo build --release --features "$FEATURES"
+  cargo build --release --no-default-features --features "$FEATURES"
 fi
 SRC="$OUT_DIR/librs_database_connect.$NATIVE"
 if [[ "$OS" == "windows" ]]; then SRC="$OUT_DIR/rs_database_connect.dll"; fi

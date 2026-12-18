@@ -9,9 +9,11 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionResetMode {
     Off = 0,
-    /// PostgreSQL `DISCARD ALL`; Oracle `DBMS_SESSION.RESET_PACKAGE` — which
-    /// does **not** undo `ALTER SESSION`, NLS settings, `CURRENT_SCHEMA`,
-    /// application context or roles.
+    /// PostgreSQL: the Soft statements plus `DISCARD PLANS` (never
+    /// `DEALLOCATE ALL`: it drops tokio-postgres's own prepared statements too);
+    /// Oracle `DBMS_SESSION.RESET_PACKAGE` — which does **not** undo
+    /// `ALTER SESSION`, NLS settings, `CURRENT_SCHEMA`, application context or
+    /// roles.
     Full = 1,
     Soft = 2,
 }

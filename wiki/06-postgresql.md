@@ -11,11 +11,11 @@
 | `text` / `varchar` / `bpchar` / `name` / `"char"` / `json` / `jsonb` | `string` |
 | `bytea` | `string` — сырые байты |
 | `uuid` | `string` |
-| `date` | `string` `YYYY-MM-DD`; `infinity` / `-infinity` как есть |
+| `date` | `string` `YYYY-MM-DD`; `infinity` / `-infinity` как есть; даты до н. э. — астрономическая нумерация ISO 8601 без суффикса (`0044-03-15 BC` → `-043-03-15`, `0001-01-01 BC` → `0000-01-01`) |
 | `timestamp` | `string` `YYYY-MM-DD HH:MM:SS[.ffffff]` — в часовом поясе сервера, без зоны; `infinity` как есть |
 | `timestamptz` | `string` `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` — всегда UTC (бинарный формат UTC) |
 | `time` | `string` `HH:MM:SS[.ffffff]` |
-| одномерный массив любого из перечисленных (включая элементы `NULL`) | `array` с индексами **с 1**, `NULL` для SQL `NULL` |
+| одномерный массив любого из перечисленных (включая элементы `NULL`) | `array` — список **с 0** (как в PHP), `NULL` для SQL `NULL` |
 | `timetz` | `string` `HH:MM:SS[.ffffff]+HH[:MM]` |
 | `interval` | `string` в текстовом виде сервера (`1 year 2 mons 3 days 04:05:06.7`, ноль — `00:00:00`) |
 | `inet` / `cidr` | `string` (`10.0.0.1/24`; `inet` без маски полной длины) |
@@ -79,6 +79,10 @@ $q->execute();
 var_dump($msg, $len);                                  // 'ДОКУМЕНТ', 8
 ```
 
+Строковый IN-параметр без типа объявляется в блоке как `text` (в отличие от обычного SQL, где тип выводит
+сервер): `IF :n > 5` с `bindValue('n', '10')` даст «operator does not exist: text > integer» — укажите тип
+`RsDataBasePrepare::INTEGER` или приведите в блоке (`:n::int > 5`).
+
 ```php
 // массивы в блоке: int → bigint[] (без приведения), строки → text[]
 $ids = [1, 2, 3]; $names = ['name 1', 'name 2']; $n = 0; $s = '';
@@ -127,14 +131,29 @@ $db->commit();
 
 ## Сессия и пул
 
-- При возврате слота в пул выполняется `DISCARD ALL` (`session_reset=1`): сбрасываются `SET`, prepared
-  statements, `LISTEN`, временные схемы. Нужны подготовленные операторы между запросами — `session_reset=2`.
-  PgBouncer в transaction-режиме — `session_reset=0`.
+- При возврате слота в пул (`session_reset=1`) выполняются операторы `DISCARD ALL`, кроме `DEALLOCATE ALL`,
+  плюс `DISCARD PLANS`: сбрасываются `SET`, `LISTEN`, временные схемы, планы; prepared statements клиентской
+  библиотеки не трогаются — `DEALLOCATE ALL` удалил бы и её служебные statements для типов (enum / composite),
+  и следующая такая колонка падала бы с `prepared statement "__sN" does not exist`. Нужны свои prepared
+  statements между запросами — `session_reset=2` (то же без `DISCARD PLANS`). Пользовательский `PREPARE`
+  помечает соединение «грязным»: оно закрывается при возврате, а не переиспользуется. Advisory-блокировки
+  (`pg_advisory_lock*`) снимаются сбросом (`pg_advisory_unlock_all()`) — соединение остаётся в пуле.
+  PgBouncer в transaction-режиме — `session_reset=0`. С `0` на сервер не отправляется ничего — пользовательский `SET statement_timeout` остаётся.
+- `access_mode=ro`: каждая транзакция соединения открывается как `BEGIN READ ONLY` — `SET default_transaction_read_only = off`
+  в сессии не открывает запись (`cannot execute INSERT in a read-only transaction`). Временные таблицы писать можно.
+- `connect_timeout_ms=0` — без таймаута (правило libpq), `keepalive_s=0` — keepalive выключен. При `sslmode=prefer`
+  TLS-попытка и повтор без TLS укладываются в один `connect_timeout_ms`. Ошибка подключения содержит текст и
+  SQLSTATE сервера (`password authentication failed for user "…" (28P01)`).
+- `ARRAY[:a, :b]`, `ANY(ARRAY[:id])` — бинды (`[` после `ARRAY` — конструктор, не срез); `a[1:n]`, `a[:n]` — срез
+  массива, имя колонки, не бинд.
+- Строка не в UTF-8 без типа — ошибка (`use the BLOB type`), а не байты: cp1251-текст иначе уходил в text-колонку как `\x…`.
 - `SET` внутри запроса не утечёт в следующий — но и не переживёт возврат в пул; задавайте параметры
   (`SET LOCAL`, `set_config(..., true)`) в каждом запросе.
 - `call_timeout_ms` → `statement_timeout`; `keepalive_s` → `keepalives_idle`; `application_name` видно
   в `pg_stat_activity`. `statement_timeout` задаётся в стартовом пакете и переживает `DISCARD ALL` /
-  `RESET`: `RESET` возвращает значение стартового пакета, а не `postgresql.conf`.
+  `RESET`: `RESET` возвращает значение стартового пакета, а не `postgresql.conf`. Так же закреплён
+  `standard_conforming_strings=on` (лексер читает `'…'` по стандартному правилу): `SET standard_conforming_strings …`
+  и `set_config('standard_conforming_strings', …)` отклоняются на `prepare()`.
 - Реплика только для чтения: DSN `?access_mode=ro` → `default_transaction_read_only=on`; LOB открывается
   только на чтение (`INV_READ`): `isWritable() === false`, `write()` отклоняется до сервера.
 - Кеш операторов: вытесненный из кеша statement освобождается на сервере сразу (tokio-postgres шлёт `Close`+`Sync`
@@ -144,15 +163,25 @@ $db->commit();
 
 ```php
 $q = $db->prepare('SELECT pg_terminate_backend(pg_backend_pid()) AS killed');
-$q->execute();                                        // false, 57P01 'connection', connection_lost = true
+try { $q->execute(); }                                // первый SELECT повторяется на новом соединении —
+catch (RsDataBaseConnectionException $e) { /* 57P01 */ } // и убивает его тоже: connection_lost = true
 var_dump($db->prepare('SELECT 1 AS one')->execute()); // true — уже новое соединение
 ```
 
+Оператор, подготовленный до переподключения, простым `execute()` отказывает («no longer valid») — так
+приложение замечает разрыв; `execute(true)` выполняет его на новом соединении (на уровне 0). Каждое
+восстановление считается в `getPoolStats()['reconnects']`.
+
 Если сессию убили внутри транзакции — `RsDataBaseConnectionException`, транзакцию нужно повторить целиком.
 
+Persistent-соединение, умершее в простое (перезапуск сервера, файервол), больше не стоит одним ошибочным запросом
+на каждый воркер: `prepare()` на известном сломанном соединении без транзакции переподключается сам, а первый
+`SELECT` на lease (ничего не было открыто, без by-ref биндов) после потери соединения выполняется один раз
+повторно на новом. DML не повторяется никогда — сервер мог его выполнить.
+
 Управление транзакцией внутри `DO`-блока (`COMMIT`, `EXECUTE 'COMMIT'`) запрещает сам сервер
-(`invalid transaction termination`), несколько операторов в одном `prepare()` — протокол. Сессионные
-advisory-блокировки (`pg_advisory_lock`, `pg_advisory_lock_shared`, `pg_try_advisory_lock[_shared]`)
-переживают любой сброс, а `DISCARD` / `DEALLOCATE` удаляют кэш prepared statements соединения — после
-такого оператора соединение закрывается при возврате. `ALTER SYSTEM` отклоняется. Вызов `CALL proc()`
+(`invalid transaction termination`), несколько операторов в одном `prepare()` — протокол. Advisory-блокировки
+(`pg_advisory_lock*`) снимаются сбросом и соединение остаётся в пуле; `DISCARD` / `DEALLOCATE` и пользовательский
+`PREPARE` удаляют prepared statements клиентской библиотеки — после такого оператора соединение закрывается при
+возврате. `PREPARE TRANSACTION` / `COMMIT PREPARED` отклоняются. `ALTER SYSTEM` отклоняется. Вызов `CALL proc()`
 с `COMMIT` внутри процедуры — вне гарантии (тело процедуры не читается).

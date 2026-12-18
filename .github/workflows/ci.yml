@@ -54,7 +54,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # Edges only: the PHP version changes nothing but ext-php-rs's generated
-        # bindings. The full 8.2-8.5 matrix is built by release.yml.
+        # bindings (no `cfg(php_version)` in src/). The full 8.2-8.6 matrix is
+        # built by release.yml on a tag.
         php: ["8.2", "8.6"]
         ts: [nts, zts]
     steps:

@@ -118,7 +118,14 @@ pub fn minit(_ty: i32, module_number: i32) -> i32 {
     match result {
         Ok(Ok(())) => 0,
         Ok(Err(msg)) => {
-            eprintln!("rs_database_connect: {}", msg);
+            // Fatal at startup, like a module that cannot be built: a non-zero
+            // MINIT result alone left the extension half-loaded — listed by
+            // `php -m`, no classes — so every request died with "Class
+            // RsDataBaseConnect not found" and php-fpm started anyway.
+            ext_php_rs::error::php_error(
+                &ext_php_rs::flags::ErrorType::CoreError,
+                &format!("rs_database_connect: {msg}"),
+            );
             1
         }
         Err(_) => {

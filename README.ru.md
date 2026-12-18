@@ -116,7 +116,7 @@ cd docker/test && ./run.sh   # PostgreSQL 16 + Oracle 23ai Free + весь на�
 ## Настройка
 
 Все настройки — `PHP_INI_SYSTEM`: `php.ini` или файл в каталоге сканирования, через `ini_set()` не меняются.
-Недопустимые значения (отрицательные, неизвестный режим, `max_connections_per_process=0`) не дают расширению загрузиться — сообщение в stderr.
+Недопустимые значения (отрицательные, неизвестный режим, `max_connections_per_process=0`) прерывают старт PHP с `PHP Startup: rs_database_connect: …` (`E_CORE_ERROR`): PHP и php-fpm не запускаются, вместо «наполовину загруженного» расширения, которое есть в `php -m`, но без классов.
 
 | INI (`rs_database_connect.`) | По умолчанию | Значение |
 | --- | --- | --- |
@@ -162,8 +162,13 @@ rs_database_connect.stmt_cache_size=20
 | Значение | Чистит сессию на сервере? | PostgreSQL | Oracle |
 | --- | --- | --- | --- |
 | `0` | нет | ничего — для PgBouncer в transaction-режиме или когда каждый запрос сам задаёт своё состояние | ничего |
-| `1` (по умолчанию) | да | `DISCARD ALL` | `DBMS_SESSION.RESET_PACKAGE` (состояние PL/SQL-пакетов) + очистка MODULE / ACTION / CLIENT_INFO (`DBMS_APPLICATION_INFO`); про `ALTER SESSION` — ниже |
-| `2` | да, но prepared statements остаются | `RESET ALL; CLOSE ALL; UNLISTEN *; pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES` | как `1` |
+| `1` (по умолчанию) | да | операторы режима `2` плюс `DISCARD PLANS`; собственные prepared statements расширения удаляются | `DBMS_SESSION.RESET_PACKAGE` (состояние PL/SQL-пакетов) + очистка MODULE / ACTION / CLIENT_INFO (`DBMS_APPLICATION_INFO`) + удаление строк сессионных глобальных временных таблиц схемы (`ON COMMIT PRESERVE ROWS`) — они переживают `ROLLBACK` и иначе читались бы следующим lease; про `ALTER SESSION` — ниже |
+| `2` | да, но prepared statements остаются | `SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL; UNLISTEN *; pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES` | как `1` |
+
+Никогда `DEALLOCATE ALL` (PostgreSQL): он удалил бы и prepared statements, которые клиентская библиотека
+сделала для своих запросов о типах (enum / composite / range), — следующая такая колонка падала бы с
+`prepared statement "__sN" does not exist`. По той же причине пользовательский `PREPARE` помечает соединение
+«грязным»: при возврате оно закрывается, а не переиспользуется.
 
 Если сам сброс не удался, соединение закрывается, а не возвращается в пул (`resets_failed`).
 
@@ -172,8 +177,11 @@ rs_database_connect.stmt_cache_size=20
 
 | Шаг | Что происходит |
 | --- | --- |
-| внутри запроса | `ALTER SESSION …`, `SET ROLE …`, `SET CONSTRAINT …` — отдельным оператором или внутри блока (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`) — выполняется как обычно; соединение помечается и работает до конца запроса |
+| внутри запроса | `ALTER SESSION …`, `SET ROLE …` — отдельным оператором или внутри блока (`EXECUTE IMMEDIATE 'ALTER SESSION …'`, `DBMS_SESSION.SET_*`) — выполняется как обычно; соединение помечается и работает до конца запроса |
 | `close()` / конец запроса | `ROLLBACK`, затем это соединение **физически закрывается** вместо возврата в пул (`getPoolStats()['dirty_sessions_closed']`) |
+
+`SET CONSTRAINT …` действует только до конца транзакции на обоих драйверах и ничего не помечает; в PostgreSQL
+`SET ROLE` отменяется сбросом — соединение тоже остаётся в пуле.
 | следующий `getInstance(…, true)` | слот пуст → новое подключение с чистой сессией; дальше оно живёт в пуле как обычное |
 
 Один `ALTER SESSION` = один reconnect, платит его следующий запрос; соединения без таких операторов
@@ -197,15 +205,15 @@ pg://user:password@host:port/database
 
 | Параметр query | Драйвер | Значение |
 | --- | --- | --- |
-| `connect_timeout_ms` | pg | Таймаут подключения (перекрывает INI). Для Oracle неприменим: у драйвера `oracle` нет таймаута подключения, используйте Oracle Net (`SQLNET.OUTBOUND_CONNECT_TIMEOUT` в `sqlnet.ora` или `(CONNECT_TIMEOUT=…)` в дескрипторе) |
+| `connect_timeout_ms` | оба | Таймаут подключения (перекрывает INI). `0` — без таймаута (правило libpq). При `sslmode=prefer` TLS-попытка и повтор без TLS делят один дедлайн. Oracle: передаётся как Easy Connect Plus `?connect_timeout=` в секундах (Oracle Client 19c+; старый клиент отклоняет строку подключения — альтернатива `SQLNET.OUTBOUND_CONNECT_TIMEOUT` в Oracle Net) |
 | `call_timeout_ms` | оба | Oracle call timeout / PostgreSQL `statement_timeout` |
-| `keepalive_s` | оба | Интервал TCP keepalive (Oracle `expire_time` в минутах: округляется вверх, минимум 1) |
+| `keepalive_s` | оба | Интервал TCP keepalive (Oracle `expire_time` в минутах: округляется вверх, минимум 1). PostgreSQL: `0` выключает keepalive |
 | `protocol=tcp\|tcps` | oci8 | TLS для Oracle |
 | `sslmode=disable\|prefer\|require\|verify-ca\|verify-full`, `sslrootcert` | pg | TLS для PostgreSQL |
 | `application_name` | pg | `application_name` |
 | `statement_rollback` | pg | Savepoint на оператор: упавший оператор (включая потоковый SELECT и операции LOB) не отменяет транзакцию (поведение как в Oracle) |
-| `column_case` | оба | Регистр имён колонок в строках результата: `upper` (по умолчанию, как в Oracle) / `lower` (как в PostgreSQL) / `native` (как возвращает сервер) |
-| `access_mode=ro` | оба | Все транзакции на соединении — только чтение: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOB открываются только на чтение (`isWritable() === false`, `write()` отклоняется); выбирая DSN per request, можно маршрутизировать мастер/реплику |
+| `column_case` | оба | Регистр имён колонок в строках результата: `upper` (по умолчанию, как в Oracle) / `lower` (как в PostgreSQL) / `native` (как возвращает сервер). Строка — ассоциативный массив: две колонки с одним именем (`SELECT a, a`, join без алиасов) оставляют последнюю — давайте алиасы |
+| `access_mode=ro` | оба | Все транзакции на соединении — только чтение: PostgreSQL `default_transaction_read_only=on`, Oracle `SET TRANSACTION READ ONLY`; LOB открываются только на чтение (`isWritable() === false`, `write()` отклоняется); выбирая DSN per request, можно маршрутизировать мастер/реплику. Это не защита: в Oracle приложение снимает её DML вне транзакции (в PostgreSQL каждая транзакция соединения открывается как `BEGIN READ ONLY`, поэтому ни `SET default_transaction_read_only = off`, ни что-либо ещё в сессии не открывает запись); для защиты нужна роль БД без прав записи |
 
 Неизвестные или повторяющиеся параметры — ошибка. Значения параметров декодируются percent-encoding, как пользователь / пароль
 (`@` → `%40`, `:` → `%3A`, пробел → `%20`: `application_name=My%20App`, `sslrootcert=/path/my%20ca.pem`); не-ASCII — UTF-8 в percent-encoding
@@ -321,7 +329,7 @@ $lob->getSize(); $lob->eof(); $lob->seek(0); $lob->readAll(); $lob->write($data)
 
 ```bash
 cd docker/test
-./run.sh          # unit + smoke (pg, oci8) + PHPT против обеих СУБД
+./run.sh          # unit + smoke (pg, oci8) + monkey (случайные последовательности вызовов) + PHPT против обеих СУБД
 # утечки памяти (valgrind, Zend allocator выключен): падает на definitely-lost блоках расширения
 docker compose run --rm --no-deps -T test bash docker/test/leak-check.sh
 # ZTS: PHP --enable-zts из исходников + потоки `parallel` — 30 потоков на пул из 4 слотов (FIFO-
@@ -381,7 +389,7 @@ cargo test --workspace --all-features        # unit + устойчивость (
 | `text`/`varchar`/`bpchar`/`name`/`"char"`/`json`/`jsonb` | `string` |
 | `bytea` | `string` (сырые байты) |
 | `uuid` | `string` |
-| `date` | `string` `YYYY-MM-DD`; `infinity` / `-infinity` как есть |
+| `date` | `string` `YYYY-MM-DD`; `infinity` / `-infinity` как есть; даты до н. э. — астрономическая нумерация ISO 8601 без суффикса (`0044-03-15 BC` → `-043-03-15`) |
 | `timestamp` | `string` `YYYY-MM-DD HH:MM:SS[.ffffff]` (часовой пояс сервера, без зоны); `infinity` / `-infinity` как есть |
 | `timestamptz` | `string` `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` (всегда UTC: бинарный формат — UTC) |
 | `time` | `string` `HH:MM:SS[.ffffff]` |
@@ -390,7 +398,7 @@ cargo test --workspace --all-features        # unit + устойчивость (
 | `inet` / `cidr` | `string` (`10.0.0.1/24`; `inet` без маски полной длины) |
 | enum-типы, домены | как метки / базовые типы |
 | `citext` | `string` |
-| одномерные массивы перечисленного (включая элементы NULL) | `array` (с 1, `NULL` для SQL NULL) |
+| одномерные массивы перечисленного (включая элементы NULL) | `array` (список с 0, `NULL` для SQL NULL) |
 | всё остальное (многомерные массивы, composite, range, `xml`, `bit`, hstore) | только с явным приведением `::text`, иначе ошибка `TypeConversion` |
 
 Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно); `BINARY_FLOAT/DOUBLE` → `float`; `DATE`/timestamps → `string`; `CLOB`/`BLOB` → `string` (до `lob_max_bytes`); OUT `REF CURSOR` → материализованный результат; коллекции — см. Ограничения.
@@ -401,21 +409,27 @@ Oracle: `NUMBER` → `int`, если целое, иначе `string` (точно
 - `RsDataBaseLob` — объект с `read()` / `write()` / `seek()` / `eof()`, а не stream-ресурс PHP. `read()` возвращает UTF-8-байты; для Oracle `CLOB`/`NCLOB` `seek()` / `getSize()` / `eof()` считают символы (UTF-16-единицы), для `BLOB` и больших объектов PostgreSQL — байты.
 - `sslmode=verify-ca` / `verify-full` требуют CA (`sslrootcert` или системное хранилище).
 - `fork()`: только NTS (ZTS + fork небезопасен в самом PHP). Дочерний процесс переподключается прозрачно при первом обращении; транзакция, начатая до fork, в дочернем процессе не продолжается — там `rollBack()` (даже первым вызовом) сбрасывает состояние и переподключается.
+- Соединение, которое сервер закрыл, пока ничего не было открыто (перезапуск, `idle_in_transaction_session_timeout`, разорванный TCP), лечится следующим `prepare()` и первым простым `SELECT`: оператор выполняется ещё раз на новом соединении. DML не повторяется никогда — нелокальная функция внутри SELECT (`nextval()`, `pg_notify()`) может выполниться дважды, это цена восстановления. Оператор, подготовленный до разрыва, отказывает простому `execute()` («no longer valid») — `execute(true)` выполняет его на новом соединении; каждое восстановление учитывается в `getPoolStats()['reconnects']`. Внутри транзакции ничего не повторяется: `RsDataBaseConnectionException`, затем `rollBack()` (PostgreSQL и Oracle одинаково).
 - `parse_cache_max_bytes` — мягкий лимит (размер записи оценивается: строки SQL + плоская цена на элемент).
 - Oracle `ALTER SESSION` / `SET ROLE` (в том числе внутри блока): соединение закрывается при возврате, следующий запрос подключается заново — см. раздел про `session_reset` выше.
 - Oracle IN/OUT-бинды `CLOB` / `BLOB`: вход `NULL` связывается локатором (блок присваивает LOB, читается целиком с лимитом `lob_max_bytes`); не-NULL вход идёт как `VARCHAR2` / `RAW` с запасом `setSize()` (по умолчанию 4000, максимум 32767) и возвращается как текст / байты — для настоящей записи LOB внутри блока биндите `NULL` и используйте `DBMS_LOB` либо `fetchLobStream()`.
 - Имена биндов Oracle регистронезависимы как в OCI (`:Foo`, `:FOO`, `bind('foo')` — один бинд) и не длиннее 30 символов (иначе `prepare()` отклоняет); в PostgreSQL регистр сохраняется.
 - Префикс savepoint `RSDB_` зарезервирован и в SQL: `SAVEPOINT RSDB_…` / `ROLLBACK TO SAVEPOINT RSDB_…` внутри блока отклоняется на `prepare()` (повторный `SAVEPOINT` с тем же именем сдвигает точку).
 - Имена биндов — ASCII-идентификаторы, как их читает лексер (`[A-Za-z0-9_$]`); остальное отклоняется на `bind()` / `bindValue()` как «invalid bind name». OUT-параметр с литералом вложенного массива (`{{1,2},{3}}`) отклоняется, а не возвращается строками.
-- Управление транзакцией внутри анонимного блока отклоняется на `prepare()` в **любом регистре** — операторы `COMMIT`, `ROLLBACK`, `RELEASE [SAVEPOINT]`, процедуры `DBMS_TRANSACTION.*` в любом написании (`DBMS_TRANSACTION.COMMIT`, `"DBMS_TRANSACTION".COMMIT`, `SYS.DBMS_TRANSACTION.COMMIT`; проходят только две read-only функции) и `EXECUTE IMMEDIATE` / `DBMS_SESSION.EXECUTE_DDL_STATEMENT` со **строковыми литералами** в любой форме квотинга Oracle, соединёнными `||` или нет (`'COMMIT'`, `q'[COMMIT]'`, `nq'!COMMIT!'`, `'COM' || 'MIT'`), вложенность до 3 уровней; колонки, переменные и поля с именами `commit` / `release` — обычные идентификаторы, они не отклоняются.
+- Управление транзакцией внутри анонимного блока отклоняется на `prepare()` в **любом регистре** — операторы `COMMIT`, `ROLLBACK`, `RELEASE [SAVEPOINT]`, процедуры `DBMS_TRANSACTION.*` в любом написании (`DBMS_TRANSACTION.COMMIT`, `"DBMS_TRANSACTION".COMMIT`, `SYS.DBMS_TRANSACTION.COMMIT`; проходят только две read-only функции) и `EXECUTE IMMEDIATE` / `DBMS_SESSION.EXECUTE_DDL_STATEMENT` / `DBMS_UTILITY.EXECUTE_DDL_STATEMENT` со **строковыми литералами** в любой форме квотинга Oracle, соединёнными `||` или нет (`'COMMIT'`, `q'[COMMIT]'`, `nq'!COMMIT!'`, `'COM' || 'MIT'`), вложенность до 3 уровней; колонки, переменные и поля с именами `commit` / `release` — обычные идентификаторы, они не отклоняются.
 - Пока открыт поток или LOB, любой другой оператор или транзакционная операция на том же соединении (`beginTransaction()`, `savepoint()`, `rollBackTo()`, `releaseSavepoint()`, `commit()`, `rollBack()`) завершает его: уже выбранные строки остаются доступными, а следующий `fetchRow()` **бросает** `RsDataBaseException` («the stream was closed by another operation … before all rows were fetched») — цикл `while (fetchRow())`, выполняющий операторы на том же соединении, никогда не обрезается молча; поток, дошедший до конца, возвращает обычный `null`. Поток принадлежит оператору, который его открыл: после нового `executeStreaming()` на том же соединении `fetchRow()` старого оператора бросает исключение («replaced by another statement»), а его `free()` не трогает новый поток. Старый объект `RsDataBaseLob` отвечает «no longer active» (в том числе после `commit()` / `rollBack()`) вместо доступа к новому LOB.
 - `RsDataBaseLob::write()` в LOB, открытый без права записи (`isWritable() === false`), отклоняется до вызова драйвера.
 - `fetchLobStream()` требует ровно одну строку: 0 или несколько строк — ошибка `bind` (неоднозначный запрос не должен писать в первый LOB).
-- Транзакцией управляет расширение: оператор управления транзакцией отдельным оператором отклоняется на `prepare()` в любой форме — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, с комментариями или без. Используйте `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Внутри анонимного блока `COMMIT`, `ROLLBACK` (кроме `ROLLBACK TO <savepoint>`) и `RELEASE [SAVEPOINT]` отклоняются в любой форме (`COMMIT WRITE IMMEDIATE`, комментарий между словами, …); `SAVEPOINT` и `ROLLBACK TO <savepoint>` допустимы.
-- Oracle: DDL внутри `transaction()` фиксирует транзакцию неявно (семантика Oracle) — колбэк не сможет отменить DML, выполненный до оператора DDL.
-- **Гарантия транзакции заканчивается там, где текст перестаёт читаться.** Проверяется: любое написание оператора — идентификаторы по правилам диалекта (`"DBMS_TRANSACTION"` — это пакет, `"dbms_transaction"` — другое, пользовательское имя), `rec.commit` / `:commit` — идентификаторы, `'COM' || 'MIT'` — один литерал, комментарии `/* */` в Oracle не вкладываются (`/* a /* b */ COMMIT; -- */` — это COMMIT). Не проверяется — ограничение, которое нужно соблюдать, а не проверка: `EXECUTE IMMEDIATE` переменной или бинда, `DBMS_SQL` и **тело любой хранимой процедуры, пакета, `CALL` или триггера** — `COMMIT` внутри `my_pkg.process_data()` фиксирует транзакцию за спиной `getTransactionLevel()`; нечитаемый динамический SQL ещё и закрывает соединение, вызов процедуры — нет. `ALTER SYSTEM` отклоняется как `DBMS_MONITOR`.
+- Транзакцией управляет расширение: оператор управления транзакцией отдельным оператором отклоняется на `prepare()` в любой форме — `COMMIT [WORK]`, `ROLLBACK [WORK | TO SAVEPOINT …]`, `SAVEPOINT …`, `RELEASE [SAVEPOINT] …`, `BEGIN [WORK | TRANSACTION | …]`, `START TRANSACTION`, `END`, `ABORT`, с комментариями или без. Используйте `beginTransaction()`, `commit()`, `rollBack()`, `savePoint()`, `rollBackTo()`, `releaseSavePoint()`. Внутри анонимного блока (включая тело `DO` в PostgreSQL) отклоняется любой оператор управления транзакцией в любой форме — `COMMIT`, `ROLLBACK`, `ROLLBACK TO [SAVEPOINT] x`, `SAVEPOINT x`, `RELEASE [SAVEPOINT] x` (`COMMIT WRITE IMMEDIATE`, комментарий между словами, …): `ROLLBACK TO` мимо вложенного `beginTransaction()` удаляет savepoint этого уровня на сервере, а учёт расширения его всё ещё считает.
+- Oracle: DDL фиксирует транзакцию неявно (Oracle делает COMMIT до и после каждого DDL-оператора), поэтому **внутри транзакции** — вложенной `beginTransaction()` или неявной, открытой после DML, — **DDL отклоняется при выполнении** по первому ключевому слову (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `RENAME`, `COMMENT`, `GRANT`, `REVOKE`, `ANALYZE`, `AUDIT`, `NOAUDIT`, `PURGE`, `FLASHBACK`), отдельным оператором или внутри проверяемого литерала (`EXECUTE IMMEDIATE 'TRUNCATE …'`, `DBMS_UTILITY.EXECUTE_DDL_STATEMENT('…')`, `DBMS_SESSION.EXECUTE_DDL_STATEMENT('…')`). Так же отклоняется динамический SQL, который расширение не может прочитать — `EXECUTE IMMEDIATE <переменная>`, любой вызов `DBMS_SQL`, `DBMS_UTILITY.EXECUTE_DDL_STATEMENT(<переменная>)`: это может быть DDL или `COMMIT`. Вне транзакции они выполняются как обычно; после DDL соединение знает, что транзакции нет.
+- Oracle `DBMS_LOCK.ALLOCATE_UNIQUE` отклоняется (фиксирует транзакцию); `DBMS_LOCK.REQUEST` и остальные процедуры `DBMS_LOCK` закрывают соединение при возврате в пул (блокировка переживает транзакцию). `:NEW` / `:OLD` / `:PARENT` в `CREATE [OR REPLACE] TRIGGER` — псевдозаписи, а не бинды.
+- **Гарантия транзакции заканчивается там, где текст перестаёт читаться.** Проверяется: любое написание оператора — идентификаторы по правилам диалекта (`"DBMS_TRANSACTION"` — это пакет, `"dbms_transaction"` — другое, пользовательское имя), `rec.commit` / `:commit` — идентификаторы, `'COM' || 'MIT'` — один литерал, комментарии `/* */` в Oracle не вкладываются (`/* a /* b */ COMMIT; -- */` — это COMMIT). По тексту не проверяется: `EXECUTE IMMEDIATE` переменной или бинда, `DBMS_SQL` и **тело любой хранимой процедуры, пакета, `CALL` или триггера**. Для них спрашивается **сервер**: пока транзакция открыта, анонимный блок выполняется внутри обёртки, сравнивающей `DBMS_TRANSACTION.LOCAL_TRANSACTION_ID` до и после — блок, зафиксировавший или отменивший транзакцию за спиной учёта (`my_pkg.process_data()` с `COMMIT`, метка `<<l>> COMMIT`, динамический SQL из переменной), завершается ошибкой `ORA-20099 … the block committed or rolled back the transaction behind the extension`, открытая транзакция отбрасывается, `getTransactionLevel()` — `0`: снова `beginTransaction()`. Зафиксированное зафиксировано — лексер этого не отменит, — но последующие `commit()` / `rollBack()` / `rollBackTo()` не действуют на стек, которого на сервере уже нет. Отдельный `CALL my_proc()` не оборачивается. Нечитаемый динамический SQL по-прежнему закрывает соединение (а внутри транзакции отклоняется — см. выше). `ALTER SYSTEM` отклоняется как `DBMS_MONITOR`. Блоки с `PRAGMA AUTONOMOUS_TRANSACTION` отклоняются как любой блок с `COMMIT`: лексер не отличит автономный от фиксирующего.
+- PostgreSQL: `standard_conforming_strings` закреплён в `on` на каждом соединении расширения (startup-параметр, поэтому `RESET ALL` / `DISCARD ALL` его не сбрасывают) — лексер читает `'…'` по стандартному правилу; `SET standard_conforming_strings …` и `set_config('standard_conforming_strings', …)` отклоняются на `prepare()`. Теги dollar-quoting подчиняются правилам идентификаторов PostgreSQL (`$тег$ … $тег$` — строка).
+- Имена savepoint — `[A-Za-z][A-Za-z0-9_]*` (на сервере без кавычек, поэтому первая буква) и не начинаются с `RSDB_`: PostgreSQL хранит 63 байта идентификатора (NAMEDATALEN − 1) и молча отбрасывает остальное, поэтому `savePoint()` / `rollBackTo()` / `releaseSavePoint()` отклоняют более длинные имена; Oracle допускает 128 и приводит имя к верхнему регистру (`foo` и `FOO` — один savepoint на сервере и один в учёте). Неизвестное имя отклоняется до сервера (`savepoint "x" does not exist`): там оно абортировало бы транзакцию PostgreSQL или дало бы ORA-01086.
+- `CALL`, `EXPLAIN`, `VALUES`, DDL и другие операторы, не являющиеся `SELECT`/`WITH` или DML по первому ключевому слову, для классификатора *неизвестны*: они выполняются, но `executeStreaming()` и `fetchLobStream()` требуют подтверждённого `SELECT`.
+- PostgreSQL `session_reset=0` не отправляет вообще ничего: пользовательский `SET statement_timeout`, сделанный в запросе, остаётся на соединении в пуле.
 - SQL trace Oracle (`DBMS_SESSION.SESSION_TRACE_ENABLE`) — состояние сессии, которое сброс не отменяет: как и после `ALTER SESSION`, такое соединение закрывается при возврате, а не переиспользуется. `DBMS_MONITOR` (настройки трассировки / статистики уровня инстанса, переживающие соединение) отклоняется на `prepare()`.
-- Лексер следует диалекту: в Oracle комментарии `/* */` не вкладываются, в PostgreSQL — вкладываются; незакрытый комментарий, строка или идентификатор в кавычках идут до конца текста (сервер всё равно отклонит оператор). Сессионные advisory-блокировки PostgreSQL (`pg_advisory_lock`, `pg_advisory_lock_shared`, `pg_try_advisory_lock[_shared]`) переживают любой сброс, а `DISCARD` / `DEALLOCATE` удаляют кэш prepared statements соединения: такое соединение закрывается при возврате, а не переиспользуется.
+- Лексер следует диалекту: в Oracle комментарии `/* */` не вкладываются, в PostgreSQL — вкладываются; незакрытый комментарий, строка или идентификатор в кавычках идут до конца текста (сервер всё равно отклонит оператор). Advisory-блокировки (`pg_advisory_lock*`) снимаются каждым сбросом (`pg_advisory_unlock_all()`), поэтому соединение остаётся в пуле; `DISCARD` / `DEALLOCATE` и пользовательский `PREPARE` / `EXECUTE` удаляют prepared statements самой клиентской библиотеки: такое соединение закрывается при возврате, а не переиспользуется.
 - Состояние сессии Oracle через динамический SQL: `EXECUTE IMMEDIATE` / `DBMS_SESSION.EXECUTE_DDL_STATEMENT` со строковым литералом или цепочкой литералов через `||` (в скобках или нет) анализируется по словам рекурсивно; переменная, bind, конкатенация с переменной и любой вызов `DBMS_SQL` закрывают соединение без анализа. Невидимо и запрещено: вложенный `EXECUTE IMMEDIATE`, выполняющий переменную внутри «чистого» литерала.
 - Массивы в биндах плоские: элемент-массив отклоняется до какого-либо преобразования (самоссылающийся массив — ошибка `bind`, не аварийное завершение).
 

@@ -103,9 +103,14 @@ impl RsDataBaseLob {
 }
 
 impl Drop for RsDataBaseLob {
+    /// Like `RsDataBaseConnect::drop`: a panic must not escape a destructor
+    /// (it would abort the process inside PHP's refcounting).
     fn drop(&mut self) {
         self.closed = true;
-        Self::release(&self.state.clone(), self.id);
+        let state = self.state.clone();
+        let id = self.id;
+        let _ =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::release(&state, id)));
     }
 }
 
@@ -120,6 +125,8 @@ impl RsDataBaseLob {
     }
 
     /// Read up to `$length` bytes at the current position; `null` at the end of the LOB.
+    /// A CLOB returns whole characters: a `$length` shorter than the next
+    /// character returns that one character (up to 4 bytes).
     /// CLOB content is returned as UTF-8 bytes.
     ///
     /// ```php

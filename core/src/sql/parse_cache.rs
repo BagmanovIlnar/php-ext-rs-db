@@ -102,7 +102,6 @@ impl ParseCacheInner {
                 .iter()
                 .map(|p| std::mem::size_of::<crate::sql::tokenizer::Placeholder>() + p.name.len())
                 .sum::<usize>()
-            + parsed.segments.len() * std::mem::size_of::<crate::sql::tokenizer::SqlSegment>()
     }
 
     fn get_or_parse(&mut self, driver: DriverKind, sql: &str) -> ParsedSql {
@@ -354,6 +353,6 @@ pub(crate) mod tests {
     #[test]
     fn parser_version_constant() {
         let _guard = TEST_SERIAL.lock().unwrap();
-        assert_eq!(PARSER_VERSION, 3);
+        assert_eq!(PARSER_VERSION, 4);
     }
 }

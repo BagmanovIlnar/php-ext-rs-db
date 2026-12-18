@@ -14,9 +14,13 @@ pub fn new_execution_id() -> String {
     format!("{:016x}", nanos as u64)
 }
 
-/// Config key `rsdb.b{execution_id}.p{index}` (index is placeholder pg_index - 1 or 0-based bind order).
-pub fn bind_config_key(execution_id: &str, bind_index: usize) -> String {
-    format!("rsdb.b{}.p{}", execution_id, bind_index)
+/// Config key `rsdb.p{index}` (0-based bind order). Fixed per connection on
+/// purpose: PostgreSQL keeps every placeholder GUC it has seen for the life of
+/// the backend, so a key per execution would grow a long-lived pooled backend
+/// without bound. The values are transaction-local (`set_config(..., true)`),
+/// so reuse is safe.
+pub fn bind_config_key(bind_index: usize) -> String {
+    format!("rsdb.p{}", bind_index)
 }
 
 /// `N` = SQL NULL, `V<text>` = value (distinguishes NULL from empty string).
@@ -93,19 +97,29 @@ pub fn all_ints(items: &[BindValue]) -> bool {
             .all(|i| matches!(i, BindValue::Null | BindValue::Integer(_)))
 }
 
-/// Dollar tag for DO wrapper; must not appear in user SQL.
-pub fn dollar_tag(execution_id: &str) -> String {
-    format!("rsdb_{}", execution_id)
+/// Dollar tag of the DO wrapper. Constant on purpose: the wrapper text then
+/// depends on the user SQL alone and is prepared once and cached like any
+/// statement. (A tag per execution meant a new server-side prepared statement
+/// every time and evicted every useful statement from the cache: 15 of 20.)
+pub const DO_TAG: &str = "rsdb";
+
+/// The tag for `user_block_sql`: [`DO_TAG`], or a unique one when the user SQL
+/// already contains `$rsdb$` (that wrapper is not cached; the alternative is an error).
+pub fn dollar_tag(user_block_sql: &str) -> String {
+    if user_block_sql.contains(&format!("${DO_TAG}$")) {
+        format!("{DO_TAG}_{}", new_execution_id())
+    } else {
+        DO_TAG.to_string()
+    }
 }
 
 /// Generate full `DO $tag$ ... $tag$` wrapper for a user block.
 pub fn build_do_wrapper(
-    execution_id: &str,
     user_block_sql: &str,
     decl_types: &[&'static str],
     out_indices: &[usize],
 ) -> String {
-    let tag = dollar_tag(execution_id);
+    let tag = dollar_tag(user_block_sql);
     let body = ParsedSql::replace_bare_return_for_pg_wrap(user_block_sql);
     let mut sql = format!("DO ${tag}$\nDECLARE\n");
     for (i, &ty) in decl_types.iter().enumerate() {
@@ -116,7 +130,7 @@ pub fn build_do_wrapper(
     }
     sql.push_str("BEGIN\n");
     for (i, &ty) in decl_types.iter().enumerate() {
-        let key = bind_config_key(execution_id, i);
+        let key = bind_config_key(i);
         writeln!(
             sql,
             "  rsdb_v{i} := CASE WHEN left(current_setting('{key}', true), 1) = 'N' THEN NULL \
@@ -131,7 +145,7 @@ pub fn build_do_wrapper(
     }
     sql.push_str("\n  END rsdb_main;\n");
     for &i in out_indices {
-        let key = bind_config_key(execution_id, i);
+        let key = bind_config_key(i);
         writeln!(
             sql,
             "  PERFORM set_config('{key}', CASE WHEN rsdb_v{i} IS NULL THEN 'N' \
@@ -171,7 +185,8 @@ mod tests {
 
     #[test]
     fn bind_key_format() {
-        assert_eq!(bind_config_key("abcd", 0), "rsdb.babcd.p0");
+        assert_eq!(bind_config_key(0), "rsdb.p0");
+        assert_eq!(bind_config_key(12), "rsdb.p12");
     }
 
     #[test]
@@ -182,10 +197,20 @@ mod tests {
 
     #[test]
     fn do_wrapper_contains_tag_and_main() {
-        let w = build_do_wrapper("0011223344556677", "BEGIN NULL; END;", &["bigint"], &[0]);
-        assert!(w.contains("$rsdb_0011223344556677$"));
+        let w = build_do_wrapper("BEGIN NULL; END;", &["bigint"], &[0]);
+        assert!(w.starts_with("DO $rsdb$\n"));
         assert!(w.contains("<<rsdb_main>>"));
         assert!(w.contains("rsdb_v0 bigint;"));
+        // The same block gives the same text: cacheable.
+        assert_eq!(w, build_do_wrapper("BEGIN NULL; END;", &["bigint"], &[0]));
+    }
+
+    #[test]
+    fn do_tag_is_constant_unless_the_user_sql_has_it() {
+        assert_eq!(dollar_tag("BEGIN NULL; END;"), "rsdb");
+        assert_eq!(dollar_tag("BEGIN NULL; $rsdb_x$ END;"), "rsdb");
+        let unique = dollar_tag("SELECT '$rsdb$' ");
+        assert!(unique.starts_with("rsdb_") && unique.len() == 5 + 16);
     }
 
     #[test]
